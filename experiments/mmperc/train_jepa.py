@@ -179,24 +179,34 @@ def build_model(
 
 
 def train(params: MmpercParams, checkpoint_dir: str = "checkpoints-jepa", use_can: bool = True) -> None:
-    device = params.train_config.get_device()
+    train_config = params.train_config
+    device = train_config.get_device()
+    num_workers = train_config.num_workers or 0
+    if num_workers < 0:
+        raise ValueError("train_config.num_workers must be non-negative")
+    if num_workers > 0 and train_config.prefetch_factor < 1:
+        raise ValueError("train_config.prefetch_factor must be positive when num_workers is non-zero")
+
     dataset = A2D2DatasetUnlabeled(params=params, decode_images=True)
     loader = DataLoader(
         dataset,
-        batch_size=params.train_config.batch_size,
-        shuffle=params.train_config.shuffle,
-        num_workers=params.train_config.num_workers,
-        pin_memory=params.train_config.pin_memory,
+        batch_size=train_config.batch_size,
+        shuffle=train_config.shuffle,
+        num_workers=num_workers,
+        pin_memory=train_config.pin_memory and device.type == "cuda",
+        persistent_workers=train_config.persistent_workers and num_workers > 0,
+        prefetch_factor=train_config.prefetch_factor if num_workers > 0 else None,
         collate_fn=partial(ssl_collate, use_can=use_can),
     )
     model = build_model(params, use_can=use_can).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=1e-5)
     os.makedirs(checkpoint_dir, exist_ok=True)
 
-    for epoch in range(params.train_config.num_epoch):
+    metric_names = ("loss", "prediction_loss", "sigreg_loss")
+    for epoch in range(train_config.num_epoch):
         model.train()
         batches = 0
-        epoch_totals = {name: 0.0 for name in ("loss", "prediction_loss", "sigreg_loss")}
+        epoch_totals = torch.zeros(len(metric_names), device=device)
         for lidar_points, camera_images, can_values, cam_meta in loader:
             lidar_points = {name: value.to(device, non_blocking=True) for name, value in lidar_points.items()}
             camera_images = {name: value.to(device, non_blocking=True) for name, value in camera_images.items()}
@@ -208,12 +218,12 @@ def train(params: MmpercParams, checkpoint_dir: str = "checkpoints-jepa", use_ca
             output["loss"].backward()
             optimizer.step()
             batches += 1
-            for name in epoch_totals:
-                epoch_totals[name] += output[name].item()
+            epoch_totals.add_(torch.stack([output[name].detach() for name in metric_names]))
 
         if batches == 0:
             raise RuntimeError("The training DataLoader produced no batches")
-        epoch_means = {name: value / batches for name, value in epoch_totals.items()}
+        epoch_values = (epoch_totals / batches).cpu().tolist()
+        epoch_means = dict(zip(metric_names, epoch_values, strict=True))
 
         print(
             f"epoch={epoch} loss={epoch_means['loss']:.4f} "

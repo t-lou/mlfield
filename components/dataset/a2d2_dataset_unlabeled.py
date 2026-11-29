@@ -358,7 +358,7 @@ class A2D2DatasetUnlabeled(Dataset):
             ext = "npz" if sensor_type == "lidar" else "png"
             path_name = f"{self.recording_time}_{sensor_type}_{pos_in_name}_{sequence_id}.{ext}"
             member_name = f"{path_dir}/{path_name}"
-            logger.info(f"loading {member_name} for {sensor_type} {sensor_position}")
+            logger.debug("Loading %s for %s %s", member_name, sensor_type, sensor_position)
 
             tarinfo = self._tar_index.get((sensor_type, sensor_position), {}).get(member_name)
             if tarinfo is None:
