@@ -4,19 +4,20 @@ import torch
 from torch import Tensor, nn
 
 from components.mmperc.fusion.perceiver_fusion import (
-    CrossAttention,
-    FeedForward,
-    LatentSelfAttentionLayer,
     ModalityRegistry,
     ModalitySpec,
+    PerceiverCore,
+    TokenSet,
 )
 
 
 class LatentFusion(nn.Module):
     """
-    Multimodal JEPA fusion, built on the same Perceiver primitives as
-    PerceiverFusionBlock (perceiver_core.py) rather than a separate,
-    weaker reimplementation. Concretely this backports, vs. the first draft:
+    Multimodal JEPA fusion, built on the same PerceiverCore / ModalityRegistry as
+    PerceiverFusionBlock (perceiver_fusion.py) rather than a separate
+    reimplementation, so paper-conformance fixes (LN on key/value tokens, first
+    cross-attention unshared, latent init, K/V caching, padding masks) apply to both.
+    Concretely this backports, vs. the first draft:
       - F.scaled_dot_product_attention instead of manual matmul+softmax
       - learned per-attention logit_scale (temperature) -- matters here at
         least as much as in PerceiverFusionBlock: lidar tokens (a full BEV
@@ -70,16 +71,31 @@ class LatentFusion(nn.Module):
         depth: int = 2,
         share_weights: bool = False,
         dropout: float = 0.1,
+        num_self_attends_per_block: int = 1,
+        lidar_kind: str = "grid",
+        lidar_kwargs: dict | None = None,
+        camera_num_prefix_tokens: int = 0,
     ):
+        """
+        lidar_kind="grid"   : lidar_bev is a (B, C, H, W) BEV grid.
+        lidar_kind="points" : lidar_bev is a TokenSet (e.g. from pad_point_batch on PTv3 output); lidar_kwargs are
+                              extra ModalitySpec fields such as coord_dim / coord_range / max_freq.
+        camera_num_prefix_tokens: CLS / register tokens at the start of every camera's ViT token sequence.
+        """
         super().__init__()
         self.dim = dim
         self.depth = depth
         self.share_weights = share_weights
         self.camera_names = list(camera_names)
 
-        modalities = [ModalitySpec(name="lidar", in_channels=lidar_channels, kind="grid")]
+        modalities = [ModalitySpec(name="lidar", in_channels=lidar_channels, kind=lidar_kind, **(lidar_kwargs or {}))]
         modalities += [
-            ModalitySpec(name=f"camera_{cam_id}", in_channels=camera_channels, kind="seq")
+            ModalitySpec(
+                name=f"camera_{cam_id}",
+                in_channels=camera_channels,
+                kind="seq",
+                num_prefix_tokens=camera_num_prefix_tokens,
+            )
             for cam_id in self.camera_names
         ]
         if can_channels is not None:
@@ -87,18 +103,21 @@ class LatentFusion(nn.Module):
 
         self._registry = ModalityRegistry(modalities, dim)
 
-        self.latents = nn.Parameter(torch.randn(1, num_latents, dim) * dim**-0.5)
-
-        n_modules = 1 if share_weights else depth
-        self.encode_norm_latent = nn.ModuleList([nn.LayerNorm(dim) for _ in range(n_modules)])
-        self.encode_attn = nn.ModuleList(
-            [CrossAttention(dim, num_heads, dropout, logit_scale_init=4.0) for _ in range(n_modules)]
+        self.core = PerceiverCore(
+            dim,
+            num_latents=num_latents,
+            num_heads=num_heads,
+            depth=depth,
+            num_self_attends_per_block=num_self_attends_per_block,
+            share_weights=share_weights,
+            dropout=dropout,
+            cross_logit_scale_init=4.0,
+            out_norm=True,
         )
-        self.encode_norm_ffn = nn.ModuleList([nn.LayerNorm(dim) for _ in range(n_modules)])
-        self.encode_ffn = nn.ModuleList([FeedForward(dim) for _ in range(n_modules)])
-        self.self_layers = nn.ModuleList([LatentSelfAttentionLayer(dim, num_heads, dropout) for _ in range(n_modules)])
 
-        self.norm_out = nn.LayerNorm(dim)
+    @property
+    def latents(self) -> nn.Parameter:
+        return self.core.latents
 
     @property
     def modality_encoders(self) -> nn.ModuleDict:
@@ -110,8 +129,8 @@ class LatentFusion(nn.Module):
 
     def forward(
         self,
-        lidar_bev: Tensor,
-        camera_tokens: dict[str, Tensor],
+        lidar_bev: Tensor | TokenSet,
+        camera_tokens: dict[str, Tensor | TokenSet],
         can_tokens: Tensor | None = None,
         cam_hw: dict[str, tuple[int, int]] | None = None,
     ) -> Tensor:
@@ -133,7 +152,7 @@ class LatentFusion(nn.Module):
         view (same weights, no stop-gradient) to get the pair the predictor
         and SIGReg loss operate on.
         """
-        inputs: dict[str, Tensor] = {"lidar": lidar_bev}
+        inputs: dict[str, Tensor | TokenSet] = {"lidar": lidar_bev}
         spatial_hints: dict[str, tuple[int, int]] = {}
 
         for cam_id, tokens in camera_tokens.items():
@@ -152,20 +171,8 @@ class LatentFusion(nn.Module):
                 raise ValueError("CAN tokens were provided, but LatentFusion was built without a CAN modality")
             inputs["can"] = can_tokens
 
-        tokens = self._registry.encode(inputs, spatial_hints)  # (B, N_total, dim)
-
-        B = tokens.shape[0]
-        latents = self.latents.expand(B, -1, -1)
-        for i in range(self.depth):
-            j = 0 if self.share_weights else i
-
-            q = self.encode_norm_latent[j](latents)
-            latents = latents + self.encode_attn[j](q, tokens, training=self.training)
-            latents = latents + self.encode_ffn[j](self.encode_norm_ffn[j](latents))
-
-            latents = self.self_layers[j](latents, training=self.training)
-
-        return self.norm_out(latents)
+        tokens, key_mask = self._registry.encode_with_mask(inputs, spatial_hints)  # (B, N_total, dim)
+        return self.core(tokens, key_mask)
 
 
 def _smoke_test():
