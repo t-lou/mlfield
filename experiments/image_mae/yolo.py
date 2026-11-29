@@ -25,10 +25,12 @@ Why Teacher Models Help:
 
 import argparse
 import math
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -37,6 +39,7 @@ from components.utils.device import get_device, resolve_num_workers
 from components.utils.logger import configure_logger, logger
 from components.vit.teacher_models import TeacherModel, create_teacher_model
 from torch.utils.data import DataLoader
+from torchvision.ops import batched_nms, complete_box_iou_loss
 
 
 class YOLOVariant(Enum):
@@ -96,7 +99,7 @@ class YOLOConfig:
     image_size: int = 640  # Input image size
     batch_size: int = 32  # Adjust for GPU memory (30GB: 32-64, 4GB: 4-8)
     num_classes: int = 80  # COCO has 80 classes
-    learning_rate: float = 1e-3
+    learning_rate: float = 1e-2  # SGD peak lr (YOLOv5 / YOLOv8 default; 1e-3 clearly under-trains with the v2 loss)
     weight_decay: float = 5e-4
     epochs: int = 100
     warmup_epochs: int = 5
@@ -370,7 +373,7 @@ class YOLOHead(nn.Module):
         super().__init__()
         c3, c4, c5 = in_channels
         self.num_classes = num_classes
-        self.na = 3  # Number of predictions per cell (YOLO doesn't use explicit anchors)
+        self.na = 1  # One prediction per cell (anchor free). Earlier versions emitted 3, of which only the first was ever trained.
         self.no = num_classes + 5  # Num outputs per prediction (x, y, w, h, conf, c1, c2, ..., cn)
 
         # Detection heads for each scale (P3, P4, P5)
@@ -391,6 +394,12 @@ class YOLOHead(nn.Module):
             ConvBlock(c5, c5, kernel_size=3, stride=1, padding=1),
             nn.Conv2d(c5, self.na * self.no, kernel_size=1),
         )
+
+        # Prior for objectness and class logits: p = 0.01 (RetinaNet / YOLOv5 initialization). Without it every
+        # cell starts at p = 0.5 and the first steps only teach the net to say "background" everywhere.
+        for head in (self.head3, self.head4, self.head5):
+            bias = head[-1].bias.data.view(self.na, self.no)
+            bias[:, 4:] = math.log(0.01 / 0.99)
 
     def forward(self, fp3, fp4, fp5):
         """Predict detections at multiple scales"""
@@ -505,12 +514,13 @@ class YOLOv8(nn.Module):
             self.teacher_model.eval()
         return self
 
-    def forward(self, x: torch.Tensor) -> tuple:
+    def forward(self, x: torch.Tensor, with_teacher: bool = True) -> tuple:
         """
         Forward pass with optional teacher distillation.
 
         Args:
             x: Input images (B, 3, H, W)
+            with_teacher: If False the teacher is skipped (distill_loss = 0), e.g. for pure inference
 
         Returns:
             predictions: Detection predictions at 3 scales
@@ -525,7 +535,7 @@ class YOLOv8(nn.Module):
 
         # Optional teacher distillation
         distill_loss = torch.zeros((), device=x.device)
-        if self.teacher_model is not None:
+        if self.teacher_model is not None and with_teacher:
             with torch.no_grad():
                 # Teacher feature map (B, C_teacher, H_teacher, W_teacher), e.g. 14x14 for 224px / patch 16
                 teacher_features, _, _ = self.teacher_model.extract_features(x)
@@ -684,9 +694,9 @@ def _build_dense_targets(predictions, targets, num_classes, device):
     return target_maps
 
 
-def compute_yolo_loss(predictions, targets, num_classes=80, device="cuda"):
+def _compute_legacy_loss(predictions, targets, num_classes=80, device="cuda"):
     """
-    Compute a practical YOLO-style detection loss for the simplified head.
+    Compute a practical YOLO-style detection loss for the simplified head (the loss up to v1, ``loss_type="legacy"``).
 
     The loss combines:
     - objectness BCE over every cell
@@ -721,6 +731,253 @@ def compute_yolo_loss(predictions, targets, num_classes=80, device="cuda"):
     # without positives box_loss and class_loss are exactly 0, so only the objectness loss remains
     positive_count = positive_count.clamp(min=1.0)
     return objectness_loss + 5.0 * box_loss / positive_count + class_loss / positive_count
+
+
+# ---- v2 loss: anchor free, cell-relative boxes, CIoU, three positive cells per object -------------------
+
+_BOX_BASE_CELLS = 4.0  # exp(0) * 4 cells: initial box side in cells of the respective scale
+_LOSS_GAINS = {"box": 7.5, "obj": 1.0, "cls": 0.5}  # YOLOv8-style gains, all terms normalized by #positives
+
+
+def _decode_scale(raw):
+    """Decode the raw outputs (B, H, W, 5 + C) of one scale to boxes (B, H, W, 4), xyxy, image-normalized.
+
+    The centre is a sigmoid offset within (and slightly beyond) the cell, the size is exp(t) * 4 cells, so that
+    the targets stay in the range the head can reach for its scale (a global sigmoid cannot express small
+    offsets within a 80x80 grid, which is what the first version regressed).
+    """
+    _, height, width, _ = raw.shape
+    grid_y, grid_x = torch.meshgrid(
+        torch.arange(height, device=raw.device, dtype=raw.dtype),
+        torch.arange(width, device=raw.device, dtype=raw.dtype),
+        indexing="ij",
+    )
+    center_x = (raw[..., 0].sigmoid() * 2 - 0.5 + grid_x) / width
+    center_y = (raw[..., 1].sigmoid() * 2 - 0.5 + grid_y) / height
+    box_w = raw[..., 2].clamp(-6, 3).exp() * _BOX_BASE_CELLS / width
+    box_h = raw[..., 3].clamp(-6, 3).exp() * _BOX_BASE_CELLS / height
+    return torch.stack([center_x - box_w / 2, center_y - box_h / 2, center_x + box_w / 2, center_y + box_h / 2], -1)
+
+
+def _paired_iou(boxes_a, boxes_b):
+    """Element-wise IoU of two (..., 4) xyxy tensors."""
+    top_left = torch.maximum(boxes_a[..., :2], boxes_b[..., :2])
+    bottom_right = torch.minimum(boxes_a[..., 2:], boxes_b[..., 2:])
+    inter = (bottom_right - top_left).clamp(min=0).prod(-1)
+    area_a = (boxes_a[..., 2:] - boxes_a[..., :2]).clamp(min=0).prod(-1)
+    area_b = (boxes_b[..., 2:] - boxes_b[..., :2]).clamp(min=0).prod(-1)
+    return inter / (area_a + area_b - inter).clamp(min=1e-9)
+
+
+def _flatten_targets(targets, device):
+    """(all_targets (N, 5), batch_ids (N,)) of a list of per-image (n_i, 5) tensors, or None if there are none."""
+    parts, batch_ids = [], []
+    for batch_index, batch_targets in enumerate(targets):
+        if batch_targets.numel() == 0:
+            continue
+        parts.append(batch_targets.reshape(-1, 5).float())
+        batch_ids.append(torch.full((parts[-1].shape[0],), batch_index, dtype=torch.long))
+    if not parts:
+        return None
+    return torch.cat(parts).to(device), torch.cat(batch_ids).to(device)
+
+
+def _assign_cells(all_targets, batch_ids, scale_index, batch_size, height, width):
+    """Positive cells of one scale: index of the assigned target per cell, -1 where there is none (B, H, W).
+
+    A box goes to the scale of its relative area (< 0.02, < 0.08, larger), to the cell of its centre and to the
+    two neighbouring cells on the side the centre lies on (YOLOv5 style), which triples the positives.
+    If several boxes claim a cell, the last one wins. No host sync, no Python loop.
+    """
+    device = all_targets.device
+    num_targets = all_targets.shape[0]
+    area = all_targets[:, 2] * all_targets[:, 3]
+    if scale_index == 0:
+        in_scale = area < 0.02
+    elif scale_index == 1:
+        in_scale = (area >= 0.02) & (area < 0.08)
+    else:
+        in_scale = area >= 0.08
+
+    pos_x = all_targets[:, 0].clamp(0, 1 - 1e-6) * width
+    pos_y = all_targets[:, 1].clamp(0, 1 - 1e-6) * height
+    grid_x, grid_y = pos_x.floor().long(), pos_y.floor().long()
+    near_x = grid_x + torch.where(pos_x - grid_x >= 0.5, 1, -1)
+    near_y = grid_y + torch.where(pos_y - grid_y >= 0.5, 1, -1)
+    cand_x = torch.cat([grid_x, near_x, grid_x])
+    cand_y = torch.cat([grid_y, grid_y, near_y])
+    valid = (cand_x >= 0) & (cand_x < width) & (cand_y >= 0) & (cand_y < height) & in_scale.repeat(3)
+
+    num_cells = batch_size * height * width
+    cell = torch.where(valid, (batch_ids.repeat(3) * height + cand_y) * width + cand_x, num_cells)  # trash cell
+    order = torch.arange(num_targets, device=device).repeat(3)
+    winner = torch.full((num_cells + 1,), -1, dtype=torch.long, device=device)
+    winner.scatter_reduce_(0, cell, order, reduce="amax", include_self=True)
+    return winner[:num_cells].view(batch_size, height, width)
+
+
+def _compute_v2_loss(predictions, targets, num_classes, device):
+    """Anchor-free detection loss, everything normalized by the number of positive cells.
+
+    - box: CIoU between the decoded box and the target box (positives)
+    - objectness: BCE over all cells, target = IoU of the decoded box for positives (so that the score ranks
+      well-localized boxes first) and 0 elsewhere
+    - class: BCE over the classes of the positive cells
+    Computed in float32, without host syncs.
+    """
+    raws = [_reshape_yolo_prediction(p, num_classes)[:, 0].float() for p in predictions]
+    flat = _flatten_targets(targets, device)
+
+    box_sum = torch.zeros((), device=device)
+    obj_sum = torch.zeros((), device=device)
+    cls_sum = torch.zeros((), device=device)
+    num_positive = torch.zeros((), device=device)
+
+    for scale_index, raw in enumerate(raws):
+        batch_size, height, width, _ = raw.shape
+        if flat is None:
+            obj_sum = obj_sum + F.binary_cross_entropy_with_logits(
+                raw[..., 4], torch.zeros_like(raw[..., 4]), reduction="sum"
+            )
+            continue
+        all_targets, batch_ids = flat
+        winner = _assign_cells(all_targets, batch_ids, scale_index, batch_size, height, width)
+        positive = (winner >= 0).float()
+        target = all_targets[winner.clamp(min=0)]  # (B, H, W, 5), meaningful where positive
+        target_boxes = _xywh_to_xyxy(target[..., :4])
+
+        boxes = _decode_scale(raw)
+        iou = _paired_iou(boxes.detach(), target_boxes).clamp(min=0)
+        box_loss = complete_box_iou_loss(boxes.reshape(-1, 4), target_boxes.reshape(-1, 4), reduction="none")
+        box_sum = box_sum + (box_loss.view(batch_size, height, width) * positive).sum()
+
+        obj_sum = obj_sum + F.binary_cross_entropy_with_logits(raw[..., 4], iou * positive, reduction="sum")
+
+        class_ids = target[..., 4].long()
+        class_ids = torch.where((class_ids >= 0) & (class_ids < num_classes), class_ids, num_classes)  # extra column
+        class_target = torch.zeros(*class_ids.shape, num_classes + 1, device=device)
+        class_target.scatter_(-1, class_ids.unsqueeze(-1), 1.0)
+        class_error = F.binary_cross_entropy_with_logits(
+            raw[..., 5:], class_target[..., :num_classes], reduction="none"
+        )
+        cls_sum = cls_sum + (class_error.sum(-1) * positive).sum()
+        num_positive = num_positive + positive.sum()
+
+    scale = 1.0 / num_positive.clamp(min=1.0)
+    return (_LOSS_GAINS["box"] * box_sum + _LOSS_GAINS["obj"] * obj_sum + _LOSS_GAINS["cls"] * cls_sum) * scale
+
+
+def compute_yolo_loss(predictions, targets, num_classes=80, device="cuda", loss_type="v2"):
+    """Detection loss; ``loss_type`` is "v2" (default, anchor free, CIoU) or "legacy" (the loss up to version 1)."""
+    if loss_type == "legacy":
+        return _compute_legacy_loss(predictions, targets, num_classes=num_classes, device=device)
+    if loss_type == "v2":
+        return _compute_v2_loss(predictions, targets, num_classes, device)
+    raise ValueError(f"loss_type must be 'v2' or 'legacy', got {loss_type!r}")
+
+
+@torch.no_grad()
+def decode_predictions(
+    predictions, num_classes=80, conf_threshold=0.001, iou_threshold=0.6, max_det=100, pre_nms_top_k=1000
+):
+    """Turn raw head outputs (v2 parametrization) into detections.
+
+    Returns one ``(boxes xyxy normalized (n, 4), scores (n,), labels (n,))`` tuple per image, on the CPU.
+    The score is objectness times the best class probability; NMS is applied per class.
+    """
+    boxes, objectness, class_prob = [], [], []
+    for prediction in predictions:
+        raw = _reshape_yolo_prediction(prediction, num_classes)[:, 0].float()
+        batch_size = raw.shape[0]
+        boxes.append(_decode_scale(raw).reshape(batch_size, -1, 4))
+        objectness.append(raw[..., 4].sigmoid().reshape(batch_size, -1))
+        class_prob.append(raw[..., 5:].sigmoid().reshape(batch_size, -1, num_classes))
+    boxes = torch.cat(boxes, 1)
+    best_prob, best_label = torch.cat(class_prob, 1).max(-1)
+    scores = torch.cat(objectness, 1) * best_prob
+
+    results = []
+    for image_index in range(boxes.shape[0]):
+        image_scores = scores[image_index]
+        keep = image_scores > conf_threshold
+        image_scores, image_boxes, image_labels = (
+            image_scores[keep],
+            boxes[image_index][keep],
+            best_label[image_index][keep],
+        )
+        if image_scores.numel() > pre_nms_top_k:
+            image_scores, top = image_scores.topk(pre_nms_top_k)
+            image_boxes, image_labels = image_boxes[top], image_labels[top]
+        kept = batched_nms(image_boxes, image_scores, image_labels, iou_threshold)[:max_det]
+        results.append((image_boxes[kept].cpu(), image_scores[kept].cpu(), image_labels[kept].cpu()))
+    return results
+
+
+def average_precision(detections, ground_truths, num_classes=80):
+    """COCO-style AP (101-point interpolation) averaged over IoU 0.50:0.05:0.95, and AP50.
+
+    Args:
+        detections: per image ``(boxes (n, 4), scores (n,), labels (n,))`` as returned by ``decode_predictions``
+        ground_truths: per image ``(boxes (m, 4), labels (m,))`` (xyxy, same normalization as the detections)
+        num_classes: number of classes
+
+    Returns:
+        dict with "ap50" and "ap" (mean over the classes that have ground truth)
+    """
+    thresholds = np.arange(0.5, 0.951, 0.05)
+    recall_grid = np.linspace(0.0, 1.0, 101)
+    det_np = [(b.numpy(), s.numpy(), lab.numpy()) for b, s, lab in detections]
+    gt_np = [(b.numpy(), lab.numpy()) for b, lab in ground_truths]
+    ap = np.zeros((num_classes, len(thresholds)))
+    has_gt = np.zeros(num_classes, dtype=bool)
+
+    for c in range(num_classes):
+        num_gt, class_scores, class_tp = 0, [], []
+        for (det_boxes, det_scores, det_labels), (gt_boxes, gt_labels) in zip(det_np, gt_np):
+            gt_mask = gt_labels == c
+            num_gt += int(gt_mask.sum())
+            det_mask = det_labels == c
+            if not det_mask.any():
+                continue
+            order = np.argsort(-det_scores[det_mask], kind="stable")
+            boxes_c, scores_c = det_boxes[det_mask][order], det_scores[det_mask][order]
+            tp = np.zeros((len(scores_c), len(thresholds)), dtype=bool)
+            if gt_mask.any():
+                gt_c = gt_boxes[gt_mask]
+                lt = np.maximum(boxes_c[:, None, :2], gt_c[None, :, :2])
+                rb = np.minimum(boxes_c[:, None, 2:], gt_c[None, :, 2:])
+                inter = np.clip(rb - lt, 0, None).prod(-1)
+                area_d = np.clip(boxes_c[:, 2:] - boxes_c[:, :2], 0, None).prod(-1)
+                area_g = np.clip(gt_c[:, 2:] - gt_c[:, :2], 0, None).prod(-1)
+                ious = inter / np.maximum(area_d[:, None] + area_g[None, :] - inter, 1e-9)
+                for t_index, thr in enumerate(thresholds):
+                    matched = np.zeros(len(gt_c), dtype=bool)
+                    for i in np.flatnonzero(ious.max(1) >= thr):
+                        candidates = np.where(matched, -1.0, ious[i])
+                        j = candidates.argmax()
+                        if candidates[j] >= thr:
+                            matched[j] = True
+                            tp[i, t_index] = True
+            class_scores.append(scores_c)
+            class_tp.append(tp)
+        if num_gt == 0:
+            continue
+        has_gt[c] = True
+        if not class_scores:
+            continue
+        order = np.argsort(-np.concatenate(class_scores), kind="stable")
+        tp = np.concatenate(class_tp, 0)[order]
+        cum_tp, cum_fp = np.cumsum(tp, 0), np.cumsum(~tp, 0)
+        recall = cum_tp / num_gt
+        precision = cum_tp / np.maximum(cum_tp + cum_fp, 1)
+        for t_index in range(len(thresholds)):
+            envelope = np.maximum.accumulate(precision[::-1, t_index])[::-1]
+            idx = np.searchsorted(recall[:, t_index], recall_grid, side="left")
+            ap[c, t_index] = np.where(idx < len(envelope), envelope[np.minimum(idx, len(envelope) - 1)], 0.0).mean()
+
+    if not has_gt.any():
+        return {"ap50": 0.0, "ap": 0.0}
+    return {"ap50": float(ap[has_gt, 0].mean()), "ap": float(ap[has_gt].mean())}
 
 
 # ============================================================================
@@ -807,6 +1064,97 @@ def _evaluate_validation_proxy(model, data_loader, device, distill_weight):
     )
 
 
+class ModelEMA:
+    """Exponential moving average of the model weights and BatchNorm statistics (as in YOLOv5 / YOLOv8).
+
+    The decay ramps up (``decay * (1 - exp(-updates / tau))``), so the average is useful from the first epochs.
+    The (frozen) teacher is not part of ``state_dict()`` and therefore not averaged.
+    """
+
+    def __init__(self, model: nn.Module, decay: float = 0.9999, tau: float = 2000.0, updates: int = 0):
+        self.decay, self.tau, self.updates = decay, tau, updates
+        state = model.state_dict()
+        self.shadow = {k: v.detach().clone() for k, v in state.items()}
+        self._float_keys = [k for k, v in self.shadow.items() if v.is_floating_point()]
+        self._other_keys = [k for k in self.shadow if k not in set(self._float_keys)]
+        # the state-dict tensors share storage with the live parameters, so these references stay valid
+        self._source = {k: state[k] for k in self.shadow}
+
+    @torch.no_grad()
+    def update(self, model: nn.Module | None = None) -> None:
+        self.updates += 1
+        decay = self.decay * (1.0 - math.exp(-self.updates / self.tau))
+        ema_tensors = [self.shadow[k] for k in self._float_keys]
+        torch._foreach_mul_(ema_tensors, decay)
+        torch._foreach_add_(ema_tensors, [self._source[k].detach() for k in self._float_keys], alpha=1.0 - decay)
+        for k in self._other_keys:  # e.g. num_batches_tracked
+            self.shadow[k].copy_(self._source[k])
+
+    def state_dict(self) -> dict:
+        return {k: v.detach().cpu() for k, v in self.shadow.items()}
+
+    def load_state_dict(self, state: dict) -> None:
+        for k, v in self.shadow.items():
+            if k in state and state[k].shape == v.shape:
+                v.copy_(state[k])
+
+    @contextmanager
+    def applied_to(self, model: nn.Module):
+        """Temporarily put the averaged weights into ``model`` (for evaluation)."""
+        backup = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        model.load_state_dict(self.shadow)
+        try:
+            yield model
+        finally:
+            model.load_state_dict(backup)
+
+
+@torch.no_grad()
+def _evaluate(
+    model, data_loader, device, distill_weight, num_classes, loss_type="v2", amp_context=None, compute_ap=True
+):
+    """Validation loss and (optionally) AP50 / AP of the model on a detection loader.
+
+    Returns a dict with "loss", "detection_loss", "distill_loss" and, with ``compute_ap``, "ap50" and "ap".
+    AP needs the v2 box parametrization, so it is only available for ``loss_type="v2"``.
+    """
+    amp_context = amp_context if amp_context is not None else nullcontext()
+    compute_ap = compute_ap and loss_type == "v2"
+    model.eval()
+    total_detection = torch.zeros((), device=device)
+    total_distill = torch.zeros((), device=device)
+    detections, ground_truths = [], []
+
+    for images, targets, _ in data_loader:
+        images = images.to(device)
+        with amp_context:
+            predictions, distill_loss = model(images)
+        predictions = [p.float() for p in predictions]
+        total_detection += compute_yolo_loss(
+            predictions, targets, num_classes=num_classes, device=device, loss_type=loss_type
+        ).detach()
+        total_distill += distill_loss.detach().float()
+
+        if compute_ap:
+            detections.extend(decode_predictions(predictions, num_classes=num_classes))
+            for image_targets in targets:
+                image_targets = image_targets.reshape(-1, 5).float().cpu()
+                ground_truths.append((_xywh_to_xyxy(image_targets[:, :4]), image_targets[:, 4].long()))
+
+    model.train()
+    num_batches = max(len(data_loader), 1)
+    detection_loss = float(total_detection) / num_batches
+    distill = float(total_distill) / num_batches
+    result = {
+        "loss": detection_loss + distill_weight * distill,
+        "detection_loss": detection_loss,
+        "distill_loss": distill,
+    }
+    if compute_ap:
+        result.update(average_precision(detections, ground_truths, num_classes))
+    return result
+
+
 def _load_teacher_model(teacher_model_name, teacher_checkpoint_path, teacher_variant, device, **teacher_kwargs):
     if teacher_model_name.lower() == "none":
         return None
@@ -861,7 +1209,7 @@ def _create_detection_loaders(data_root, config, num_workers, seed):
     return DataLoader(train_dataset, **train_loader_kwargs), DataLoader(val_dataset, **val_loader_kwargs)
 
 
-def _restore_training_state(model, optimizer, save_dir, start_epoch, device):
+def _restore_training_state(model, optimizer, save_dir, start_epoch, device, ema=None, scaler=None):
     if start_epoch <= 0:
         return
 
@@ -870,10 +1218,35 @@ def _restore_training_state(model, optimizer, save_dir, start_epoch, device):
     checkpoint = torch.load(str(checkpoint_path), map_location=device)
     model.load_state_dict(checkpoint["model_state_dict"], strict=False)
     if "optimizer_state_dict" in checkpoint:
-        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        try:
+            optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        except ValueError:
+            # e.g. checkpoints from before the optimizer used separate weight-decay groups
+            logger.warning("Optimizer state does not match the current optimizer - starting it from scratch")
     else:
         logger.warning("Checkpoint has no optimizer_state_dict - resuming with fresh optimizer state")
+    if ema is not None:
+        if "ema_state_dict" in checkpoint:
+            ema.load_state_dict(checkpoint["ema_state_dict"])
+            ema.updates = int(checkpoint.get("ema_updates", 0))
+        else:
+            logger.warning("Checkpoint has no EMA weights - the EMA starts from the current weights")
+    if scaler is not None and "scaler_state_dict" in checkpoint:
+        scaler.load_state_dict(checkpoint["scaler_state_dict"])
     logger.info(f"Resuming training from epoch {start_epoch} using checkpoint: {checkpoint_path}")
+
+
+def _build_optimizer(model: nn.Module, config: YOLOConfig) -> torch.optim.Optimizer:
+    """SGD with Nesterov momentum; weight decay only on conv / linear weights, not on BatchNorm and biases."""
+    decay, no_decay = [], []
+    for parameter in model.parameters():
+        if parameter.requires_grad:
+            (decay if parameter.ndim > 1 else no_decay).append(parameter)
+    groups = [
+        {"params": decay, "weight_decay": config.weight_decay},
+        {"params": no_decay, "weight_decay": 0.0},
+    ]
+    return torch.optim.SGD(groups, lr=config.learning_rate, momentum=0.937, nesterov=True)
 
 
 def train(
@@ -885,7 +1258,7 @@ def train(
     epochs: int = 100,
     start_epoch: int = 0,
     batch_size: int = 32,
-    learning_rate: float = 1e-3,
+    learning_rate: float = 1e-2,
     save_dir: str = "yolo_checkpoints",
     distill_weight: float = 0.1,
     max_steps: int = -1,
@@ -893,13 +1266,19 @@ def train(
     seed: int = 42,
     teacher_input_size: int | None = None,
     teacher_input_norm: str = "imagenet",
+    loss_type: str = "v2",
+    use_amp: bool = True,
+    amp_dtype: str = "bfloat16",
+    ema_decay: float = 0.9999,
+    grad_clip: float = 10.0,
+    eval_ap: bool = True,
 ):
     """Train YOLO with flexible architecture and optional knowledge distillation.
 
     This implements a simplified but functional training loop that:
     - loads COCO train/val splits
     - optimizes detection loss plus optional distillation loss
-    - runs validation and saves checkpoints
+    - runs validation (loss, AP50 and AP) and saves checkpoints
 
     Args:
         data_root: Root directory for COCO dataset
@@ -910,7 +1289,7 @@ def train(
         epochs: Number of training epochs
         start_epoch: Starting epoch for training (useful for resuming)
         batch_size: Batch size (32-64 for 30GB GPU, 4-8 for 4GB testing)
-        learning_rate: Initial learning rate for SGD optimizer
+        learning_rate: Peak learning rate for the SGD optimizer
         save_dir: Directory to save model checkpoints
         distill_weight: Weight for the distillation loss term
         max_steps: Maximum number of training steps (default: -1, meaning no limit)
@@ -919,6 +1298,13 @@ def train(
         teacher_input_size: Resolution the teacher sees (default: the resolution it was trained at)
         teacher_input_norm: 'imagenet' if the YOLO images are in [0, 1] (the teacher normalizes them),
             'none' if they are already ImageNet-normalized
+        loss_type: "v2" (anchor free, CIoU, default) or "legacy" (the loss up to version 1; the head output is
+            then interpreted with absolute coordinates, no AP is computed)
+        use_amp: Mixed precision on CUDA (bfloat16 if supported, else float16 with loss scaling)
+        amp_dtype: "bfloat16" or "float16"
+        ema_decay: Decay of the weight EMA used for validation and saved with every checkpoint (0 = no EMA)
+        grad_clip: Max gradient norm (0 = no clipping)
+        eval_ap: Compute AP50 / AP on the validation set after every epoch (costs CPU time)
 
     The learning rate follows a cosine schedule over ``start_epoch + epochs`` epochs with a linear
     warmup of ``warmup_epochs`` (the config default is 5) at the start of the training.
@@ -934,6 +1320,8 @@ def train(
     if variant.lower() not in variant_map:
         raise ValueError(f"Invalid variant '{variant}'. Choices: {list(variant_map.keys())}")
     yolo_variant = variant_map[variant.lower()]
+    if loss_type not in ("v2", "legacy"):
+        raise ValueError(f"loss_type must be 'v2' or 'legacy', got {loss_type!r}")
 
     torch.manual_seed(seed)
 
@@ -944,6 +1332,9 @@ def train(
         learning_rate=learning_rate,
     )
     device = get_device()
+    on_cuda = device.type == "cuda"
+    if on_cuda:
+        torch.backends.cudnn.benchmark = True  # fixed input size
 
     Path(save_dir).mkdir(parents=True, exist_ok=True)
 
@@ -962,13 +1353,23 @@ def train(
         arch=config.arch,
         teacher_model=teacher_model,
     ).to(device)
+    if on_cuda:
+        model = model.to(memory_format=torch.channels_last)
 
-    optimizer = torch.optim.SGD(
-        model.parameters(), lr=config.learning_rate, momentum=0.937, weight_decay=config.weight_decay
-    )
+    # Mixed precision: bfloat16 needs no loss scaling; float16 does
+    scaler, amp_context = None, nullcontext()
+    if on_cuda and use_amp:
+        if amp_dtype == "bfloat16" and torch.cuda.is_bf16_supported():
+            amp_context = torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+        else:
+            amp_context = torch.autocast(device_type="cuda", dtype=torch.float16)
+            scaler = torch.amp.GradScaler("cuda")
 
-    logger.info(f"Training YOLOv8-s with distillation: {teacher_model_name}")
-    logger.info(f"Device: {device}")
+    optimizer = _build_optimizer(model, config)
+    ema = ModelEMA(model, decay=ema_decay) if ema_decay > 0 else None
+
+    logger.info(f"Training YOLOv8-{variant} with distillation: {teacher_model_name}")
+    logger.info(f"Device: {device}, loss: {loss_type}, amp: {use_amp and on_cuda}, ema: {ema_decay}")
     logger.info(f"Config: batch_size={config.batch_size}, epochs={config.epochs}, lr={config.learning_rate}")
 
     if teacher_model is None:
@@ -977,7 +1378,7 @@ def train(
         logger.info(f"✓ Using {teacher_model.model_name} teacher - training WITH knowledge distillation")
         logger.info("  Benefit: Faster convergence, better generalization")
 
-    _restore_training_state(model, optimizer, save_dir, start_epoch, device)
+    _restore_training_state(model, optimizer, save_dir, start_epoch, device, ema=ema, scaler=scaler)
 
     # Closed-form cosine schedule (what CosineAnnealingLR computes), evaluated per step and independent of
     # any scheduler state, so a resumed run continues exactly where it stopped. It spans start_epoch + epochs
@@ -1003,21 +1404,41 @@ def train(
         num_steps = 0
 
         for i_step, (images, targets, _) in enumerate(train_loader, start=1):
-            images = images.to(device)
+            images = images.to(device, non_blocking=True)
+            if on_cuda:
+                images = images.contiguous(memory_format=torch.channels_last)
             for group in optimizer.param_groups:
                 group["lr"] = learning_rate_at(epoch, i_step - 1)
             optimizer.zero_grad(set_to_none=True)
 
-            predictions, distill_loss = model(images)
-            detection_loss = compute_yolo_loss(predictions, targets, num_classes=config.num_classes, device=device)
-            loss = detection_loss + distill_weight * distill_loss
+            with amp_context:
+                predictions, distill_loss = model(images)
+            # the loss is computed in float32
+            predictions = [p.float() for p in predictions]
+            detection_loss = compute_yolo_loss(
+                predictions, targets, num_classes=config.num_classes, device=device, loss_type=loss_type
+            )
+            loss = detection_loss + distill_weight * distill_loss.float()
 
-            loss.backward()
-            optimizer.step()
+            if scaler is not None:
+                scaler.scale(loss).backward()
+                if grad_clip > 0:
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                if grad_clip > 0:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                optimizer.step()
+            if ema is not None:
+                ema.update(model)
+
             # accumulate on the device, no host sync per step
             running_loss += loss.detach()
             running_detection_loss += detection_loss.detach()
-            running_distill_loss += distill_loss.detach()
+            running_distill_loss += distill_loss.detach().float()
             num_steps += 1
 
             if max_steps > 0 and i_step >= max_steps:
@@ -1027,28 +1448,47 @@ def train(
         train_loss = float(running_loss) / max(num_steps, 1)
         train_detection_loss = float(running_detection_loss) / max(num_steps, 1)
         train_distill_loss = float(running_distill_loss) / max(num_steps, 1)
-        val_loss, val_match_rate, val_detection_loss, val_distill_loss = _evaluate_validation_proxy(
-            model, val_loader, device, distill_weight
-        )
+
+        # validate the averaged weights if there are any
+        with ema.applied_to(model) if ema is not None else nullcontext():
+            metrics = _evaluate(
+                model,
+                val_loader,
+                device,
+                distill_weight,
+                config.num_classes,
+                loss_type=loss_type,
+                amp_context=amp_context,
+                compute_ap=eval_ap,
+            )
+        val_loss = metrics["loss"]
+        ap_text = f" | AP50={metrics['ap50']:.4f} AP={metrics['ap']:.4f}" if "ap" in metrics else ""
 
         logger.info(
             f"Epoch {epoch + 1}/{total_epochs} | "
             f"train_loss={train_loss:.4f} (det={train_detection_loss:.4f}, dist={train_distill_loss:.4f}) | "
-            f"val_loss={val_loss:.4f} (det={val_detection_loss:.4f}, dist={val_distill_loss:.4f}) | "
-            f"val_match_rate_proxy={val_match_rate:.4f}"
+            f"val_loss={val_loss:.4f} (det={metrics['detection_loss']:.4f}, dist={metrics['distill_loss']:.4f})"
+            f"{ap_text}"
         )
 
+        checkpoint = {
+            "epoch": epoch + 1,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "train_loss": train_loss,
+            "val_loss": val_loss,
+            "loss_type": loss_type,
+        }
+        if "ap" in metrics:
+            checkpoint.update({"val_ap50": metrics["ap50"], "val_ap": metrics["ap"]})
+        if ema is not None:
+            checkpoint.update({"ema_state_dict": ema.state_dict(), "ema_updates": ema.updates})
+        if scaler is not None:
+            checkpoint["scaler_state_dict"] = scaler.state_dict()
         checkpoint_path = Path(save_dir) / f"epoch_{epoch + 1:03d}.pth"
-        torch.save(
-            {
-                "epoch": epoch + 1,
-                "model_state_dict": model.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "train_loss": train_loss,
-                "val_loss": val_loss,
-            },
-            checkpoint_path,
-        )
+        tmp_path = checkpoint_path.with_name(checkpoint_path.name + ".tmp")
+        torch.save(checkpoint, tmp_path)
+        tmp_path.replace(checkpoint_path)
 
 
 def main():
@@ -1099,7 +1539,7 @@ def main():
     parser.add_argument("--epochs", type=int, default=100, help="Number of training epochs")
     parser.add_argument("--start-epoch", type=int, default=0, help="Starting epoch for training (useful for resuming)")
     parser.add_argument("--batch-size", type=int, default=32, help="Batch size (adjust for GPU memory)")
-    parser.add_argument("--learning-rate", type=float, default=1e-3, help="Initial learning rate")
+    parser.add_argument("--learning-rate", type=float, default=1e-2, help="Peak learning rate (SGD)")
     parser.add_argument(
         "--save-dir", type=str, default="yolo_checkpoints", help="Directory to save checkpoints and logs"
     )
@@ -1110,6 +1550,22 @@ def main():
         default=-1,
         help="Maximum number of training steps per epoch (default: -1 for no limit)",
     )
+    parser.add_argument(
+        "--loss",
+        type=str,
+        default="v2",
+        choices=["v2", "legacy"],
+        help="Detection loss: v2 (anchor free, CIoU, AP evaluation) or legacy (loss up to version 1)",
+    )
+    parser.add_argument("--disable-amp", action="store_true", help="Disable mixed precision on CUDA")
+    parser.add_argument(
+        "--amp-dtype", type=str, default="bfloat16", choices=["bfloat16", "float16"], help="Autocast dtype on CUDA"
+    )
+    parser.add_argument(
+        "--ema-decay", type=float, default=0.9999, help="Decay of the weight EMA used for validation (0 = off)"
+    )
+    parser.add_argument("--grad-clip", type=float, default=10.0, help="Max gradient norm (0 = no clipping)")
+    parser.add_argument("--no-eval-ap", action="store_true", help="Skip the AP computation after each epoch")
     parser.add_argument(
         "--num-workers",
         type=int,
@@ -1135,6 +1591,12 @@ def main():
         num_workers=args.num_workers,
         teacher_input_size=args.teacher_input_size,
         teacher_input_norm=args.teacher_input_norm,
+        loss_type=args.loss,
+        use_amp=not args.disable_amp,
+        amp_dtype=args.amp_dtype,
+        ema_decay=args.ema_decay,
+        grad_clip=args.grad_clip,
+        eval_ap=not args.no_eval_ap,
     )
 
 
