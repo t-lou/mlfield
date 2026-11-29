@@ -66,6 +66,7 @@ def pad_point_batch(
     Fits PTv3 / Pointcept style outputs: pass either `batch` (N,) sample indices or `offset` (B,) cumulative counts.
 
     max_points=None : pad to the largest sample (one host sync).
+    With `offset` (or `batch` + `batch_size`) and max_points set, the whole call is free of host syncs.
     max_points=K    : every sample is cut / padded to exactly K tokens, no host sync. Overflow is dropped randomly
                       when shuffle=True (PTv3 order is spatially coherent, a plain cut would drop a whole region);
                       with shuffle=False the first K tokens in the given order are kept (deterministic eval).
@@ -75,12 +76,14 @@ def pad_point_batch(
     n = feat.shape[0]
     device = feat.device
     if batch is None:
-        counts_o = torch.diff(offset, prepend=offset.new_zeros(1))
-        batch = torch.repeat_interleave(torch.arange(offset.numel(), device=device), counts_o)
+        # offset[-1] must equal n. bucketize + diff instead of repeat_interleave/bincount: no host sync
+        offset = offset.long()
+        batch = torch.bucketize(torch.arange(n, device=device), offset, right=True)
         bsz = offset.numel()
+        counts = torch.diff(offset, prepend=offset.new_zeros(1))
     else:
         bsz = batch_size if batch_size is not None else int(batch.max().item()) + 1
-    counts = torch.bincount(batch, minlength=bsz)
+        counts = torch.zeros(bsz, dtype=torch.long, device=device).scatter_add_(0, batch, torch.ones_like(batch))
     n_max = int(counts.max().item()) if max_points is None else int(max_points)
 
     if shuffle and max_points is not None:
@@ -163,8 +166,7 @@ class CrossAttention(nn.Module):
 
         self.kv_norm = nn.LayerNorm(kv_dim) if kv_norm else nn.Identity()
         self.q_proj = nn.Linear(dim, dim)
-        self.k_proj = nn.Linear(kv_dim, dim)
-        self.v_proj = nn.Linear(kv_dim, dim)
+        self.kv_proj = nn.Linear(kv_dim, 2 * dim)  # rows [0:dim] = keys, [dim:2dim] = values: one GEMM
         self.out_proj = nn.Linear(dim, dim)
 
     @property
@@ -174,10 +176,8 @@ class CrossAttention(nn.Module):
     def project_kv(self, kv_in: Tensor) -> tuple[Tensor, Tensor]:
         """(B, N, kv_dim) -> k, v of shape (B, H, N, Dh). Reusable across calls that share these weights."""
         B, N, _ = kv_in.shape
-        x = self.kv_norm(kv_in)
-        k = self.k_proj(x).view(B, N, self.num_heads, self.head_dim).transpose(1, 2)
-        v = self.v_proj(x).view(B, N, self.num_heads, self.head_dim).transpose(1, 2)
-        return k, v
+        kv = self.kv_proj(self.kv_norm(kv_in)).view(B, N, 2, self.num_heads, self.head_dim)
+        return kv[:, :, 0].transpose(1, 2), kv[:, :, 1].transpose(1, 2)
 
     def forward(
         self,
@@ -202,7 +202,9 @@ class CrossAttention(nn.Module):
             kv = self.project_kv(kv_in)
         k, v = kv
 
-        q = self.q_proj(q_in).view(B, Nq, H, Dh).transpose(1, 2) * self.logit_scale
+        # the learned logit scale is folded into the (tiny) q weights instead of scaling the (large) q activations
+        s = self.logit_scale
+        q = F.linear(q_in, self.q_proj.weight * s, self.q_proj.bias * s).view(B, Nq, H, Dh).transpose(1, 2)
 
         attn_mask = None
         if key_mask is not None:
@@ -442,6 +444,10 @@ class ModalityEncoder(nn.Module):
     def forward(self, x: Tensor | TokenSet, spatial_hint: tuple[int, int] | None = None) -> Tensor:
         return self.encode(x, spatial_hint)[0]
 
+    def _project(self, x: Tensor) -> Tensor:
+        # proj(x) + modality_embed without a full-size elementwise pass: the embedding rides on the bias
+        return F.linear(x, self.proj.weight, self.proj.bias + self.modality_embed.view(-1))
+
     def encode(self, x: Tensor | TokenSet, spatial_hint: tuple[int, int] | None = None) -> tuple[Tensor, Tensor | None]:
         """-> tokens (B, N, latent_dim), key mask (B, N) bool or None"""
         spec = self.spec
@@ -456,12 +462,25 @@ class ModalityEncoder(nn.Module):
             feats = x
 
         if spec.kind == "grid":
-            B, C, H, W = feats.shape
-            if spec.pool_stride > 1:
-                feats = F.avg_pool2d(feats, kernel_size=spec.pool_stride, stride=spec.pool_stride)
-                H, W = feats.shape[-2], feats.shape[-1]
-            tokens = self.proj(feats.flatten(2).transpose(1, 2))  # (B, HW, C)
-            pos = self._pos_cache.get_2d(H, W, tokens.shape[-1], feats.device, tokens.dtype)
+            if isinstance(x, TokenSet):
+                # pre-flattened grid (B, H*W, C) + hw, lets the caller flatten a BEV map once and reuse it
+                if hw is None or feats.shape[1] != hw[0] * hw[1]:
+                    raise ValueError(f"{spec.name}: a flattened grid TokenSet needs hw=(H, W) with H*W tokens")
+                H, W = hw
+                flat = feats
+                if spec.pool_stride > 1:
+                    grid = flat.transpose(1, 2).reshape(flat.shape[0], flat.shape[2], H, W)
+                    grid = F.avg_pool2d(grid, kernel_size=spec.pool_stride, stride=spec.pool_stride)
+                    H, W = grid.shape[-2], grid.shape[-1]
+                    flat = grid.flatten(2).transpose(1, 2)
+            else:
+                B, C, H, W = feats.shape
+                if spec.pool_stride > 1:
+                    feats = F.avg_pool2d(feats, kernel_size=spec.pool_stride, stride=spec.pool_stride)
+                    H, W = feats.shape[-2], feats.shape[-1]
+                flat = feats.flatten(2).transpose(1, 2)
+            tokens = self._project(flat)  # (B, HW, C)
+            pos = self._pos_cache.get_2d(H, W, tokens.shape[-1], tokens.device, tokens.dtype)
             tokens = tokens + self.pos_scale * pos.unsqueeze(0)
 
         elif spec.kind == "seq":
@@ -481,7 +500,7 @@ class ModalityEncoder(nn.Module):
                 hw = (grid.shape[-2], grid.shape[-1])
                 feats = grid.flatten(2).transpose(1, 2)  # (B, N', C)
                 N = feats.shape[1]
-            tokens = self.proj(feats)
+            tokens = self._project(feats)
             n_grid = N - k
             if hw is not None:
                 if hw[0] * hw[1] != n_grid:
@@ -506,11 +525,11 @@ class ModalityEncoder(nn.Module):
             c = coords.float()
             if self.coord_lo is not None:
                 c = (c - self.coord_lo) * self.coord_scale - 1.0
-            tokens = self.proj(feats) + self.pos_proj(self.fourier(c))
+            tokens = self._project(feats) + self.pos_proj(self.fourier(c))
 
         if mask is not None and mask.shape != tokens.shape[:2]:
             raise ValueError(f"{spec.name}: mask {tuple(mask.shape)} does not match tokens {tuple(tokens.shape[:2])}")
-        return tokens + self.modality_embed, mask
+        return tokens, mask
 
 
 class ModalityRegistry(nn.Module):
@@ -636,8 +655,8 @@ class SpatialQueryDecoder(nn.Module):
         self.feat_proj = nn.Linear(dim, dim) if use_input_queries else None
         self.norm_q = nn.LayerNorm(dim)
         self.attn = CrossAttention(dim, num_heads, dropout, logit_scale_init=logit_scale_init, kv_norm=True)
-        self.norm_ffn = nn.LayerNorm(dim)
-        self.ffn = FeedForward(dim, ffn_mult)
+        self.norm_ffn = nn.LayerNorm(dim) if ffn_mult > 0 else None
+        self.ffn = FeedForward(dim, ffn_mult) if ffn_mult > 0 else None  # ffn_mult=0: attention-only decoder
         self.out_norm = nn.LayerNorm(dim)
         self.out_proj = nn.Linear(dim, dim)
         nn.init.zeros_(self.out_proj.weight)
@@ -653,13 +672,15 @@ class SpatialQueryDecoder(nn.Module):
         """latents (B, M, C), bev_tokens (B, HW, C) or None  ->  (B, HW, C)"""
         B, _, C = latents.shape
         pos = self._pos_cache.get_2d(hw[0], hw[1], C, latents.device, latents.dtype)
-        q = (self.pos_scale * pos).unsqueeze(0) + self.query_embed
+        pos = (self.pos_scale * pos).unsqueeze(0)
         if bev_tokens is not None and self.feat_proj is not None:
-            q = q + self.feat_proj(bev_tokens)
+            # query_embed rides on the bias, so the only full-size elementwise pass is the position add
+            q = F.linear(bev_tokens, self.feat_proj.weight, self.feat_proj.bias + self.query_embed.view(-1)) + pos
         else:
-            q = q.expand(B, -1, -1)
+            q = (pos + self.query_embed).expand(B, -1, -1)
         x = q + self.attn(self.norm_q(q), latents, training=training)
-        x = x + self.ffn(self.norm_ffn(x))
+        if self.ffn is not None:
+            x = x + self.ffn(self.norm_ffn(x))
         return self.out_proj(self.out_norm(x))
 
 
@@ -706,10 +727,23 @@ class PerceiverFusionBlock(nn.Module):
         readout: Literal["spatial", "film"] = "spatial",
         bev_as_query: bool = True,
         decoder_ffn_mult: int = 1,
+        decoder_dropout: float = 0.0,
+        decoder_stride: int = 1,
+        output_channels_last: bool = False,
     ):
+        """
+        decoder_ffn_mult : width of the per-cell MLP in the spatial decoder (0 removes it; it is ~1/3 of the decoder cost).
+        decoder_dropout  : attention dropout inside the spatial decoder (default 0, as in Perceiver IO decoders).
+        decoder_stride   : decode on a grid `stride` times coarser and upsample bilinearly (cost / stride^2, loses fine detail).
+        output_channels_last : return the fused map as a zero-copy channels-last view (B, C, H, W) for conv backbones.
+        """
         super().__init__()
         if readout not in ("spatial", "film"):
             raise ValueError("readout must be 'spatial' or 'film'")
+        if decoder_stride < 1:
+            raise ValueError("decoder_stride must be >= 1")
+        self.decoder_stride = decoder_stride
+        self.output_channels_last = output_channels_last
 
         C = params.bev_params.bev_channels
         self.latent_dim = C
@@ -752,7 +786,7 @@ class PerceiverFusionBlock(nn.Module):
                 C,
                 num_heads,
                 self._registry._pos_cache,
-                dropout=dropout,
+                dropout=decoder_dropout,
                 logit_scale_init=5.0,
                 ffn_mult=decoder_ffn_mult,
                 use_input_queries=bev_as_query,
@@ -793,8 +827,22 @@ class PerceiverFusionBlock(nn.Module):
         tokens, mask = self.encode(inputs, spatial_hints)
         return self.core(tokens, mask)
 
-    def decode_bev(self, latents: Tensor, bev: Tensor | None = None, bev_hw: tuple[int, int] | None = None) -> Tensor:
-        """latents -> (B, C, H, W). `bev` (optional) is the residual base (and the query seed if bev_as_query)."""
+    def _to_grid(self, tokens: Tensor, hw: tuple[int, int]) -> Tensor:
+        """(B, HW, C) -> (B, C, H, W); a zero-copy channels-last view or a contiguous tensor."""
+        grid = tokens.transpose(1, 2).unflatten(2, hw)
+        return grid if self.output_channels_last else grid.contiguous()
+
+    def decode_bev(
+        self,
+        latents: Tensor,
+        bev: Tensor | None = None,
+        bev_hw: tuple[int, int] | None = None,
+        bev_tokens: Tensor | None = None,
+    ) -> Tensor:
+        """latents -> (B, C, H, W). `bev` (optional) is the residual base (and the query seed if bev_as_query).
+
+        bev_tokens: the already flattened BEV map (B, H*W, C), if the caller has it (saves one layout copy).
+        """
         if bev is not None:
             B, C, H, W = bev.shape
         else:
@@ -810,9 +858,22 @@ class PerceiverFusionBlock(nn.Module):
             scale, shift = film.squeeze(1).chunk(2, dim=-1)
             return bev * (1 + scale.view(B, C, 1, 1)) + shift.view(B, C, 1, 1)
 
-        tokens = bev.flatten(2).transpose(1, 2) if (bev is not None and self.bev_as_query) else None
-        out = self.output_heads["bev_spatial"](latents, (H, W), tokens)  # (B, HW, C)
-        out = out.transpose(1, 2).reshape(B, C, H, W)
+        dec = self.output_heads["bev_spatial"]
+        s = self.decoder_stride
+        if s == 1:
+            if bev is not None and bev_tokens is None:
+                bev_tokens = bev.flatten(2).transpose(1, 2).contiguous()
+            out = dec(latents, (H, W), bev_tokens if self.bev_as_query else None)  # (B, HW, C)
+            fused = out if bev_tokens is None else bev_tokens + out  # residual in token space: both contiguous
+            return self._to_grid(fused, (H, W))
+
+        # coarse decode: queries on a grid `s` times coarser, bilinear upsampling of the update
+        h2, w2 = -(-H // s), -(-W // s)
+        seed = None
+        if bev is not None and self.bev_as_query:
+            seed = F.avg_pool2d(bev, kernel_size=s, stride=s, ceil_mode=True).flatten(2).transpose(1, 2)
+        out = dec(latents, (h2, w2), seed).transpose(1, 2).reshape(B, C, h2, w2)
+        out = F.interpolate(out, size=(H, W), mode="bilinear", align_corners=False)
         return out if bev is None else bev + out
 
     def fuse(
@@ -823,7 +884,18 @@ class PerceiverFusionBlock(nn.Module):
         bev_hw: tuple[int, int] | None = None,
     ) -> Tensor:
         """Generic entry point: any registered modalities in -> fused BEV out (with or without a BEV input)."""
-        return self.decode_bev(self.encode_latents(inputs, spatial_hints), bev=bev, bev_hw=bev_hw)
+        bev_tokens = None
+        if bev is not None and self.readout == "spatial" and self.decoder_stride == 1:
+            # flatten the BEV map once; the encoder's "bev" grid modality and the decoder both reuse it
+            bev_tokens = bev.flatten(2).transpose(1, 2).contiguous()
+            hw = (bev.shape[2], bev.shape[3])
+            for name, val in inputs.items():
+                if val is bev:
+                    spec = self.modality_encoders[name].spec if name in self.modality_encoders else None
+                    if spec is not None and spec.kind == "grid":
+                        inputs = {**inputs, name: TokenSet(bev_tokens, hw=hw)}
+        latents = self.encode_latents(inputs, spatial_hints)
+        return self.decode_bev(latents, bev=bev, bev_hw=bev_hw, bev_tokens=bev_tokens)
 
     def forward(
         self,
