@@ -483,6 +483,8 @@ class YOLOv8(nn.Module):
         # Registered outside the normal submodule tree (via object.__setattr__) so the
         # teacher's weights are excluded from model.parameters() and model.state_dict().
         object.__setattr__(self, "teacher_model", teacher_model)
+        # Fraction of each training batch the teacher sees (see ``train`` / ``_auto_distill_fraction``)
+        self.distill_fraction = 1.0
 
         self.backbone = YOLOBackbone(
             arch=arch,
@@ -536,9 +538,15 @@ class YOLOv8(nn.Module):
         # Optional teacher distillation
         distill_loss = torch.zeros((), device=x.device)
         if self.teacher_model is not None and with_teacher:
+            # The distillation loss is a mean over images, so a random subset of the batch gives an unbiased estimate
+            # at a fraction of the teacher cost (batches are shuffled, the first images are a random subset).
+            # Only while training; evaluation uses every image.
+            num_images = x.shape[0]
+            if self.training and self.distill_fraction < 1.0:
+                num_images = max(1, math.ceil(self.distill_fraction * num_images))
             with torch.no_grad():
                 # Teacher feature map (B, C_teacher, H_teacher, W_teacher), e.g. 14x14 for 224px / patch 16
-                teacher_features, _, _ = self.teacher_model.extract_features(x)
+                teacher_features, _, _ = self.teacher_model.extract_features(x[:num_images])
                 # Standardize every teacher token (no affine): the target no longer depends on the
                 # teacher's feature scale or its few outlier channels.
                 teacher_target = F.layer_norm(
@@ -546,7 +554,7 @@ class YOLOv8(nn.Module):
                 ).permute(0, 3, 1, 2)
 
             # Student side: pool P4 to the teacher grid, then project into the teacher feature space.
-            student_features = F.adaptive_avg_pool2d(p4, teacher_target.shape[-2:])
+            student_features = F.adaptive_avg_pool2d(p4[:num_images], teacher_target.shape[-2:])
             student_features = self.backbone.teacher_adapter(student_features)
 
             # Distillation loss: MSE to the (fixed) standardized teacher features
@@ -1155,6 +1163,28 @@ def _evaluate(
     return result
 
 
+def _student_gflops(arch: YOLOArchConfig, num_classes: int, image_size: int) -> float:
+    """Forward GFLOPs per image of the detector (counted on the meta device, takes about a second)."""
+    from torch.utils.flop_counter import FlopCounterMode
+
+    student = YOLOv8(num_classes=num_classes, arch=arch).eval().to("meta")
+    images = torch.empty(1, 3, image_size, image_size, device="meta")
+    with FlopCounterMode(display=False) as counter:
+        student(images)
+    return counter.get_total_flops() / 1e9
+
+
+def _auto_distill_fraction(teacher_gflops: float, student_gflops: float, max_overhead: float = 0.5) -> float:
+    """Largest batch fraction for which the teacher adds at most ``max_overhead`` to a training step.
+
+    A training step costs about 3x the forward FLOPs of the detector (forward + backward), the teacher only
+    runs forward. Cheap teachers (ViT-T/S/M) keep the whole batch; ViT-L sees roughly a fifth of it.
+    """
+    teacher_cost_per_image = teacher_gflops
+    budget_per_image = max_overhead * 3.0 * student_gflops
+    return float(min(1.0, max(budget_per_image / max(teacher_cost_per_image, 1e-9), 1.0 / 64)))
+
+
 def _load_teacher_model(teacher_model_name, teacher_checkpoint_path, teacher_variant, device, **teacher_kwargs):
     if teacher_model_name.lower() == "none":
         return None
@@ -1272,6 +1302,7 @@ def train(
     ema_decay: float = 0.9999,
     grad_clip: float = 10.0,
     eval_ap: bool = True,
+    distill_batch_fraction: float | str = "auto",
 ):
     """Train YOLO with flexible architecture and optional knowledge distillation.
 
@@ -1305,6 +1336,10 @@ def train(
         ema_decay: Decay of the weight EMA used for validation and saved with every checkpoint (0 = no EMA)
         grad_clip: Max gradient norm (0 = no clipping)
         eval_ap: Compute AP50 / AP on the validation set after every epoch (costs CPU time)
+        distill_batch_fraction: Fraction of every training batch that goes through the teacher (0 < f <= 1).
+            "auto" (default) picks the largest fraction for which the teacher adds at most 50% to the step
+            time, judged by FLOPs: 1.0 for ViT-T/S/M teachers, less for B / L / XL. The distillation loss is a
+            mean over images, so a random subset is an unbiased estimate with a (slightly) higher variance.
 
     The learning rate follows a cosine schedule over ``start_epoch + epochs`` epochs with a linear
     warmup of ``warmup_epochs`` (the config default is 5) at the start of the training.
@@ -1377,6 +1412,23 @@ def train(
     else:
         logger.info(f"✓ Using {teacher_model.model_name} teacher - training WITH knowledge distillation")
         logger.info("  Benefit: Faster convergence, better generalization")
+
+    if teacher_model is not None:
+        teacher_gflops = getattr(teacher_model, "gflops", None)
+        if distill_batch_fraction == "auto":
+            fraction = 1.0
+            if teacher_gflops is not None:
+                student_gflops = _student_gflops(config.arch, config.num_classes, config.image_size)
+                fraction = _auto_distill_fraction(teacher_gflops, student_gflops)
+                logger.info(
+                    f"Teacher {teacher_gflops:.1f} GFLOPs/image vs detector {student_gflops:.1f} (forward) -> "
+                    f"the teacher sees {fraction:.0%} of every batch"
+                )
+        else:
+            fraction = float(distill_batch_fraction)
+            if not 0.0 < fraction <= 1.0:
+                raise ValueError(f"distill_batch_fraction must be in (0, 1] or 'auto', got {distill_batch_fraction!r}")
+        model.distill_fraction = fraction
 
     _restore_training_state(model, optimizer, save_dir, start_epoch, device, ema=ema, scaler=scaler)
 
@@ -1565,6 +1617,12 @@ def main():
         "--ema-decay", type=float, default=0.9999, help="Decay of the weight EMA used for validation (0 = off)"
     )
     parser.add_argument("--grad-clip", type=float, default=10.0, help="Max gradient norm (0 = no clipping)")
+    parser.add_argument(
+        "--distill-batch-fraction",
+        type=str,
+        default="auto",
+        help="Fraction of each batch the teacher sees: 'auto' (teacher at most +50%% step time) or a number in (0, 1]",
+    )
     parser.add_argument("--no-eval-ap", action="store_true", help="Skip the AP computation after each epoch")
     parser.add_argument(
         "--num-workers",
@@ -1597,6 +1655,7 @@ def main():
         ema_decay=args.ema_decay,
         grad_clip=args.grad_clip,
         eval_ap=not args.no_eval_ap,
+        distill_batch_fraction=args.distill_batch_fraction,
     )
 
 

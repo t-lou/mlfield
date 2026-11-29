@@ -286,21 +286,6 @@ class _VitTeacher(TeacherModel):
         self._use_amp = use_amp
         self._device = torch.device("cpu")
         self._mean = torch.tensor(IMAGENET_MEAN).view(1, 3, 1, 1)
-        self._std = torch.tensor(IMAGENET_STD).view(1, 3, 1, 1)
-        logger.info(
-            f"Loaded {self.NAME} teacher ViT-{inferred}/{config.patch_size} "
-            f"(dim={config.embed_dim}, depth={config.depth}, cls={config.add_cls_token}) from {path}"
-        )
-
-    def to(self, device) -> "_VitTeacher":
-        self._device = torch.device(device)
-        self.encoder = self.encoder.to(self._device)
-        self._mean = self._mean.to(self._device)
-        self._std = self._std.to(self._device)
-        return self
-
-    def eval(self) -> None:
-        self.encoder.eval()
 
     def parameters(self):
         return self.encoder.parameters()
@@ -316,6 +301,21 @@ class _VitTeacher(TeacherModel):
     @property
     def model_name(self) -> str:
         return f"{self.NAME}-{self.variant}"
+
+    @property
+    def gflops(self) -> float:
+        """Forward cost per image in GFLOPs (2 FLOPs per multiply-add) at ``input_size``.
+
+        Attention / MLP matmuls plus the patch projection, from the architecture (matches torch's FLOP counter
+        to within a percent). Used to decide how much of a batch the teacher can afford to see.
+        """
+        cfg = self.config
+        patches = (self._input_size // cfg.patch_size) ** 2
+        tokens = patches + (1 if cfg.add_cls_token else 0)
+        dim = cfg.embed_dim
+        per_layer = (4 + 2 * cfg.mlp_ratio) * tokens * dim**2 + 2 * tokens**2 * dim
+        patch_embed = patches * dim * cfg.in_chans * cfg.patch_size**2
+        return 2 * (cfg.depth * per_layer + patch_embed) / 1e9
 
     @torch.no_grad()
     def extract_features(self, x: torch.Tensor) -> tuple[torch.Tensor, int, int]:
