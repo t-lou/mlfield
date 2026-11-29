@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import os
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -11,11 +13,17 @@ from components.definitions.mmperc_params import MmpercParams
 from components.mmperc.encoder.can_encoder import CANEncoder
 from components.mmperc.encoder.jepa_encoder import JEPAEncoder, LeJEPA
 from components.mmperc.encoder.multi_camera_encoder import MultiCameraEncoder
-from components.mmperc.encoder.serialized_point_bev_encoder import SerializedPointBEVEncoder
-from components.mmperc.encoder.tiny_camera_encoder import TinyCameraEncoder
+from components.mmperc.encoder.point_transformer_v3 import PointTransformerV3Config
+from components.mmperc.encoder.vit_camera_encoder import ViTCameraEncoder
 from components.mmperc.fusion.latent_fusion import LatentFusion
+from components.mmperc.model.transformer_model import (
+    SMALL_GPU_PTV3_CONFIG,
+    SMALL_GPU_VIT_CONFIG,
+    PointTransformerBEVEncoder,
+)
 from components.utils.config import load_yaml
 from components.utils.logger import configure_logger
+from components.vit.vit_config import ViTConfig
 from torch.utils.data import DataLoader
 
 SENSOR_NAMES = [
@@ -67,7 +75,7 @@ def _append_sensor_sample(
     if lidar is not None:
         lidar_points[sensor_name].append(_points_from_npz(lidar))
     else:
-        lidar_points[sensor_name].append(torch.zeros((1, 4), dtype=torch.float32))
+        lidar_points[sensor_name].append(torch.full((1, 4), float("nan"), dtype=torch.float32))
 
     meta = (sample.get("cam_meta") or {}).get(sensor_name)
     if meta is None:
@@ -83,10 +91,11 @@ def _append_sensor_sample(
 
 def ssl_collate(
     samples: list[dict],
+    use_can: bool = True,
 ) -> tuple[
     dict[str, torch.Tensor],
     dict[str, torch.Tensor],
-    dict[str, torch.Tensor],
+    dict[str, torch.Tensor] | None,
     dict[str, list[dict[str, object]]],
 ]:
     cameras: dict[str, list[torch.Tensor]] = {name: [] for name in SENSOR_NAMES}
@@ -99,36 +108,67 @@ def ssl_collate(
         for sensor_name in SENSOR_NAMES:
             ref_hw = _append_sensor_sample(sample, sensor_name, cameras, lidar_points, cam_meta, ref_hw)
 
-        can_in = sample.get("can_in")
-        if can_in is None:
-            raise ValueError("Missing can_in data")
-        for name in CANEncoder.DEFAULT_KEYS:
-            value = can_in.get(name)
-            if value is None:
-                raise ValueError(f"Missing CAN value for {name}")
-            can_values[name].append(float(value))
+        if use_can:
+            can_in = sample.get("can_in")
+            if can_in is None:
+                raise ValueError("Missing can_in data")
+            for name in CANEncoder.DEFAULT_KEYS:
+                value = can_in.get(name)
+                if value is None:
+                    raise ValueError(f"Missing CAN value for {name}")
+                can_values[name].append(float(value))
 
     camera_batch = {name: torch.stack(values) for name, values in cameras.items()}
     lidar_batch = {
-        name: torch.nn.utils.rnn.pad_sequence(values, batch_first=True) for name, values in lidar_points.items()
+        name: torch.nn.utils.rnn.pad_sequence(values, batch_first=True, padding_value=float("nan"))
+        for name, values in lidar_points.items()
     }
-    can_batch = {name: torch.tensor(values, dtype=torch.float32) for name, values in can_values.items()}
+    can_batch = (
+        {name: torch.tensor(values, dtype=torch.float32) for name, values in can_values.items()} if use_can else None
+    )
     return lidar_batch, camera_batch, can_batch, cam_meta
 
 
-def build_model(params: MmpercParams) -> LeJEPA:
+def build_model(
+    params: MmpercParams,
+    vit_config: ViTConfig = SMALL_GPU_VIT_CONFIG,
+    ptv3_config: PointTransformerV3Config = SMALL_GPU_PTV3_CONFIG,
+    use_can: bool = True,
+) -> LeJEPA:
+    model_params = replace(params, image_scale=1.0)
     camera_encoder = MultiCameraEncoder(
-        {name: TinyCameraEncoder(params=params, sensor_name=name) for name in SENSOR_NAMES}
+        {
+            name: ViTCameraEncoder(
+                params=model_params,
+                sensor_name=name,
+                patch_size=vit_config.patch_size,
+                embed_dim=vit_config.embed_dim,
+                depth=vit_config.depth,
+                num_heads=vit_config.num_heads,
+                mlp_ratio=vit_config.mlp_ratio,
+                drop_path_rate=vit_config.drop_path_rate,
+                base_res=vit_config.base_res,
+                attn_drop=vit_config.attn_drop,
+                proj_drop=vit_config.proj_drop,
+                qkv_bias=vit_config.qkv_bias,
+                add_cls_token=vit_config.add_cls_token,
+            )
+            for name in SENSOR_NAMES
+        }
     )
-    lidar_encoder = SerializedPointBEVEncoder(params=params, sensor_names=SENSOR_NAMES)
+    lidar_encoder = PointTransformerBEVEncoder(
+        params=model_params,
+        sensor_names=SENSOR_NAMES,
+        config=ptv3_config,
+    )
     dim = params.bev_params.bev_channels
-    can_encoder = CANEncoder(dim=dim)
+    can_encoder = CANEncoder(dim=dim) if use_can else None
     fusion = LatentFusion(
         dim=dim,
         camera_names=SENSOR_NAMES,
-        camera_channels=dim,
+        camera_channels=vit_config.embed_dim,
         lidar_channels=dim,
-        can_channels=dim,
+        can_channels=dim if use_can else None,
         num_latents=32,
         num_heads=8,
         depth=2,
@@ -138,7 +178,7 @@ def build_model(params: MmpercParams) -> LeJEPA:
     return LeJEPA(encoder, dim=dim, sigreg_weight=0.1)
 
 
-def train(params: MmpercParams, checkpoint_dir: str = "checkpoints-jepa") -> None:
+def train(params: MmpercParams, checkpoint_dir: str = "checkpoints-jepa", use_can: bool = True) -> None:
     device = params.train_config.get_device()
     dataset = A2D2DatasetUnlabeled(params=params, decode_images=True)
     loader = DataLoader(
@@ -147,9 +187,9 @@ def train(params: MmpercParams, checkpoint_dir: str = "checkpoints-jepa") -> Non
         shuffle=params.train_config.shuffle,
         num_workers=params.train_config.num_workers,
         pin_memory=params.train_config.pin_memory,
-        collate_fn=ssl_collate,
+        collate_fn=partial(ssl_collate, use_can=use_can),
     )
-    model = build_model(params).to(device)
+    model = build_model(params, use_can=use_can).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=1e-5)
     os.makedirs(checkpoint_dir, exist_ok=True)
 
@@ -160,7 +200,8 @@ def train(params: MmpercParams, checkpoint_dir: str = "checkpoints-jepa") -> Non
         for lidar_points, camera_images, can_values, cam_meta in loader:
             lidar_points = {name: value.to(device, non_blocking=True) for name, value in lidar_points.items()}
             camera_images = {name: value.to(device, non_blocking=True) for name, value in camera_images.items()}
-            can_values = {name: value.to(device, non_blocking=True) for name, value in can_values.items()}
+            if can_values is not None:
+                can_values = {name: value.to(device, non_blocking=True) for name, value in can_values.items()}
             cam_meta = {name: [meta for meta in values] for name, values in cam_meta.items()}
             output = model(lidar_points, camera_images, cam_meta=cam_meta, can_tokens=can_values, mask_ratio=0.5)
             optimizer.zero_grad(set_to_none=True)
@@ -192,5 +233,10 @@ if __name__ == "__main__":
         help="Path to MMPERC config YAML",
     )
     parser.add_argument("--checkpoint-dir", default="checkpoints-jepa")
+    parser.add_argument("--no-can", action="store_true", help="Train without CAN signals")
     args = parser.parse_args()
-    train(load_yaml(Path(args.path_config), MmpercParams), checkpoint_dir=args.checkpoint_dir)
+    train(
+        load_yaml(Path(args.path_config), MmpercParams),
+        checkpoint_dir=args.checkpoint_dir,
+        use_can=not args.no_can,
+    )

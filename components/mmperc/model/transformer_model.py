@@ -42,7 +42,7 @@ SMALL_GPU_PTV3_CONFIG = PointTransformerV3Config(
 )
 
 
-class _PointTransformerBEVEncoder(nn.Module):
+class PointTransformerBEVEncoder(nn.Module):
     """Adapt PTv3 features to dense BEV.
 
     ``lidar_feature_resolutions`` can be ``None`` (the default full-resolution
@@ -60,7 +60,7 @@ class _PointTransformerBEVEncoder(nn.Module):
     ) -> None:
         super().__init__()
         if config.in_channels != 4:
-            raise ValueError("TransformerModel's PTv3 config must use in_channels=4.")
+            raise ValueError("PointTransformerBEVEncoder's PTv3 config must use in_channels=4.")
         self.sensor_names = list(sensor_names)
         self.calibrations = {
             name: load_sensor_calibration(
@@ -144,7 +144,7 @@ class _PointTransformerBEVEncoder(nn.Module):
 
     def forward(self, points_by_sensor: dict[str, Tensor]) -> Tensor:
         if not points_by_sensor:
-            raise ValueError("No point clouds were provided to TransformerModel.")
+            raise ValueError("No point clouds were provided to PointTransformerBEVEncoder.")
 
         transformed = []
         for sensor_name, points in points_by_sensor.items():
@@ -273,7 +273,7 @@ class TransformerModel(nn.Module):
         assert params.image_scale == 1.0, "Image scaling not support in ViT"
 
         if params.use_lidar:
-            self.lidar_encoder = _PointTransformerBEVEncoder(
+            self.lidar_encoder = PointTransformerBEVEncoder(
                 params,
                 [self._sensor_name],
                 self.ptv3_config,

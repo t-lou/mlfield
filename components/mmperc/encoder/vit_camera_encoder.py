@@ -76,6 +76,7 @@ class ViTCameraEncoder(nn.Module):
             raise ValueError(f"base_res must be a positive multiple of patch_size ({patch_size}), got {base_res}")
 
         self.embed_dim = embed_dim
+        self.out_channels = embed_dim
         self.base_res = base_res
         self.patch_size = patch_size
 
