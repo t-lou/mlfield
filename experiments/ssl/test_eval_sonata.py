@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import pytest
 import yaml
 from components.mmperc.encoder.point_transformer_v3 import PointGridSpec, PointTransformerV3Config
 from experiments.ssl.eval_sonata import (
@@ -175,3 +176,13 @@ def test_evaluator_runs_checkpoint_inference_and_writes_reports():
     assert "step_0000001" in markdown
     assert report["results"][0]["metrics"]["n_points"] == 8
     assert report["results"][0]["per_cloud"][0]["cloud"] == str(cloud)
+
+
+def test_evaluator_exposes_config_loading_error():
+    with TemporaryDirectory() as temp_dir:
+        missing_config = Path(temp_dir) / "missing.yml"
+        with (
+            patch("sys.argv", ["eval_sonata", "--config", str(missing_config)]),
+            pytest.raises(FileNotFoundError),
+        ):
+            main()

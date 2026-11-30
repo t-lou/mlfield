@@ -3,6 +3,9 @@ target-version = "py312"
 line-length = 120
 src = ["components", "experiments", "tools"]
 
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
 [tool.ruff.lint]
 select = [
     "E",    # pycodestyle
@@ -46,6 +49,7 @@ ignore_missing_imports = true
 
 [tool.pyright]
 include = ["components", "experiments", "tools"]
+extraPaths = ["."]
 pythonVersion = "3.12"
 typeCheckingMode = "standard"
 reportMissingImports = false

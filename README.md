@@ -86,14 +86,16 @@ source .envrc  # Load environment variables for import paths
 
 ### **Running Experiments**
 
+The repository root (`.`) is the Python import root. Source `.envrc` to add it to
+`PYTHONPATH`, or run commands with the repository root as the working directory.
+Run project scripts as modules so package imports use that root; import failures
+are intentionally left visible rather than hidden by per-script path fallbacks.
+
 Use one of these patterns:
 
 ```bash
-# As a Python module (preferred for package organization)
+# From the repository root:
 python3 -m experiments.image_dino.dino
-
-# Or with the runpy helper
-runpy experiments/image_dino/dino.py
 ```
 
 ### ONNX Encoder Exports

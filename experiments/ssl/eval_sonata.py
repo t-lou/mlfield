@@ -5,6 +5,7 @@ By default, checkpoints are discovered in ``train.out_dir`` and point clouds in
 checkpoint, changes from the previous checkpoint, and per-cloud metrics in JSON.
 
 Example:
+    # Run from the repository root:
     python -m experiments.ssl.eval_sonata --config experiments/ssl/sonata_config.yml
 """
 
@@ -14,22 +15,16 @@ import argparse
 import gc
 import json
 import re
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import torch
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-from components.utils.config import load_yaml  # noqa: E402
-from components.utils.device import get_device  # noqa: E402
-from experiments.ssl.export_sonata import _load_checkpoint_model  # noqa: E402
-from experiments.ssl.sonata import Sonata, SonataExperimentConfig, SonataFullExport  # noqa: E402
-from experiments.ssl.vis_sonata import (  # noqa: E402
+from components.utils.config import load_yaml
+from components.utils.device import get_device
+from experiments.ssl.export_sonata import _load_checkpoint_model
+from experiments.ssl.sonata import Sonata, SonataExperimentConfig, SonataFullExport
+from experiments.ssl.vis_sonata import (
     _effective_config,
     _load_cloud,
     _read_teacher_temperature,
@@ -261,71 +256,66 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=0, help="Seed for fixed point sampling")
     args = parser.parse_args()
 
-    try:
-        config = load_yaml(args.config, SonataExperimentConfig)
-        checkpoint_dir = args.checkpoint_dir or Path(config.train.out_dir)
-        checkpoints = _discover_checkpoints(checkpoint_dir, args.checkpoints)
-        clouds = _discover_clouds(Path(config.data.data_dir), args.cloud)
-        samples = _load_eval_clouds(clouds, config, args.seed)
-        temperature = _read_teacher_temperature(args.config)
-        device = torch.device(args.device) if args.device else get_device()
+    config = load_yaml(args.config, SonataExperimentConfig)
+    checkpoint_dir = args.checkpoint_dir or Path(config.train.out_dir)
+    checkpoints = _discover_checkpoints(checkpoint_dir, args.checkpoints)
+    clouds = _discover_clouds(Path(config.data.data_dir), args.cloud)
+    samples = _load_eval_clouds(clouds, config, args.seed)
+    temperature = _read_teacher_temperature(args.config)
+    device = torch.device(args.device) if args.device else get_device()
 
-        results = []
-        for checkpoint_path in checkpoints:
-            print(f"Evaluating {checkpoint_path} on {len(samples)} cloud(s)...")
-            model, _ = _load_checkpoint_model(checkpoint_path, args.config, device)
-            model.eval()
-            exported = SonataFullExport(model.teacher, model.cfg.up_cast_level).to(device).eval()
-            per_cloud = [
-                {
-                    "cloud": str(sample.path),
-                    "metrics": _evaluate_cloud(model, exported, sample, device, temperature),
-                }
-                for sample in samples
-            ]
-            metrics = _aggregate_metrics([item["metrics"] for item in per_cloud])
-            overall, checks = build_verdict(metrics)
-            results.append(
-                {
-                    "checkpoint": checkpoint_path.stem,
-                    "path": str(checkpoint_path),
-                    "overall": overall,
-                    "metrics": metrics,
-                    "checks": [
-                        {"level": level, "check": name, "value": value, "hint": hint}
-                        for level, name, value, hint in checks
-                    ],
-                    "per_cloud": per_cloud,
-                }
-            )
-            print(f"  {overall} | entropy={metrics['entropy_norm_unmask']:.3f}")
-            del exported, model
-            gc.collect()
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
-
-        output_path = args.output or checkpoint_dir / "eval_sonata.md"
-        _write_markdown_report(output_path, results, clouds)
-        json_path = output_path.with_suffix(".json")
-        json_path.write_text(
-            json.dumps(
-                {
-                    "config": str(args.config),
-                    "device": str(device),
-                    "teacher_temperature": temperature,
-                    "clouds": [str(path) for path in clouds],
-                    "results": results,
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
+    results = []
+    for checkpoint_path in checkpoints:
+        print(f"Evaluating {checkpoint_path} on {len(samples)} cloud(s)...")
+        model, _ = _load_checkpoint_model(checkpoint_path, args.config, device)
+        model.eval()
+        exported = SonataFullExport(model.teacher, model.cfg.up_cast_level).to(device).eval()
+        per_cloud = [
+            {
+                "cloud": str(sample.path),
+                "metrics": _evaluate_cloud(model, exported, sample, device, temperature),
+            }
+            for sample in samples
+        ]
+        metrics = _aggregate_metrics([item["metrics"] for item in per_cloud])
+        overall, checks = build_verdict(metrics)
+        results.append(
+            {
+                "checkpoint": checkpoint_path.stem,
+                "path": str(checkpoint_path),
+                "overall": overall,
+                "metrics": metrics,
+                "checks": [
+                    {"level": level, "check": name, "value": value, "hint": hint} for level, name, value, hint in checks
+                ],
+                "per_cloud": per_cloud,
+            }
         )
-        print(f"Markdown report: {output_path}")
-        print(f"Detailed metrics: {json_path}")
-        return 0
-    except (FileNotFoundError, ImportError, OSError, RuntimeError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
+        print(f"  {overall} | entropy={metrics['entropy_norm_unmask']:.3f}")
+        del exported, model
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    output_path = args.output or checkpoint_dir / "eval_sonata.md"
+    _write_markdown_report(output_path, results, clouds)
+    json_path = output_path.with_suffix(".json")
+    json_path.write_text(
+        json.dumps(
+            {
+                "config": str(args.config),
+                "device": str(device),
+                "teacher_temperature": temperature,
+                "clouds": [str(path) for path in clouds],
+                "results": results,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    print(f"Markdown report: {output_path}")
+    print(f"Detailed metrics: {json_path}")
+    return 0
 
 
 if __name__ == "__main__":

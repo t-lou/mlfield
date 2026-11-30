@@ -3,19 +3,13 @@
 from __future__ import annotations
 
 import argparse
-import sys
 from dataclasses import replace
 from pathlib import Path
 
 import torch
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-from components.utils.config import load_yaml, load_yaml_recursive  # noqa: E402
-from components.utils.device import get_device  # noqa: E402
-from experiments.ssl.sonata import (  # noqa: E402
+from components.utils.config import load_yaml, load_yaml_recursive
+from components.utils.device import get_device
+from experiments.ssl.sonata import (
     PointTransformerV3Config,
     Sonata,
     SonataConfig,

@@ -1,7 +1,6 @@
-"""A2D2-style calibration JSON -> old loader -> new pinhole geometry. Run from /home/claude/work_int (stub tree with the real loader)."""
+"""A2D2-style calibration checks; run from the project root as a Python module."""
 
 import json
-import sys
 import tempfile
 import warnings
 from pathlib import Path
@@ -9,11 +8,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
-sys.path.insert(0, "/home/claude/work_int")
-from components.utils.calibration import load_camera_pinhole, load_sensor_calibration
-
-pass
 from components.mmperc.fusion.camera_geometry import CameraCalib, calib_from_sensor_calibration
+from components.utils.calibration import load_camera_pinhole, load_sensor_calibration
 
 W, H = 1920, 1208
 K = [[1687.0, 0, 965.0], [0, 1783.0, 604.0], [0, 0, 1]]

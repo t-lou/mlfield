@@ -79,43 +79,24 @@ ml-playground/
 
 ---
 
-## 🔌 How each experiment imports shared components
-Inside `mae/model.py`:
+## 🔌 How experiments import shared components
+The repository root is the Python import root (`.`). Import shared modules by
+their full package path:
 
 ```python
-from common.vit.blocks import TransformerBlock
-from common.datasets.imagenet import ImageNetDataset
+from components.utils.config import load_yaml
+from experiments.ssl.sonata import Sonata
 ```
 
-No need for `python -m mod.mod.func`.  
-No need to install anything globally.
+Run experiments as modules from the repository root:
 
-Just make sure your project root is on `PYTHONPATH`:
-
-### Option A — simplest
-Run experiments from the project root:
-
-```
-cd ml-playground
-python mae/main.py
+```bash
+python -m experiments.ssl.sonata --path-config experiments/ssl/sonata_config.yml
 ```
 
-Python automatically resolves `common.*`.
-
-### Option B — explicit PYTHONPATH
-
-```
-export PYTHONPATH=$PYTHONPATH:/path/to/ml-playground
-python mae/main.py
-```
-
-### Option C — add a tiny bootstrap in each experiment
-
-```python
-import sys, os
-
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-```
+Source `.envrc` to add the repository root to `PYTHONPATH` when running from
+another working directory. Avoid per-script `sys.path` bootstraps so import
+errors expose the missing package or incorrect invocation.
 
 ---
 
