@@ -1,6 +1,8 @@
+import warnings
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
+from typing import Literal
 
 import torch
 import torch.nn.functional as F
@@ -18,7 +20,16 @@ from components.mmperc.encoder.point_transformer_v3 import (
     scatter_ptv3_features_to_bev,
 )
 from components.mmperc.encoder.vit_camera_encoder import ViTCameraEncoder
+from components.mmperc.fusion.camera_geometry import (
+    CameraBEVSampler,
+    CameraCalib,
+    CameraGeometryConfig,
+    bev_cell_xy,
+    calib_from_sensor_calibration,
+    camera_token_set,
+)
 from components.mmperc.fusion.futr_fusion import FuTrFusionBlock
+from components.mmperc.fusion.perceiver_fusion import ModalitySpec, PerceiverFusionBlock, TokenSet
 from components.mmperc.head.bbox2d_head import BBox3dHead
 from components.mmperc.head.semantics_head import FullResSemHead
 from components.utils.calibration import load_sensor_calibration
@@ -251,6 +262,20 @@ class TransformerModel(nn.Module):
     ``None`` uses the default decoded full-resolution output, an integer such as
     ``0`` uses one stage, and a sequence such as ``(0, 2)`` concatenates selected
     stage maps into the BEV channel contract.
+
+    Camera calibration (pinhole intrinsics + extrinsics) is optional everywhere and is used only in the fusion,
+    never inside the ViT, so SSL-pretrained ViT weights and objectives are unaffected:
+
+    * ``fusion_type="perceiver"`` fuses with ``PerceiverFusionBlock``; with calibration every camera token
+      additionally carries its ray direction / camera origin (vehicle frame) and angular footprint
+      (``CameraGeometryConfig``). Without calibration, or for samples where it is dropped, the camera is a plain grid
+      token sequence. The default ``fusion_type="futr"`` keeps the old block (unchanged behaviour), which cannot
+      use calibration.
+    * The calibration comes from ``params.path_calibration`` (the pose via ``load_sensor_calibration``; intrinsics are
+      searched on the same object, or pass them through ``camera_calib`` at call time) and is rescaled to the actual
+      image size automatically, so cameras with different resolutions share one geometric space.
+    * ``geometry.use_bev_sampler`` additionally lifts the camera features into BEV by projecting BEV cells into the
+      image (needs ``geometry.bev_extent`` and the map layout of the LiDAR BEV).
     """
 
     def __init__(
@@ -259,6 +284,10 @@ class TransformerModel(nn.Module):
         vit_config: ViTConfig | None = None,
         ptv3_config: PointTransformerV3Config | None = None,
         lidar_feature_resolutions: int | Sequence[int] | None = None,
+        fusion_type: Literal["perceiver", "futr"] = "futr",
+        geometry: CameraGeometryConfig | None = None,
+        fusion_kwargs: dict | None = None,
+        calibration_image_hw: dict[str, tuple[int, int]] | None = None,
     ) -> None:
         super().__init__()
         if not params.use_lidar and not params.use_camera:
@@ -283,9 +312,58 @@ class TransformerModel(nn.Module):
             camera_encoder = _ViTCameraAdapter(params, self._sensor_name, channels, self.vit_config)
             self.cam_encoder = MultiCameraEncoder({self._sensor_name: camera_encoder})
 
+        if fusion_type not in ("perceiver", "futr"):
+            raise ValueError("fusion_type must be 'perceiver' or 'futr'")
+        self._fusion_type = fusion_type
+        self.geometry_config = geometry if geometry is not None else CameraGeometryConfig()
+        geo = self.geometry_config
+        if fusion_type == "futr" and geometry is not None and geo.enabled:
+            warnings.warn(
+                "FuTrFusionBlock cannot use camera calibration; geometry is ignored (use fusion_type='perceiver')"
+            )
         self._use_fusion = params.use_lidar and params.use_camera
+        # geometry needs a camera and the perceiver fusion; the BEV sampler additionally needs the LiDAR branch
+        self._geometry_on = bool(params.use_camera and geo.enabled and fusion_type == "perceiver")
+        self._camera_modality = f"camera_{self._sensor_name}"
+        self._calibrations: dict[str, object] = {}
+        self._calib_hw = dict(calibration_image_hw or {})
+        self._calib_cache: dict[tuple, CameraCalib | None] = {}
+        if self._geometry_on:
+            try:
+                self._calibrations[self._sensor_name] = load_sensor_calibration(
+                    Path(params.path_calibration), sensor_name=self._sensor_name, sensor_type="camera"
+                )
+            except (OSError, KeyError, ValueError) as err:
+                warnings.warn(f"camera calibration could not be loaded ({err}); running without static geometry")
         if self._use_fusion:
-            self.fusion = FuTrFusionBlock(params=params)
+            if fusion_type == "futr":
+                self.fusion = FuTrFusionBlock(params=params)
+            else:
+                modalities = [ModalitySpec("bev", channels, "grid")]
+                cam_kwargs = {}
+                if self._geometry_on:
+                    cam_kwargs = dict(
+                        geo_dim=7,
+                        geo_num_bands=geo.geo_num_bands,
+                        geo_max_freq=geo.geo_max_freq,
+                        geo_dropout=geo.geo_dropout,
+                    )
+                modalities.append(ModalitySpec(self._camera_modality, channels, "seq", **cam_kwargs))
+                if self._geometry_on and geo.use_bev_sampler:
+                    if geo.bev_extent is None:
+                        raise ValueError("geometry.use_bev_sampler needs geometry.bev_extent=((x0, y0), (x1, y1))")
+                    if not params.use_lidar:
+                        raise ValueError("geometry.use_bev_sampler needs the LiDAR branch for the BEV grid size")
+                    bev_hw = (self.lidar_encoder.out_h, self.lidar_encoder.out_w)
+                    self.cam_bev_sampler = CameraBEVSampler(
+                        bev_hw,
+                        geo.bev_extent,
+                        z_levels=geo.z_levels,
+                        camera_names=[self._sensor_name],
+                        cell_xy=bev_cell_xy(bev_hw, geo.bev_extent, geo.bev_layout),
+                    )
+                    modalities.append(ModalitySpec("cam_bev", channels, "grid", pool_stride=2))
+                self.fusion = PerceiverFusionBlock(params=params, modalities=modalities, **(fusion_kwargs or {}))
 
         if params.pred_bbox:
             self.bbox_head = BBox3dHead(channels)
@@ -299,12 +377,66 @@ class TransformerModel(nn.Module):
             )
         self._params = params
 
+    def _resolve_calib(
+        self,
+        name: str,
+        image_hw: tuple[int, int],
+        override: dict[str, CameraCalib | None] | None,
+    ) -> CameraCalib | None:
+        """Calibration of camera `name` for an image of size `image_hw`, or None (camera used without geometry)."""
+        if override is not None and name in override:
+            calib = override[name]
+            if calib is not None and tuple(calib.image_hw) != tuple(image_hw):
+                raise ValueError(
+                    f"camera_calib['{name}'] is for a {tuple(calib.image_hw)} image but the model got {tuple(image_hw)}; "
+                    "use CameraCalib.transformed(...) for the resize/crop you apply"
+                )
+            return calib
+        if not self._geometry_on or name not in self._calibrations:
+            return None
+        key = (name, tuple(image_hw))
+        if key not in self._calib_cache:
+            self._calib_cache[key] = calib_from_sensor_calibration(
+                self._calibrations[name],
+                tuple(image_hw),
+                axes=self.geometry_config.sensor_axes,
+                calib_hw=self._calib_hw.get(name),
+            )
+        return self._calib_cache[key]
+
+    def _fuse_perceiver(
+        self,
+        lidar_bev: Tensor,
+        camera_tokens: Tensor,
+        camera_feat: Tensor,
+        image: Tensor,
+        camera_calib: dict[str, CameraCalib | None] | None,
+    ) -> Tensor:
+        name = self._sensor_name
+        cam_hw = (int(camera_feat.shape[-2]), int(camera_feat.shape[-1]))
+        calib = self._resolve_calib(name, (int(image.shape[-2]), int(image.shape[-1])), camera_calib)
+        if calib is None:
+            cam_input = TokenSet(camera_tokens, hw=cam_hw)  # plain grid tokens: exactly the uncalibrated behaviour
+        else:
+            B, N, C = camera_tokens.shape
+            grid = camera_tokens.transpose(1, 2).reshape(B, C, *cam_hw)
+            cam_input = camera_token_set(grid, calib, target_angle=self.geometry_config.target_angle)
+        inputs = {"bev": lidar_bev, self._camera_modality: cam_input}
+        if hasattr(self, "cam_bev_sampler"):
+            cam_bev, _ = self.cam_bev_sampler({name: camera_feat}, {name: calib})
+            inputs["cam_bev"] = cam_bev  # None (no calibration) is simply skipped by the fusion
+        return self.fusion.fuse(inputs, bev=lidar_bev)
+
     def forward(
         self,
         points: Tensor,
         image: Tensor,
         cam_meta: dict[str, dict] | None = None,
+        camera_calib: dict[str, CameraCalib | None] | None = None,
     ) -> dict[str, Tensor]:
+        """``camera_calib``: optional ``{sensor_name: CameraCalib | None}`` for the image *as given to the model*
+        (use ``CameraCalib.transformed`` for resize / crop). It overrides the static calibration of that sensor;
+        ``None`` for a sensor forces the camera to run without geometry."""
         lidar_bev = None
         camera_tokens = None
         camera_feat = None
@@ -320,8 +452,11 @@ class TransformerModel(nn.Module):
             camera_skips = skips[self._sensor_name]
 
         if self._use_fusion:
-            cam_hw = camera_feat.shape[-2:]
-            bev_features = self.fusion(lidar_bev, camera_tokens, cam_hw=cam_hw)
+            if self._fusion_type == "futr":
+                cam_hw = camera_feat.shape[-2:]
+                bev_features = self.fusion(lidar_bev, camera_tokens, cam_hw=cam_hw)
+            else:
+                bev_features = self._fuse_perceiver(lidar_bev, camera_tokens, camera_feat, image, camera_calib)
         elif lidar_bev is not None:
             bev_features = lidar_bev
         else:

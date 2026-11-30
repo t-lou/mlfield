@@ -43,12 +43,15 @@ class TokenSet:
     coords: (B, N, D) continuous coordinates (metres, ray directions, ...), needed for "points" modalities
     mask:   (B, N) bool, True = valid token (padding is False), None = all valid
     hw:     (H, W) grid shape of the tokens, for "seq" modalities (overrides the per-call spatial hint)
+    geo_valid: (B,) bool, optional. For "seq" modalities with `geo_dim > 0`: False marks samples whose `coords`
+            (camera ray features) must be ignored, e.g. a rig without calibration. None = all samples valid.
     """
 
     feats: Tensor
     coords: Tensor | None = None
     mask: Tensor | None = None
     hw: tuple[int, int] | None = None
+    geo_valid: Tensor | None = None
 
 
 def pad_point_batch(
@@ -389,6 +392,17 @@ class ModalitySpec:
     num_fourier_bands: int = 16
     # highest Fourier frequency in cycles over the normalized range; ~ range / (2 * smallest cell size)
     max_freq: float = 64.0
+    # Optional geometry for "seq" modalities (e.g. camera ray features from camera_geometry.ray_features).
+    # geo_dim > 0 adds a zero-initialised, gated Fourier embedding of TokenSet.coords to the grid tokens. Without
+    # coords (no calibration) the modality behaves exactly like a plain grid sequence. geo_dropout randomly
+    # ignores the geometry per sample while training so the model also works, and stays calibrated, without it.
+    geo_dim: int = 0
+    geo_num_bands: int = 8
+    geo_max_freq: float = 16.0
+    geo_dropout: float = 0.0
+    # share the geometry -> embedding projection between all modalities with the same geo settings (a ray direction
+    # means the same for every camera); each modality keeps its own gate, i.e. its own learned trust in the geometry
+    geo_share: bool = True
 
 
 class FourierFeatures(nn.Module):
@@ -412,7 +426,14 @@ class ModalityEncoder(nn.Module):
     latents can tell tokens from different sensors apart, Perceiver-IO style),
     and flattens grid modalities into a token sequence."""
 
-    def __init__(self, spec: ModalitySpec, latent_dim: int, pos_cache: PosEmbdCache, modality_index: int):
+    def __init__(
+        self,
+        spec: ModalitySpec,
+        latent_dim: int,
+        pos_cache: PosEmbdCache,
+        modality_index: int,
+        geo_proj: nn.Linear | None = None,
+    ):
         super().__init__()
         self.spec = spec
         self.proj = nn.Linear(spec.in_channels, latent_dim)
@@ -436,6 +457,12 @@ class ModalityEncoder(nn.Module):
                 self.coord_scale = None
         else:
             self.pos_scale = nn.Parameter(torch.tensor(1.0))
+            if spec.geo_dim > 0:
+                if spec.kind != "seq":
+                    raise ValueError(f"{spec.name}: geo_dim only applies to 'seq' modalities")
+                self.geo_fourier = FourierFeatures(spec.geo_dim, spec.geo_num_bands, spec.geo_max_freq)
+                self.geo_proj = geo_proj if geo_proj is not None else nn.Linear(self.geo_fourier.out_dim, latent_dim)
+                self.geo_gate = nn.Parameter(torch.zeros(()))  # identity at init, the model opts in to the geometry
             if spec.num_prefix_tokens > 0:
                 if spec.kind != "seq":
                     raise ValueError(f"{spec.name}: num_prefix_tokens only applies to 'seq' modalities")
@@ -454,8 +481,9 @@ class ModalityEncoder(nn.Module):
         mask = None
         coords = None
         hw = spatial_hint
+        geo_valid = None
         if isinstance(x, TokenSet):
-            feats, coords, mask = x.feats, x.coords, x.mask
+            feats, coords, mask, geo_valid = x.feats, x.coords, x.mask, x.geo_valid
             if x.hw is not None:
                 hw = x.hw
         else:
@@ -512,6 +540,25 @@ class ModalityEncoder(nn.Module):
             else:
                 pos = self._pos_cache.get_1d(n_grid, tokens.shape[-1], feats.device, tokens.dtype)
             tokens_grid = tokens[:, k:] + self.pos_scale * pos.unsqueeze(0)
+            if spec.geo_dim > 0 and coords is not None:
+                if coords.shape[-1] != spec.geo_dim or coords.shape[:2] != (B, n_grid):
+                    raise ValueError(
+                        f"{spec.name}: geometry coords {tuple(coords.shape)} must be (B={B}, {n_grid} grid tokens, "
+                        f"geo_dim={spec.geo_dim})"
+                    )
+                if self.training and spec.geo_dropout > 0.0:
+                    keep = torch.rand(B, device=feats.device) >= spec.geo_dropout
+                    geo_valid = keep if geo_valid is None else (geo_valid & keep)
+                geo = self.geo_proj(self.geo_fourier(coords)).to(tokens_grid.dtype)
+                if geo_valid is not None:
+                    geo = geo * geo_valid.view(-1, 1, 1).to(geo.dtype)
+                tokens_grid = tokens_grid + self.geo_gate * geo
+            elif spec.geo_dim > 0 and self.training and torch.is_grad_enabled():
+                # no calibration in this batch: touch the geometry parameters with an exact zero so that DDP does not
+                # flag them as unused (gradient is zero, not None)
+                tokens_grid = tokens_grid + 0.0 * (
+                    self.geo_gate + self.geo_proj.weight.sum() + self.geo_proj.bias.sum()
+                )
             tokens = tokens_grid if k == 0 else torch.cat([tokens[:, :k] + self.prefix_embed, tokens_grid], dim=1)
 
         else:  # points
@@ -540,6 +587,7 @@ class ModalityRegistry(nn.Module):
         self.dim = dim
         self._pos_cache = PosEmbdCache()
         self.modality_encoders = nn.ModuleDict()
+        self.geo_projs = nn.ModuleDict()  # shared geometry projections, one per (geo_dim, bands, max_freq)
         for spec in modalities:
             self.add_modality(spec)
 
@@ -547,8 +595,14 @@ class ModalityRegistry(nn.Module):
         """Register an additional input modality after construction."""
         if spec.name in self.modality_encoders:
             raise ValueError(f"modality '{spec.name}' is already registered")
+        geo_proj = None
+        if spec.geo_dim > 0 and spec.geo_share:
+            key = f"d{spec.geo_dim}_b{spec.geo_num_bands}_f{str(spec.geo_max_freq).replace('.', 'p')}"
+            if key not in self.geo_projs:
+                self.geo_projs[key] = nn.Linear(spec.geo_dim * (2 * spec.geo_num_bands + 1), self.dim)
+            geo_proj = self.geo_projs[key]
         self.modality_encoders[spec.name] = ModalityEncoder(
-            spec, self.dim, self._pos_cache, len(self.modality_encoders)
+            spec, self.dim, self._pos_cache, len(self.modality_encoders), geo_proj=geo_proj
         )
 
     def encode_with_mask(

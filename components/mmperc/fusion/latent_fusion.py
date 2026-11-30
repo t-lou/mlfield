@@ -75,12 +75,15 @@ class LatentFusion(nn.Module):
         lidar_kind: str = "grid",
         lidar_kwargs: dict | None = None,
         camera_num_prefix_tokens: int = 0,
+        camera_spec_kwargs: dict | None = None,
     ):
         """
         lidar_kind="grid"   : lidar_bev is a (B, C, H, W) BEV grid.
         lidar_kind="points" : lidar_bev is a TokenSet (e.g. from pad_point_batch on PTv3 output); lidar_kwargs are
                               extra ModalitySpec fields such as coord_dim / coord_range / max_freq.
         camera_num_prefix_tokens: CLS / register tokens at the start of every camera's ViT token sequence.
+        camera_spec_kwargs: extra ModalitySpec fields for every camera, e.g. dict(geo_dim=7) for calibrated cameras
+                            (TokenSet with ray features, see camera_geometry.camera_token_set).
         """
         super().__init__()
         self.dim = dim
@@ -95,6 +98,7 @@ class LatentFusion(nn.Module):
                 in_channels=camera_channels,
                 kind="seq",
                 num_prefix_tokens=camera_num_prefix_tokens,
+                **(camera_spec_kwargs or {}),
             )
             for cam_id in self.camera_names
         ]
