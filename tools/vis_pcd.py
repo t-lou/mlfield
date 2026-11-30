@@ -68,6 +68,9 @@ def load_pcd(path: Path, attribute: str) -> tuple[np.ndarray, np.ndarray | None]
 
     xyz = np.column_stack([x, y, z]).astype(np.float32)
     intensity = pc[attribute].numpy().flatten() if has_attribute else None
+    # make sure intensity is float
+    if intensity.dtype is not np.float32:
+        intensity = intensity.astype(np.float32)
     if intensity is not None:
         intensity = np.ascontiguousarray(intensity)
         intensity[~np.isfinite(intensity)] = np.nan
