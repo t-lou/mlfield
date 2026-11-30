@@ -33,8 +33,11 @@ from experiments.ssl.vis_sonata import (
     _load_cloud,
     _map_to_export_lattice,
     _read_config,
+    _read_teacher_temperature,
     _run_onnx_with_logits,
     _voxelize_cloud,
+    build_verdict,
+    compute_metrics,
     output_point_map,
 )
 
@@ -208,6 +211,34 @@ def test_visualizer_reads_experiment_and_model_only_yaml_configs():
 
     assert experiment_config.num_prototypes == 32
     assert model_config.num_prototypes == 16
+
+
+def test_visualizer_uses_teacher_temperature_and_skips_unavailable_view_agreement():
+    logits = np.zeros((4, 4), dtype=np.float32)
+    np.fill_diagonal(logits, 0.6)
+    xyz = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=np.float32)
+
+    metrics, _ = compute_metrics(xyz, logits, logits, None, knn_k=1, teacher_temp=0.07)
+    _, rows = build_verdict(metrics)
+    checks = {name: (level, value) for level, name, value, _ in rows}
+
+    assert metrics["entropy_norm_unmask"] < 0.01
+    assert checks["assignment sharpness"][0] == "PASS"
+    assert checks["mask/unmask view agreement"] == (
+        "INFO",
+        "not assessed (export provides unmasked features only)",
+    )
+    assert "agreement" not in metrics
+
+
+def test_visualizer_reads_teacher_temperature_from_experiment_config():
+    assert _read_teacher_temperature(None) == 0.07
+
+    with TemporaryDirectory() as temp_dir:
+        config_path = Path(temp_dir) / "experiment.yaml"
+        config_path.write_text("model: {}\ntrain:\n  teacher_temp_end: 0.05\n", encoding="utf-8")
+
+        assert _read_teacher_temperature(config_path) == 0.05
 
 
 def test_visualizer_uses_yaml_model_config_for_inference_geometry():

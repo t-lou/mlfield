@@ -1,20 +1,22 @@
 """Diagnose whether Sonata self-supervised training produced a useful model.
 
-No downstream labels needed. Renders four complementary views of the same cloud
+No downstream labels needed. Renders three complementary views of the same cloud
 and prints a PASS/WARN/FAIL health report built from label-free SSL signals:
 
   pca        DINO-style PCA of encoded features -> RGB. Good features give smooth,
              object/part-coherent colors; garbage gives noise or one flat color.
   prototype  Dominant prototype per point (categorical colors). Should form
              compact, spatially coherent regions, using many prototypes.
-  agreement  Does the masked view pick the same prototype as the unmasked view?
-             (green = yes). This is the SSL objective itself; also reports
-             chance-level agreement so a collapsed model can't fake it.
-  confidence Mean max-softmax over both views (robust color range).
+  confidence Mean max-softmax over both prototype heads (robust color range).
 
-Report checks: prototype collapse, mask/unmask agreement vs. chance, prototype
-spatial coherence vs. chance, feature locality (neighbor vs. random cosine),
-feature effective rank (dimensional collapse), near-uniform assignments.
+Report checks: prototype collapse, prototype spatial coherence vs. chance,
+feature locality (neighbor vs. random cosine), feature effective rank
+(dimensional collapse), near-uniform assignments.
+
+The full ONNX export runs both prototype heads on the same unmasked teacher
+features. It cannot measure masked/unmasked-view agreement; that check is
+reported as unavailable rather than comparing unrelated head assignments.
+Assignment confidence uses the configured teacher temperature (or its default).
 
 Caveat: these are collapse / consistency detectors. PASS means "no sign of
 failure", not "good downstream". Thresholds are heuristics; the most reliable use
@@ -49,7 +51,12 @@ from components.dataset.pcd_only_dataset import PcdOnlyFolderDataset
 from components.definitions.bev_params import BevParams
 from components.mmperc.encoder.point_transformer_v3 import PointGridSpec, points_to_voxels, z_order_encode
 from components.utils.config import load_yaml
-from experiments.ssl.sonata import DEFAULT_FEATURE_FIELDS, SonataConfig, SonataExperimentConfig
+from experiments.ssl.sonata import (
+    DEFAULT_FEATURE_FIELDS,
+    SonataConfig,
+    SonataExperimentConfig,
+    SonataTrainConfig,
+)
 
 
 def _read_config(config_path: Path) -> SonataConfig:
@@ -60,6 +67,22 @@ def _read_config(config_path: Path) -> SonataConfig:
     if "model" in values:
         return load_yaml(config_path, SonataExperimentConfig).model
     return load_yaml(config_path, SonataConfig)
+
+
+def _read_teacher_temperature(config_path: Path | None) -> float:
+    temperature = SonataTrainConfig().teacher_temp_end
+    if config_path is not None:
+        with config_path.open(encoding="utf-8") as file:
+            values = yaml.safe_load(file)
+        if not isinstance(values, dict):
+            raise ValueError(f"{config_path}: expected a Sonata configuration mapping")
+        train = values.get("train", {})
+        if not isinstance(train, dict):
+            raise ValueError(f"{config_path}: train must be a configuration mapping")
+        temperature = float(train.get("teacher_temp_end", temperature))
+    if not math.isfinite(temperature) or temperature <= 0:
+        raise ValueError(f"teacher temperature must be finite and positive, got {temperature}")
+    return temperature
 
 
 def _read_ascii_ply_header(file: TextIO, path: Path) -> tuple[int, tuple[str, ...]]:
@@ -292,7 +315,7 @@ def _resolve_onnx_point_count(point_dim: int | str | None, requested_points: int
     return count
 
 
-MODES = ("all", "pca", "prototype", "agreement", "confidence")
+MODES = ("all", "pca", "prototype", "confidence")
 
 
 # --------------------------------------------------------------------------- #
@@ -368,8 +391,10 @@ def _run_onnx_with_logits(
 # --------------------------------------------------------------------------- #
 # Math helpers
 # --------------------------------------------------------------------------- #
-def _softmax(logits: np.ndarray) -> np.ndarray:
-    z = np.asarray(logits, dtype=np.float32)
+def _softmax(logits: np.ndarray, temperature: float = 1.0) -> np.ndarray:
+    if not math.isfinite(temperature) or temperature <= 0:
+        raise ValueError(f"softmax temperature must be finite and positive, got {temperature}")
+    z = np.asarray(logits, dtype=np.float32) / temperature
     z = z - z.max(axis=1, keepdims=True)
     e = np.exp(z)
     return e / e.sum(axis=1, keepdims=True)
@@ -442,11 +467,12 @@ def compute_metrics(
     features: np.ndarray | None,
     knn_k: int = 8,
     seed: int = 0,
+    teacher_temp: float = 0.07,
 ) -> tuple[dict, dict]:
     """Label-free SSL health metrics. Returns (scalar metrics, arrays for plots/views)."""
     rng = np.random.default_rng(seed)
     n, k = unmask_logits.shape
-    p_mask, p_unmask = _softmax(mask_logits), _softmax(unmask_logits)
+    p_mask, p_unmask = _softmax(mask_logits, teacher_temp), _softmax(unmask_logits, teacher_temp)
     pid_m, pid_u = p_mask.argmax(1), p_unmask.argmax(1)
 
     use_m, perp_m = _usage(pid_m, k)
@@ -454,10 +480,10 @@ def compute_metrics(
     conf_m, conf_u = p_mask.max(1), p_unmask.max(1)
     ent_u = -(p_unmask * np.log(p_unmask + 1e-10)).sum(1) / np.log(k)
 
-    agree = pid_m == pid_u
     m: dict = {
         "n_points": int(n),
         "n_prototypes": int(k),
+        "assignment_temperature": float(teacher_temp),
         "finite": bool(np.isfinite(mask_logits).all() and np.isfinite(unmask_logits).all()),
         "n_used_mask": int((use_m > 1e-3).sum()),
         "n_used_unmask": int((use_u > 1e-3).sum()),
@@ -465,17 +491,13 @@ def compute_metrics(
         "perplexity_unmask": perp_u,
         "top1_share_mask": float(use_m.max()),
         "top1_share_unmask": float(use_u.max()),
-        "agreement": float(agree.mean()),
-        "agreement_chance": float((use_m * use_u).sum()),
         "conf_mean": float((conf_m.mean() + conf_u.mean()) / 2),
         "entropy_norm_unmask": float(ent_u.mean()),
     }
-    m["agreement_lift"] = m["agreement"] - m["agreement_chance"]
 
     extras: dict = {
         "pid_mask": pid_m,
         "pid_unmask": pid_u,
-        "agree": agree,
         "conf": (conf_m + conf_u) / 2,
         "usage_mask": use_m,
         "usage_unmask": use_u,
@@ -529,13 +551,11 @@ def build_verdict(m: dict) -> tuple[str, list[tuple[str, str, str, str]]]:
         "one/few prototypes win everywhere: classic SSL collapse (check centering/temperature/Sinkhorn)",
     )
 
-    lift = m["agreement_lift"]
-    lvl = FAIL if lift < 0.05 else WARN if lift < 0.2 else PASS
     add(
-        lvl,
-        "mask/unmask agreement",
-        f"{m['agreement']:.0%} vs chance {m['agreement_chance']:.0%}",
-        "masked view barely predicts the unmasked one: objective not learned",
+        "INFO",
+        "mask/unmask view agreement",
+        "not assessed (export provides unmasked features only)",
+        "both exported heads see the same unmasked teacher features",
     )
 
     if "proto_coherence_lift" in m:
@@ -645,15 +665,9 @@ def build_views(mode: str, m: dict, ex: dict, cmap: str, has_features: bool) -> 
         "compact regions = good, noise / one color = bad",
         _prototype_rgb(ex["pid_unmask"], k),
     )
-    agree_rgb = np.where(ex["agree"][:, None], np.array([0.2, 0.75, 0.35]), np.array([0.85, 0.2, 0.2]))
-    views["agreement"] = View(
-        f"Mask/unmask agreement {m['agreement']:.0%} (chance {m['agreement_chance']:.0%})\n"
-        "green = same prototype, red = differs",
-        _to_u8(agree_rgb),
-    )
     c = ex["conf"]
     views["confidence"] = View(
-        "Prototype confidence (mean max-softmax, both views)",
+        f"Prototype confidence (mean max-softmax, both heads; T={m['assignment_temperature']:g})",
         c.astype(np.float32),
         rgb=False,
         cmap=cmap,
@@ -788,6 +802,7 @@ def main() -> int:
         coord_fields = tuple(f.strip() for f in args.coord_fields.split(",") if f.strip())
         xyz, feat, _ = _load_cloud(args.cloud, coord_fields, None)
         config = _read_config(args.cfg) if args.cfg is not None else SonataConfig()
+        teacher_temp = _read_teacher_temperature(args.cfg)
         config, input_grid = _effective_config(config, None)
         xyz, feat, grid_coord = _voxelize_cloud(xyz, feat, input_grid)
         print(f"Loaded {len(xyz):,} points from {args.cloud}")
@@ -800,7 +815,9 @@ def main() -> int:
             f"features {None if features is None else features.shape}"
         )
 
-        metrics, extras = compute_metrics(xyz_in, mask_logits, unmask_logits, features, args.knn, args.seed)
+        metrics, extras = compute_metrics(
+            xyz_in, mask_logits, unmask_logits, features, args.knn, args.seed, teacher_temp
+        )
         overall, rows = build_verdict(metrics)
         print_report(metrics, overall, rows)
 
