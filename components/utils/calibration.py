@@ -9,6 +9,46 @@ import numpy as np
 
 from components.utils.logger import logger
 
+# A2D2 sensor views are expressed with vehicle-like axes: x forward (for a camera the optical axis), y left, z up.
+# The OpenCV camera axes (x right = image u, y down = image v, z forward) written in those axes are the columns of
+# this matrix: p_view = _VIEW_FROM_CV @ p_cv.
+_VIEW_FROM_CV = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]], dtype=np.float64)
+
+
+def _orthonormalize(rotation: np.ndarray) -> np.ndarray:
+    """Closest proper rotation (the A2D2 view axes are only normalized, not exactly orthogonal)."""
+    u, _, vt = np.linalg.svd(rotation)
+    r = u @ vt
+    if np.linalg.det(r) < 0:
+        u[:, -1] *= -1
+        r = u @ vt
+    return r
+
+
+@dataclass
+class PinholeCamera:
+    """Pinhole camera for geometry code (numpy only). The camera frame is OpenCV: x right, y down, z forward.
+
+    K are intrinsics in pixels of an image of size ``image_hw`` (continuous pixel coordinates, the first pixel
+    spans [0, 1)); ``vehicle_from_camera`` maps camera coordinates to vehicle coordinates: X_veh = R @ X_cam + t.
+    """
+
+    K: np.ndarray
+    vehicle_from_camera: np.ndarray
+    image_hw: tuple[int, int]
+
+    def project(self, points_vehicle: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """(N, 3) vehicle-frame points -> pixel coordinates (N, 2) and depth (N,) along the optical axis."""
+        pose = self.vehicle_from_camera
+        xc = (np.asarray(points_vehicle, dtype=np.float64) - pose[:3, 3]) @ pose[:3, :3]
+        z = xc[:, 2]
+        zs = np.where(np.abs(z) < 1e-9, 1e-9, z)
+        k = self.K.astype(np.float64)
+        y = xc[:, 1] / zs
+        u = k[0, 0] * xc[:, 0] / zs + k[0, 1] * y + k[0, 2]
+        v = k[1, 1] * y + k[1, 2]
+        return np.stack([u, v], axis=-1), z
+
 
 @dataclass
 class SensorPose:
@@ -19,6 +59,9 @@ class SensorPose:
     z_axis: np.ndarray
     vehicle_from_sensor: np.ndarray
     sensor_from_vehicle: np.ndarray
+    # axes convention of the sensor frame: "flu" = x forward, y left, z up (A2D2 views), "opencv" = x right, y down,
+    # z forward. Geometry code reads it instead of guessing.
+    axes: str = "flu"
 
 
 @dataclass
@@ -28,6 +71,52 @@ class SensorCalibration:
     intrinsic: np.ndarray | None = None
     distortion: np.ndarray | None = None
     resolution: tuple[int, int] | None = None
+
+    # ---- pinhole geometry for the multimodal model (additive; nothing above changes) ----------------------------
+    @property
+    def has_pinhole(self) -> bool:
+        return self.intrinsic is not None and self.resolution is not None
+
+    def intrinsic_for(
+        self, image_hw: tuple[int, int] | None = None, crop_xy: tuple[float, float] = (0.0, 0.0)
+    ) -> np.ndarray:
+        """Intrinsics for the image the model actually sees.
+
+        ``image_hw`` is the (H, W) of the model input after an aspect-preserving or per-axis *resize of the whole
+        calibrated image* (default: the calibrated ``resolution``); ``crop_xy`` is the top-left corner of a crop taken
+        from the resized image, in resized pixels. ``intrinsic`` belongs to the undistorted images (CamMatrix).
+        """
+        if self.intrinsic is None or self.resolution is None:
+            raise ValueError(f"Calibration '{self.name}' has no intrinsics / resolution (not a camera).")
+        h0, w0 = self.resolution
+        h, w = (h0, w0) if image_hw is None else (int(image_hw[0]), int(image_hw[1]))
+        sx, sy = w / w0, h / h0
+        k = np.asarray(self.intrinsic, dtype=np.float64).reshape(3, 3).copy()
+        k[0, :] *= sx
+        k[1, :] *= sy
+        k[0, 2] -= crop_xy[0]
+        k[1, 2] -= crop_xy[1]
+        return k.astype(np.float32)
+
+    def vehicle_from_camera(self) -> np.ndarray:
+        """4x4 camera -> vehicle transform with OpenCV camera axes and an exactly orthonormal rotation."""
+        pose = self.pose
+        transform = np.asarray(pose.vehicle_from_sensor, dtype=np.float64).copy()
+        rotation = _orthonormalize(transform[:3, :3])
+        if pose.axes == "flu":
+            rotation = rotation @ _VIEW_FROM_CV
+        elif pose.axes != "opencv":
+            raise ValueError(f"Unsupported sensor axes '{pose.axes}'. Expected 'flu' or 'opencv'.")
+        transform[:3, :3] = rotation
+        return transform
+
+    def to_pinhole(
+        self, image_hw: tuple[int, int] | None = None, crop_xy: tuple[float, float] = (0.0, 0.0)
+    ) -> PinholeCamera:
+        """Pinhole camera (OpenCV camera frame, vehicle-frame pose, intrinsics for ``image_hw``)."""
+        h0, w0 = self.resolution if self.resolution is not None else (None, None)
+        hw = (h0, w0) if image_hw is None else (int(image_hw[0]), int(image_hw[1]))
+        return PinholeCamera(self.intrinsic_for(hw, crop_xy), self.vehicle_from_camera(), tuple(hw))
 
 
 @dataclass
@@ -130,6 +219,16 @@ def load_sensor_calibration(path: Path, sensor_name: str, sensor_type: str = "ca
         return _load_lidar_info(sensor_name, sensor_info)
 
     raise ValueError(f"Unsupported sensor type '{sensor_type}'. Expected 'camera' or 'lidar'.")
+
+
+def load_camera_pinhole(
+    path: Path,
+    sensor_name: str = "front_center",
+    image_hw: tuple[int, int] | None = None,
+    crop_xy: tuple[float, float] = (0.0, 0.0),
+) -> PinholeCamera:
+    """Camera calibration of ``sensor_name`` as a PinholeCamera for the image size the model sees."""
+    return load_sensor_calibration(path, sensor_name, "camera").to_pinhole(image_hw, crop_xy)
 
 
 def load_cams_lidars_calibration(

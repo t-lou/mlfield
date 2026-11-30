@@ -59,6 +59,13 @@ class CameraCalib:
     ) -> CameraCalib:
         """From a sensor pose (4x4, sensor -> vehicle) whose axes are `axes`, plus 3x3 intrinsics for `image_hw`."""
         T = torch.as_tensor(vehicle_from_sensor, dtype=torch.float32).clone()
+        # calibration files often carry only normalized, not exactly orthogonal axes -> nearest proper rotation
+        u, _, vh = torch.linalg.svd(T[:3, :3].double())
+        R = u @ vh
+        if torch.linalg.det(R) < 0:
+            u[:, -1] = -u[:, -1]
+            R = u @ vh
+        T[:3, :3] = R.float()
         if axes == "flu":
             T[:3, :3] = T[:3, :3] @ _FLU_FROM_CV
         elif axes != "opencv":
@@ -146,7 +153,7 @@ def _as_K(x) -> Tensor | None:
 def calib_from_sensor_calibration(
     calibration,
     image_hw: tuple[int, int],
-    axes: Literal["opencv", "flu"] = "opencv",
+    axes: Literal["opencv", "flu", "auto"] = "auto",
     intrinsics=None,
     calib_hw: tuple[int, int] | None = None,
 ) -> CameraCalib | None:
@@ -154,8 +161,11 @@ def calib_from_sensor_calibration(
 
     intrinsics: explicit 3x3 matrix, (fx, fy, cx, cy) or an object/dict with those fields. If omitted the common
         attribute names (intrinsics / intrinsic / camera_matrix / cam_matrix / K ...) are searched on `calibration`.
-    calib_hw: (H, W) the intrinsics were calibrated for. If omitted, width/height style attributes are searched;
-        if none exist K is assumed to refer to `image_hw` (a warning says so).
+    axes: axes convention of the pose. "auto" (default) uses `pose.axes` if present (the A2D2 loader sets "flu"),
+        otherwise "opencv".
+    calib_hw: (H, W) the intrinsics were calibrated for. If omitted, `calibration.resolution` ((H, W), as in
+        SensorCalibration) or width/height style attributes are searched; if none exist K is assumed to refer to
+        `image_hw` (a warning says so).
     Returns the calibration for `image_hw` (the image the backbone sees; K is rescaled by calib_hw -> image_hw),
     or None (with a warning) if no intrinsics can be found, in which case the camera is simply used without geometry.
     """
@@ -164,6 +174,8 @@ def calib_from_sensor_calibration(
     if T is None:
         warnings.warn("calibration has no pose.vehicle_from_sensor; camera geometry disabled for this camera")
         return None
+    if axes == "auto":
+        axes = _lookup(pose, ["axes"]) or "opencv"
     K = _as_K(intrinsics)
     if K is None:
         for holder in (calibration, _lookup(calibration, ["camera", "cam"]), _lookup(calibration, ["intrinsics"])):
@@ -177,6 +189,10 @@ def calib_from_sensor_calibration(
     if K is None:
         warnings.warn("no pinhole intrinsics found on the calibration; pass `intrinsics=`. Geometry disabled.")
         return None
+    if calib_hw is None:
+        res = _lookup(calibration, ["resolution"])
+        if res is not None and len(res) == 2:
+            calib_hw = (int(res[0]), int(res[1]))  # SensorCalibration.resolution is (H, W)
     if calib_hw is None:
         w = _lookup(calibration, ["width", "image_width"])
         h = _lookup(calibration, ["height", "image_height"])
@@ -219,7 +235,7 @@ class CameraGeometryConfig:
     """Options for calibration use in the multimodal model. Everything is optional; defaults change nothing at init."""
 
     enabled: bool = True
-    sensor_axes: Literal["opencv", "flu"] = "opencv"
+    sensor_axes: Literal["opencv", "flu", "auto"] = "auto"
     # pool camera tokens to about this angular size in radians (e.g. 0.03); None keeps the backbone's token grid.
     # Equalizes the token density of cameras with very different resolution / focal length.
     target_angle: float | None = None
