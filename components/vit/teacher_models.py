@@ -251,6 +251,7 @@ class _VitTeacher(TeacherModel):
         input_size: int | None = None,
         input_norm: str = "imagenet",
         use_amp: bool = True,
+        random_init: bool = False,
     ):
         """
         Args:
@@ -265,6 +266,10 @@ class _VitTeacher(TeacherModel):
                 mean / std before the teacher (as in all SSL trainers); "none": the images already
                 are normalized.
             use_amp: bfloat16 autocast on CUDA (the returned features are float32).
+            random_init: CONTROL EXPERIMENT. The architecture is taken from the checkpoint, but the weights are
+                freshly (randomly) initialized and frozen. Distilling from this teacher measures how much of a
+                distillation gain comes from the *architecture / extra supervision signal* and not from the
+                SSL knowledge. Compare against the real teacher with identical settings.
         """
         if input_norm not in ("imagenet", "none"):
             raise ValueError("input_norm must be 'imagenet' or 'none'")
@@ -273,7 +278,13 @@ class _VitTeacher(TeacherModel):
         config, inferred = _config_from_encoder_state(state, variant)
 
         self.encoder = VitEncoder(config=config)
-        self.encoder.load_state_dict(state, strict=True)
+        self.random_init = bool(random_init)
+        if self.random_init:
+            logger.warning(
+                "Teacher uses RANDOM weights (control experiment), the checkpoint only provides the architecture"
+            )
+        else:
+            self.encoder.load_state_dict(state, strict=True)
         for param in self.encoder.parameters():
             param.requires_grad = False
         self.encoder.eval()
@@ -286,6 +297,21 @@ class _VitTeacher(TeacherModel):
         self._use_amp = use_amp
         self._device = torch.device("cpu")
         self._mean = torch.tensor(IMAGENET_MEAN).view(1, 3, 1, 1)
+        self._std = torch.tensor(IMAGENET_STD).view(1, 3, 1, 1)
+        logger.info(
+            f"Loaded {self.NAME} teacher ViT-{inferred}/{config.patch_size} "
+            f"(dim={config.embed_dim}, depth={config.depth}, cls={config.add_cls_token}) from {path}"
+        )
+
+    def to(self, device) -> "_VitTeacher":
+        self._device = torch.device(device)
+        self.encoder = self.encoder.to(self._device)
+        self._mean = self._mean.to(self._device)
+        self._std = self._std.to(self._device)
+        return self
+
+    def eval(self) -> None:
+        self.encoder.eval()
 
     def parameters(self):
         return self.encoder.parameters()
@@ -300,7 +326,7 @@ class _VitTeacher(TeacherModel):
 
     @property
     def model_name(self) -> str:
-        return f"{self.NAME}-{self.variant}"
+        return f"{self.NAME}-{self.variant}" + ("-random" if self.random_init else "")
 
     @property
     def gflops(self) -> float:
@@ -407,7 +433,7 @@ def create_teacher_model(
         teacher_name: Name of the teacher model ('mae', 'dino', 'ijepa', 'none')
         checkpoint_path: Path to a checkpoint file or a checkpoint directory (newest file)
         variant: "auto" (from the checkpoint) or a name like 'small', 'base', 'L' (checked only)
-        **kwargs: ``input_size``, ``input_norm``, ``use_amp`` (see ``_VitTeacher``)
+        **kwargs: ``input_size``, ``input_norm``, ``use_amp``, ``random_init`` (see ``_VitTeacher``)
 
     Returns:
         TeacherModel instance, or None for 'none'.

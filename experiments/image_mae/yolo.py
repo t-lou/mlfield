@@ -436,8 +436,11 @@ class YOLOv8(nn.Module):
       * Teacher (frozen) processes input images independently
       * Extract teacher features at intermediate scale
       * Align teacher features with YOLO P4 backbone output
-      * Add distillation loss: MSE(aligned_teacher_features, yolo_p4_features)
-      * Total loss = detection_loss + lambda_distill * distillation_loss
+      * The teacher tokens are resampled to the P4 grid of the student (the student is NOT pooled down)
+      * Distillation loss: MSE and/or cosine distance between adapter(P4) and the layer-normed teacher tokens,
+        optionally weighted towards object regions (foreground)
+      * Total loss = detection_loss + lambda(t) * distillation_loss, lambda(t) decaying during training
+      * No speed-up / accuracy gain is guaranteed: compare against a baseline and a random-teacher control
 
     SUPPORTED TEACHERS:
     - MAE: Learns by reconstructing masked patches
@@ -485,6 +488,10 @@ class YOLOv8(nn.Module):
         object.__setattr__(self, "teacher_model", teacher_model)
         # Fraction of each training batch the teacher sees (see ``train`` / ``_auto_distill_fraction``)
         self.distill_fraction = 1.0
+        # Distillation loss settings (set by ``train``): "mse", "cosine" or "cosine_mse" (sum of both);
+        # ``distill_fg_floor`` < 1 enables foreground weighting when ``forward`` gets an ``fg_mask``.
+        self.distill_loss_type = "cosine_mse"
+        self.distill_fg_floor = 1.0
 
         self.backbone = YOLOBackbone(
             arch=arch,
@@ -516,13 +523,15 @@ class YOLOv8(nn.Module):
             self.teacher_model.eval()
         return self
 
-    def forward(self, x: torch.Tensor, with_teacher: bool = True) -> tuple:
+    def forward(self, x: torch.Tensor, with_teacher: bool = True, fg_mask: torch.Tensor | None = None) -> tuple:
         """
         Forward pass with optional teacher distillation.
 
         Args:
             x: Input images (B, 3, H, W)
             with_teacher: If False the teacher is skipped (distill_loss = 0), e.g. for pure inference
+            fg_mask: Optional (B, 1, h, w) float mask in [0, 1] (1 = object region, any resolution, B >= the
+                number of images that go through the teacher). Used only if ``distill_fg_floor`` < 1.
 
         Returns:
             predictions: Detection predictions at 3 scales
@@ -544,21 +553,44 @@ class YOLOv8(nn.Module):
             num_images = x.shape[0]
             if self.training and self.distill_fraction < 1.0:
                 num_images = max(1, math.ceil(self.distill_fraction * num_images))
+            student_grid = p4.shape[-2:]
             with torch.no_grad():
                 # Teacher feature map (B, C_teacher, H_teacher, W_teacher), e.g. 14x14 for 224px / patch 16
                 teacher_features, _, _ = self.teacher_model.extract_features(x[:num_images])
+                # Resample the teacher to the student's P4 grid (identity if the grids already match, e.g. a
+                # teacher input of 640px with patch 16). The student keeps its native resolution, so no
+                # spatial detail is averaged away on the student side.
+                if teacher_features.shape[-2:] != student_grid:
+                    teacher_features = F.interpolate(
+                        teacher_features, size=student_grid, mode="bilinear", align_corners=False
+                    )
                 # Standardize every teacher token (no affine): the target no longer depends on the
                 # teacher's feature scale or its few outlier channels.
                 teacher_target = F.layer_norm(
                     teacher_features.permute(0, 2, 3, 1), (teacher_features.shape[1],)
                 ).permute(0, 3, 1, 2)
 
-            # Student side: pool P4 to the teacher grid, then project into the teacher feature space.
-            student_features = F.adaptive_avg_pool2d(p4[:num_images], teacher_target.shape[-2:])
-            student_features = self.backbone.teacher_adapter(student_features)
+            # Student side: native P4 grid, projected into the teacher feature space.
+            student_features = self.backbone.teacher_adapter(p4[:num_images]).float()
 
-            # Distillation loss: MSE to the (fixed) standardized teacher features
-            distill_loss = F.mse_loss(student_features.float(), teacher_target)
+            # Per-token loss maps (B, H, W)
+            loss_map = 0.0
+            if self.distill_loss_type in ("mse", "cosine_mse"):
+                loss_map = loss_map + (student_features - teacher_target).pow(2).mean(dim=1)
+            if self.distill_loss_type in ("cosine", "cosine_mse"):
+                loss_map = loss_map + 1.0 - F.cosine_similarity(student_features, teacher_target, dim=1, eps=1e-6)
+            if not isinstance(loss_map, torch.Tensor):
+                raise ValueError(
+                    f"distill_loss_type must be 'mse', 'cosine' or 'cosine_mse', got {self.distill_loss_type!r}"
+                )
+
+            if fg_mask is not None and self.distill_fg_floor < 1.0:
+                weight = F.interpolate(fg_mask[:num_images].float(), size=student_grid, mode="area")[:, 0]
+                weight = self.distill_fg_floor + (1.0 - self.distill_fg_floor) * weight.clamp(0, 1)
+                # normalize per batch so that lambda keeps its meaning (the mean weight is 1)
+                weight = weight / weight.mean().clamp(min=1e-6)
+                loss_map = loss_map * weight
+            distill_loss = loss_map.mean()
 
         return (p3_pred, p4_pred, p5_pred), distill_loss
 
@@ -1174,6 +1206,38 @@ def _student_gflops(arch: YOLOArchConfig, num_classes: int, image_size: int) -> 
     return counter.get_total_flops() / 1e9
 
 
+def _foreground_mask(targets, height, width, device):
+    """(B, 1, height, width) float mask, 1 inside any ground-truth box (targets: per image (n, 5) normalized xywh+class)."""
+    mask = torch.zeros(len(targets), 1, height, width, device=device)
+    flat = _flatten_targets(targets, device)
+    if flat is None:
+        return mask
+    boxes, batch_ids = flat
+    xs = (torch.arange(width, device=device, dtype=torch.float32) + 0.5) / width
+    ys = (torch.arange(height, device=device, dtype=torch.float32) + 0.5) / height
+    half_w, half_h = boxes[:, 2] / 2, boxes[:, 3] / 2
+    in_x = (xs[None] >= (boxes[:, 0] - half_w)[:, None]) & (xs[None] <= (boxes[:, 0] + half_w)[:, None])  # (N, W)
+    in_y = (ys[None] >= (boxes[:, 1] - half_h)[:, None]) & (ys[None] <= (boxes[:, 1] + half_h)[:, None])  # (N, H)
+    inside = (in_y[:, :, None] & in_x[:, None, :]).float()  # (N, H, W)
+    mask[:, 0].index_add_(0, batch_ids, inside)
+    return mask.clamp_(max=1.0)
+
+
+def _distill_weight_at(base_weight, schedule, progress, final_fraction):
+    """Distillation weight at ``progress`` in [0, 1] of training: "constant", "linear" or "cosine" decay to
+    ``final_fraction * base_weight``."""
+    if schedule == "constant":
+        return base_weight
+    progress = min(max(progress, 0.0), 1.0)
+    if schedule == "linear":
+        factor = 1.0 - progress
+    elif schedule == "cosine":
+        factor = 0.5 * (1.0 + math.cos(math.pi * progress))
+    else:
+        raise ValueError(f"distill_schedule must be 'constant', 'linear' or 'cosine', got {schedule!r}")
+    return base_weight * (final_fraction + (1.0 - final_fraction) * factor)
+
+
 def _auto_distill_fraction(teacher_gflops: float, student_gflops: float, max_overhead: float = 0.5) -> float:
     """Largest batch fraction for which the teacher adds at most ``max_overhead`` to a training step.
 
@@ -1303,6 +1367,11 @@ def train(
     grad_clip: float = 10.0,
     eval_ap: bool = True,
     distill_batch_fraction: float | str = "auto",
+    distill_loss_type: str = "cosine_mse",
+    distill_schedule: str = "cosine",
+    distill_final_fraction: float = 0.0,
+    distill_fg_floor: float = 1.0,
+    teacher_random_init: bool = False,
 ):
     """Train YOLO with flexible architecture and optional knowledge distillation.
 
@@ -1322,7 +1391,14 @@ def train(
         batch_size: Batch size (32-64 for 30GB GPU, 4-8 for 4GB testing)
         learning_rate: Peak learning rate for the SGD optimizer
         save_dir: Directory to save model checkpoints
-        distill_weight: Weight for the distillation loss term
+        distill_weight: Weight for the distillation loss term (the value at the start of training)
+        distill_loss_type: "mse", "cosine" or "cosine_mse" (sum) between adapter(P4) and the layer-normed teacher tokens
+        distill_schedule: "constant", "linear" or "cosine": how the distillation weight decays over the whole run
+            (the detection loss should dominate at the end, the teacher is a prior and not the target)
+        distill_final_fraction: Weight at the end of training as a fraction of ``distill_weight``
+        distill_fg_floor: 1.0 = every cell counts equally; < 1 weights cells inside ground-truth boxes
+            with 1 and background cells with this value (the mean weight is normalized to 1)
+        teacher_random_init: Control experiment, the teacher has the checkpoint's architecture but random weights
         max_steps: Maximum number of training steps (default: -1, meaning no limit)
         num_workers: Number of DataLoader workers
         seed: Random seed for model init and data shuffling
@@ -1380,6 +1456,7 @@ def train(
         device,
         input_size=teacher_input_size,
         input_norm=teacher_input_norm,
+        random_init=teacher_random_init,
     )
     train_loader, val_loader = _create_detection_loaders(data_root, config, num_workers, seed)
 
@@ -1411,7 +1488,7 @@ def train(
         logger.info("No teacher model - training baseline YOLO")
     else:
         logger.info(f"✓ Using {teacher_model.model_name} teacher - training WITH knowledge distillation")
-        logger.info("  Benefit: Faster convergence, better generalization")
+        logger.info("  Whether this helps must be measured (baseline run, optionally --teacher-random-init control)")
 
     if teacher_model is not None:
         teacher_gflops = getattr(teacher_model, "gflops", None)
@@ -1429,6 +1506,13 @@ def train(
             if not 0.0 < fraction <= 1.0:
                 raise ValueError(f"distill_batch_fraction must be in (0, 1] or 'auto', got {distill_batch_fraction!r}")
         model.distill_fraction = fraction
+        if distill_loss_type not in ("mse", "cosine", "cosine_mse"):
+            raise ValueError(f"distill_loss_type must be 'mse', 'cosine' or 'cosine_mse', got {distill_loss_type!r}")
+        model.distill_loss_type = distill_loss_type
+        model.distill_fg_floor = float(distill_fg_floor)
+        if not 0.0 < model.distill_fg_floor <= 1.0:
+            raise ValueError(f"distill_fg_floor must be in (0, 1], got {distill_fg_floor!r}")
+        _distill_weight_at(distill_weight, distill_schedule, 0.0, distill_final_fraction)  # validates the schedule
 
     _restore_training_state(model, optimizer, save_dir, start_epoch, device, ema=ema, scaler=scaler)
 
@@ -1463,14 +1547,23 @@ def train(
                 group["lr"] = learning_rate_at(epoch, i_step - 1)
             optimizer.zero_grad(set_to_none=True)
 
+            progress = (epoch * steps_per_epoch + i_step - 1) / max(total_epochs * steps_per_epoch, 1)
+            current_distill_weight = _distill_weight_at(
+                distill_weight, distill_schedule, progress, distill_final_fraction
+            )
+            # a (nearly) zero weight, e.g. at the end of the decay, does not need the teacher forward at all
+            use_teacher = teacher_model is not None and current_distill_weight > 1e-8
+            fg_mask = None
+            if use_teacher and distill_fg_floor < 1.0:
+                fg_mask = _foreground_mask(targets, images.shape[-2] // 16, images.shape[-1] // 16, device)
             with amp_context:
-                predictions, distill_loss = model(images)
+                predictions, distill_loss = model(images, with_teacher=use_teacher, fg_mask=fg_mask)
             # the loss is computed in float32
             predictions = [p.float() for p in predictions]
             detection_loss = compute_yolo_loss(
                 predictions, targets, num_classes=config.num_classes, device=device, loss_type=loss_type
             )
-            loss = detection_loss + distill_weight * distill_loss.float()
+            loss = detection_loss + current_distill_weight * distill_loss.float()
 
             if scaler is not None:
                 scaler.scale(loss).backward()
@@ -1595,7 +1688,30 @@ def main():
     parser.add_argument(
         "--save-dir", type=str, default="yolo_checkpoints", help="Directory to save checkpoints and logs"
     )
-    parser.add_argument("--distill-weight", type=float, default=0.1, help="Weight for knowledge distillation loss")
+    parser.add_argument(
+        "--distill-weight", type=float, default=0.1, help="Weight for knowledge distillation loss (start value)"
+    )
+    parser.add_argument("--distill-loss", choices=["mse", "cosine", "cosine_mse"], default="cosine_mse")
+    parser.add_argument(
+        "--distill-schedule",
+        choices=["constant", "linear", "cosine"],
+        default="cosine",
+        help="Decay of the distillation weight over the run",
+    )
+    parser.add_argument(
+        "--distill-final-fraction",
+        type=float,
+        default=0.0,
+        help="Distillation weight at the end as a fraction of --distill-weight",
+    )
+    parser.add_argument(
+        "--distill-fg-floor", type=float, default=1.0, help="Weight of background cells (1.0 = no foreground weighting)"
+    )
+    parser.add_argument(
+        "--teacher-random-init",
+        action="store_true",
+        help="Control: teacher with the checkpoint's architecture but random weights",
+    )
     parser.add_argument(
         "--max-steps",
         type=int,
@@ -1656,6 +1772,11 @@ def main():
         grad_clip=args.grad_clip,
         eval_ap=not args.no_eval_ap,
         distill_batch_fraction=args.distill_batch_fraction,
+        distill_loss_type=args.distill_loss,
+        distill_schedule=args.distill_schedule,
+        distill_final_fraction=args.distill_final_fraction,
+        distill_fg_floor=args.distill_fg_floor,
+        teacher_random_init=args.teacher_random_init,
     )
 
 
