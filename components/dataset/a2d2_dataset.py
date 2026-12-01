@@ -1,4 +1,6 @@
+import io
 import json
+import os
 import tarfile
 from enum import Enum
 from pathlib import Path, PurePosixPath
@@ -63,6 +65,10 @@ class A2D2Dataset(Dataset):
         self._name = "cam_front_center"
         self._root_parsing = "camera"
         self._tar = None
+        self._tar_pid = -1
+        # name -> (data offset, size) of every cam_front_center member, built once in the main process. Workers only
+        # seek into the tar; they neither re-scan the archive nor do the O(n) name lookup of tarfile.extractfile(str).
+        self._offsets: dict[str, tuple[int, int]] = {}
         self._members: frozenset[str] = frozenset()
         self.color_to_class: dict[tuple[int, int, int], int] = {}
         self.class_to_color: dict[int, tuple[int, int, int]] = {}
@@ -85,8 +91,16 @@ class A2D2Dataset(Dataset):
 
     def _init_archive(self, split: Split) -> None:  # noqa: C901
         with tarfile.open(self.path_tar, mode="r") as tar:
-            all_members = [member.name for member in tar.getmembers()]
+            tar_members = tar.getmembers()
+            all_members = [member.name for member in tar_members]
             self.color_to_class, self.class_to_color, self.class_to_name = self._load_semantic_mapping(tar, all_members)
+            needle_offsets = f"/{self._name}/"
+            self._offsets = {
+                m.name: (m.offset_data, m.size)
+                for m in tar_members
+                if m.isfile() and m.name.count("/") == 4 and needle_offsets in m.name
+            }
+            del tar_members
 
         assert max(p.count("/") for p in all_members) == 4  # "path/start_time/sensor_type/sensor_name/filename"
 
@@ -144,9 +158,13 @@ class A2D2Dataset(Dataset):
             self.indexing = indexing[:]
 
     def _get_tar(self) -> tarfile.TarFile:
-        if self._tar is None:
-            # Keep one lazy handle per dataset process; __getstate__ and __del__ manage its lifecycle.
+        pid = os.getpid()
+        if self._tar is None or self._tar_pid != pid:
+            # One handle per process. A forked DataLoader worker inherits the parent's open file with the SAME file
+            # offset, so concurrent seek+read from several workers would return mixed-up bytes: always reopen after
+            # a fork (the inherited handle is only dropped, not closed, to leave the parent's untouched).
             self._tar = tarfile.open(self.path_tar, mode="r")  # noqa: SIM115
+            self._tar_pid = pid
         return self._tar
 
     def __getstate__(self) -> dict:
@@ -206,50 +224,50 @@ class A2D2Dataset(Dataset):
 
         return fc_frames
 
-    def load_img(self, path: PurePosixPath, mode: str) -> np.ndarray:
-        tar = self._get_tar()
-        fileobj = tar.extractfile(str(path))
-        if fileobj is None:
-            raise FileNotFoundError(f"Image file {path} not found in tar")
+    def _read_member(self, path: PurePosixPath | str, what: str) -> bytes:
+        """Raw bytes of a tar member by direct seek (offsets were indexed once at construction)."""
+        entry = self._offsets.get(str(path))
+        if entry is None:
+            raise FileNotFoundError(f"{what} file {path} not found in tar")
+        fileobj = self._get_tar().fileobj
+        fileobj.seek(entry[0])
+        data = fileobj.read(entry[1])
+        if len(data) != entry[1]:
+            raise OSError(f"Short read for {path}: expected {entry[1]} bytes, got {len(data)}")
+        return data
 
-        # tarfile's extractfile() handle is seekable in non-streaming ("r") mode, so
-        # PIL can decode straight from it. .convert() forces the full decode before
-        # we close the handle, so we skip the extra fileobj.read() -> BytesIO copy.
-        with fileobj:
-            img = Image.open(fileobj).convert(mode)
-        return np.array(img)
+    def load_img(self, path: PurePosixPath, mode: str) -> np.ndarray:
+        with Image.open(io.BytesIO(self._read_member(path, "Image"))) as img:
+            return np.array(img.convert(mode))
 
     def load_lidar(self, path: PurePosixPath) -> tuple[np.ndarray, np.ndarray]:
-        tar = self._get_tar()
-        fileobj = tar.extractfile(str(path))
-        if fileobj is None:
-            raise FileNotFoundError(f"LIDAR file {path} not found in tar")
-
-        # np.load on an .npz is lazy (zip member arrays are decompressed on access),
-        # so every array we need must be pulled out while both the NpzFile and the
-        # underlying tar member handle are still open.
-        with fileobj, np.load(fileobj) as data:
+        # np.load on an .npz is lazy (zip member arrays are decompressed on access), so every array we need is pulled
+        # out while the NpzFile is still open.
+        with np.load(io.BytesIO(self._read_member(path, "LIDAR"))) as data:
             points = data["points"]
             reflectance = data["reflectance"][:, None]
-            arr = np.concatenate([points, reflectance], axis=1).astype(np.float16)
-            n = min(arr.shape[0], self.params.num_lidar_points)
+            # float32: float16 has only 11 mantissa bits, i.e. 3 cm steps at 32-64 m and 6 cm beyond, which is
+            # quantization noise of the same size as the sensor noise (the model converts to float32 anyway).
+            arr = np.concatenate([points, reflectance], axis=1).astype(np.float32)
+            timestamp = data["timestamp"]
+            total = arr.shape[0]
+            n = min(total, self.params.num_lidar_points)
+            if total > n:
+                # evenly spaced subsample instead of arr[:n]: the sweep is ordered, so cutting the tail would drop
+                # whole sectors / one of the merged lidars systematically. Identical to before when total <= cap.
+                keep = np.linspace(0, total - 1, n).round().astype(np.int64)
+                arr, timestamp = arr[keep], timestamp[keep]
 
             padded = np.zeros((self.params.num_lidar_points, arr.shape[1]), dtype=arr.dtype)
             padded[:n] = arr[:n]
 
             padded_timestamp = np.zeros((self.params.num_lidar_points,), dtype=np.int64)
-            padded_timestamp[:n] = data["timestamp"][:n]
+            padded_timestamp[:n] = timestamp[:n]
 
         return padded, padded_timestamp
 
     def load_boxes(self, path: PurePosixPath) -> np.ndarray:
-        tar = self._get_tar()
-        fileobj = tar.extractfile(str(path))
-        if fileobj is None:
-            raise FileNotFoundError(f"3D box file {path} not found in tar")
-
-        with fileobj:
-            data = json.load(fileobj)  # json.load reads from the handle itself, no BytesIO needed
+        data = json.loads(self._read_member(path, "3D box"))
 
         boxes: list[list[float]] = [obj["center"] + obj["size"] + [obj["rot_angle"]] for obj in data.values()]
 

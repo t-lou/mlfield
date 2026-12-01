@@ -42,6 +42,12 @@ class CameraCalib:
     K: Tensor  # (3, 3)
     vehicle_from_cam: Tensor  # (4, 4)
     image_hw: tuple[int, int]  # (H, W) of the image K refers to
+    # Optional lens distortion of the image (None = the image is rectified / pinhole). Coefficients live in
+    # normalized image coordinates, so they do not change with resize / crop; only K does.
+    #   "brown":   OpenCV order (k1, k2, p1, p2, k3)            -> tele / normal lenses
+    #   "fisheye": OpenCV equidistant model (k1, k2, k3, k4)    -> wide-angle fisheye lenses
+    dist: Tensor | None = None
+    dist_model: Literal["brown", "fisheye"] | None = None
 
     @staticmethod
     def from_params(
@@ -56,8 +62,12 @@ class CameraCalib:
         K,
         image_hw: tuple[int, int],
         axes: Literal["opencv", "flu"] = "opencv",
+        dist=None,
+        dist_model: Literal["brown", "fisheye"] | None = None,
     ) -> CameraCalib:
-        """From a sensor pose (4x4, sensor -> vehicle) whose axes are `axes`, plus 3x3 intrinsics for `image_hw`."""
+        """From a sensor pose (4x4, sensor -> vehicle) whose axes are `axes`, plus 3x3 intrinsics for `image_hw`.
+
+        dist / dist_model: optional lens distortion of the image the intrinsics belong to (see `CameraCalib`)."""
         T = torch.as_tensor(vehicle_from_sensor, dtype=torch.float32).clone()
         # calibration files often carry only normalized, not exactly orthogonal axes -> nearest proper rotation
         u, _, vh = torch.linalg.svd(T[:3, :3].double())
@@ -70,7 +80,14 @@ class CameraCalib:
             T[:3, :3] = T[:3, :3] @ _FLU_FROM_CV
         elif axes != "opencv":
             raise ValueError("axes must be 'opencv' or 'flu'")
-        return CameraCalib(torch.as_tensor(K, dtype=torch.float32).reshape(3, 3), T, tuple(image_hw))
+        d = None if dist is None or dist_model is None else torch.as_tensor(dist, dtype=torch.float32).reshape(-1)
+        return CameraCalib(
+            torch.as_tensor(K, dtype=torch.float32).reshape(3, 3),
+            T,
+            tuple(image_hw),
+            d,
+            dist_model if d is not None else None,
+        )
 
     def transformed(
         self,
@@ -88,21 +105,86 @@ class CameraCalib:
         K[1, 2] = K[1, 2] * sy - y0
         if new_hw is None:
             new_hw = (round(self.image_hw[0] * sy), round(self.image_hw[1] * sx))
-        return CameraCalib(K, self.vehicle_from_cam, tuple(new_hw))
+        return CameraCalib(K, self.vehicle_from_cam, tuple(new_hw), self.dist, self.dist_model)
 
     def to(self, device) -> CameraCalib:
-        return CameraCalib(self.K.to(device), self.vehicle_from_cam.to(device), self.image_hw)
+        d = None if self.dist is None else self.dist.to(device)
+        return CameraCalib(self.K.to(device), self.vehicle_from_cam.to(device), self.image_hw, d, self.dist_model)
+
+
+def _pad(d: Tensor, n: int) -> list[Tensor]:
+    d = d.reshape(-1)
+    return [d[i] if i < d.numel() else d.new_zeros(()) for i in range(n)]
+
+
+def _fisheye_theta_d(theta: Tensor, k: list[Tensor]) -> Tensor:
+    t2 = theta * theta
+    return theta * (1 + t2 * (k[0] + t2 * (k[1] + t2 * (k[2] + t2 * k[3]))))
+
+
+def _distort_normalized(xy: Tensor, dist: Tensor, model: str) -> Tensor:
+    """Brown model: undistorted normalized coordinates (..., 2) -> distorted ones (OpenCV k1 k2 p1 p2 k3)."""
+    k1, k2, p1, p2, k3 = _pad(dist, 5)
+    x, y = xy[..., 0], xy[..., 1]
+    r2 = x * x + y * y
+    radial = 1 + r2 * (k1 + r2 * (k2 + r2 * k3))
+    xd = x * radial + 2 * p1 * x * y + p2 * (r2 + 2 * x * x)
+    yd = y * radial + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y
+    return torch.stack([xd, yd], dim=-1)
+
+
+def project_cam(calib: CameraCalib, xc: Tensor) -> tuple[Tensor, Tensor]:
+    """Camera-frame points (..., 3) (OpenCV axes) -> pixels (..., 2) of the calibrated image and depth z (...,).
+
+    Pinhole, Brown (tele) or OpenCV-fisheye projection depending on `calib.dist_model`. Points behind the camera are
+    not masked here (callers use z > 0); the result for them is finite but meaningless."""
+    K = calib.K.to(xc)
+    x, y, z = xc[..., 0], xc[..., 1], xc[..., 2]
+    if calib.dist is not None and calib.dist_model == "fisheye":
+        k = _pad(calib.dist.to(xc), 4)
+        r = torch.sqrt(x * x + y * y).clamp(min=1e-9)
+        s = _fisheye_theta_d(torch.atan2(r, z), k) / r  # also valid for rays beyond 90 degrees
+        xd, yd = x * s, y * s
+    else:
+        zs = z.clamp(min=1e-6)
+        xd, yd = x / zs, y / zs
+        if calib.dist is not None and calib.dist_model == "brown":
+            xyd = _distort_normalized(torch.stack([xd, yd], dim=-1), calib.dist.to(xc), "brown")
+            xd, yd = xyd[..., 0], xyd[..., 1]
+    return torch.stack([K[0, 0] * xd + K[0, 2], K[1, 1] * yd + K[1, 2]], dim=-1), z
+
+
+def _rays_from_distorted(xyd: Tensor, dist: Tensor, model: str, iters: int = 12) -> Tensor:
+    """Inverse of the lens model: distorted normalized coordinates (..., 2) -> unit rays (..., 3), camera frame."""
+    xd, yd = xyd[..., 0], xyd[..., 1]
+    if model == "fisheye":
+        k = _pad(dist.to(xyd), 4)
+        rd = torch.sqrt(xd * xd + yd * yd)
+        theta = rd.clone()
+        for _ in range(iters):  # Newton on theta_d(theta) = rd
+            t2 = theta * theta
+            f = _fisheye_theta_d(theta, k) - rd
+            df = 1 + t2 * (3 * k[0] + t2 * (5 * k[1] + t2 * (7 * k[2] + t2 * 9 * k[3])))
+            theta = (theta - f / df.clamp(min=1e-3)).clamp(0.0, math.pi)
+        s = torch.sin(theta) / rd.clamp(min=1e-9)
+        return torch.stack([xd * s, yd * s, torch.cos(theta)], dim=-1)
+    k1, k2, p1, p2, k3 = _pad(dist.to(xyd), 5)
+    x, y = xd.clone(), yd.clone()
+    for _ in range(iters):  # fixed point, as in cv::undistortPoints
+        r2 = x * x + y * y
+        radial = 1 + r2 * (k1 + r2 * (k2 + r2 * k3))
+        dx = 2 * p1 * x * y + p2 * (r2 + 2 * x * x)
+        dy = p1 * (r2 + 2 * y * y) + 2 * p2 * x * y
+        x, y = (xd - dx) / radial, (yd - dy) / radial
+    return F.normalize(torch.stack([x, y, torch.ones_like(x)], dim=-1), dim=-1)
 
 
 def project_points(calib: CameraCalib, points_vehicle: Tensor) -> tuple[Tensor, Tensor]:
-    """(N, 3) vehicle-frame points -> pixel coordinates (N, 2) and depth (N,). Use it to sanity-check a loader."""
+    """(N, 3) points in the calibration's reference frame -> pixel coordinates (N, 2) and depth (N,).
+
+    Use it to sanity-check a loader. Includes the lens distortion if the calibration has one."""
     R, t = calib.vehicle_from_cam[:3, :3], calib.vehicle_from_cam[:3, 3]
-    xc = (points_vehicle - t) @ R  # R^T (X - t)
-    z = xc[:, 2]
-    zs = z.clamp(min=1e-6)
-    K = calib.K
-    uv = torch.stack([K[0, 0] * xc[:, 0] / zs + K[0, 2], K[1, 1] * xc[:, 1] / zs + K[1, 2]], dim=-1)
-    return uv, z
+    return project_cam(calib, (points_vehicle - t) @ R)  # R^T (X - t)
 
 
 def axes_inlier_fraction(vehicle_from_sensor, K, image_hw: tuple[int, int], points_vehicle: Tensor) -> dict[str, float]:
@@ -156,6 +238,8 @@ def calib_from_sensor_calibration(
     axes: Literal["opencv", "flu", "auto"] = "auto",
     intrinsics=None,
     calib_hw: tuple[int, int] | None = None,
+    undistorted: bool = False,
+    reference=None,
 ) -> CameraCalib | None:
     """Best-effort bridge from a loaded sensor calibration (`.pose.vehicle_from_sensor` + intrinsics) to CameraCalib.
 
@@ -166,6 +250,11 @@ def calib_from_sensor_calibration(
     calib_hw: (H, W) the intrinsics were calibrated for. If omitted, `calibration.resolution` ((H, W), as in
         SensorCalibration) or width/height style attributes are searched; if none exist K is assumed to refer to
         `image_hw` (a warning says so).
+    undistorted: False (default) = the images are the raw, distorted ones (A2D2 PNGs): the original intrinsics plus the
+        lens model (`intrinsic_original`, `distortion`, `lens` on the calibration) are used when available. True =
+        the images were rectified, use the plain pinhole `intrinsic`. Ignored when `intrinsics` is given.
+    reference: another sensor calibration whose view frame is the frame of the points / BEV (e.g. front_center for
+        the labeled A2D2 data, whose lidar points and boxes are in that camera's frame). None = vehicle frame.
     Returns the calibration for `image_hw` (the image the backbone sees; K is rescaled by calib_hw -> image_hw),
     or None (with a warning) if no intrinsics can be found, in which case the camera is simply used without geometry.
     """
@@ -176,7 +265,20 @@ def calib_from_sensor_calibration(
         return None
     if axes == "auto":
         axes = _lookup(pose, ["axes"]) or "opencv"
+    if reference is not None:
+        ref_pose = _lookup(_lookup(reference, ["pose"]), ["vehicle_from_sensor"])
+        if ref_pose is None:
+            warnings.warn("reference calibration has no pose; camera geometry disabled for this camera")
+            return None
+        T = torch.linalg.inv(_orthonormal_pose(ref_pose)) @ _orthonormal_pose(T)
+    dist, dist_model = None, None
     K = _as_K(intrinsics)
+    if K is None and not undistorted:
+        k_orig = _as_K(_lookup(calibration, ["intrinsic_original"]))
+        d = _lookup(calibration, ["distortion"])
+        lens = _lookup(calibration, ["lens"])
+        if k_orig is not None and d is not None and lens in ("Fisheye", "Telecam"):
+            K, dist, dist_model = k_orig, d, ("fisheye" if lens == "Fisheye" else "brown")
     if K is None:
         for holder in (calibration, _lookup(calibration, ["camera", "cam"]), _lookup(calibration, ["intrinsics"])):
             if holder is None:
@@ -201,10 +303,57 @@ def calib_from_sensor_calibration(
         else:
             warnings.warn("calibration image size unknown: assuming the intrinsics refer to the model input size")
             calib_hw = tuple(image_hw)
-    calib = CameraCalib.from_sensor(T, K, calib_hw, axes)
+    calib = CameraCalib.from_sensor(T, K, calib_hw, axes, dist=dist, dist_model=dist_model)
     if tuple(calib_hw) != tuple(image_hw):
         calib = calib.transformed(scale=(image_hw[1] / calib_hw[1], image_hw[0] / calib_hw[0]), new_hw=tuple(image_hw))
     return calib
+
+
+def _orthonormal_pose(T) -> Tensor:
+    """4x4 pose as float64 with the rotation replaced by the nearest proper rotation."""
+    T = torch.as_tensor(T, dtype=torch.float64).clone()
+    u, _, vh = torch.linalg.svd(T[:3, :3])
+    R = u @ vh
+    if torch.linalg.det(R) < 0:
+        u[:, -1] = -u[:, -1]
+        R = u @ vh
+    T[:3, :3] = R
+    return T
+
+
+def calib_from_cam_meta(
+    meta: dict,
+    image_hw: tuple[int, int],
+    axes: Literal["opencv", "flu"] = "flu",
+    undistorted: bool = False,
+    reference_meta: dict | None = None,
+) -> CameraCalib | None:
+    """CameraCalib from one `cam_meta[camera]` entry of the A2D2 datasets.
+
+    The dataset gives ``pose`` = flattened **sensor_from_vehicle** (vehicle -> sensor, 16 values), ``intrinsics``
+    (CamMatrix, undistorted images) and ``resolution`` (H, W); ``intrinsics_original`` / ``distortion`` / ``lens`` are
+    used for raw images when present. ``reference_meta`` is the entry of the sensor whose frame the points are in."""
+    if meta is None or meta.get("pose") is None or meta.get("intrinsics") is None or meta.get("resolution") is None:
+        return None
+
+    class _Pose:
+        pass
+
+    def _view(m):
+        o = _Pose()
+        o.pose = _Pose()
+        o.pose.vehicle_from_sensor = torch.linalg.inv(torch.as_tensor(m["pose"], dtype=torch.float64).reshape(4, 4))
+        o.intrinsic, o.resolution = m["intrinsics"], tuple(m["resolution"])
+        o.intrinsic_original, o.distortion, o.lens = m.get("intrinsics_original"), m.get("distortion"), m.get("lens")
+        return o
+
+    return calib_from_sensor_calibration(
+        _view(meta),
+        tuple(image_hw),
+        axes=axes,
+        undistorted=undistorted,
+        reference=None if reference_meta is None else _view(reference_meta),
+    )
 
 
 def bev_cell_xy(
@@ -236,6 +385,15 @@ class CameraGeometryConfig:
 
     enabled: bool = True
     sensor_axes: Literal["opencv", "flu", "auto"] = "auto"
+    # False: the model sees the raw (distorted) camera images, so rays / projections use the original intrinsics plus
+    # the lens model. True: the images were rectified before (A2D2 `undistort_image`), plain pinhole with CamMatrix.
+    image_undistorted: bool = False
+    # Sensor whose view frame is the frame of the lidar points / BEV (None = the vehicle frame). The labeled A2D2 data
+    # has its points and boxes in the front_center camera frame -> "front_center".
+    reference_sensor: str | None = None
+    # Height of the ground plane in the BEV frame, added to `z_levels` (z_levels are heights above the ground). In the
+    # camera-view frame the ground lies below the origin, e.g. about -1.4 ... -1.7 m for the A2D2 front_center camera.
+    bev_ground_z: float = 0.0
     # pool camera tokens to about this angular size in radians (e.g. 0.03); None keeps the backbone's token grid.
     # Equalizes the token density of cameras with very different resolution / focal length.
     target_angle: float | None = None
@@ -252,6 +410,15 @@ class CameraGeometryConfig:
 def _unit_rays_cam(K: Tensor, u: Tensor, v: Tensor) -> Tensor:
     d = torch.stack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], torch.ones_like(u)], dim=-1)
     return F.normalize(d, dim=-1)
+
+
+def _unit_rays(calib: CameraCalib, u: Tensor, v: Tensor) -> Tensor:
+    """Unit rays (camera frame) through pixels (u, v) of the calibrated image; undoes the lens distortion if any."""
+    K = calib.K.to(u)
+    if calib.dist is None or calib.dist_model is None:
+        return _unit_rays_cam(K, u, v)  # pinhole: unchanged
+    xyd = torch.stack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1]], dim=-1)
+    return _rays_from_distorted(xyd, calib.dist.to(u), calib.dist_model)
 
 
 def _angle(a: Tensor, b: Tensor) -> Tensor:
@@ -278,9 +445,9 @@ def ray_features(
     u = ((torch.arange(w, device=dev, dtype=torch.float32) + 0.5) * px).view(1, w).expand(h, w)
     v = ((torch.arange(h, device=dev, dtype=torch.float32) + 0.5) * py).view(h, 1).expand(h, w)
 
-    d = _unit_rays_cam(K, u, v)  # (h, w, 3) camera frame
-    ang_h = _angle(_unit_rays_cam(K, u - px / 2, v), _unit_rays_cam(K, u + px / 2, v))
-    ang_v = _angle(_unit_rays_cam(K, u, v - py / 2), _unit_rays_cam(K, u, v + py / 2))
+    d = _unit_rays(calib, u, v)  # (h, w, 3) camera frame
+    ang_h = _angle(_unit_rays(calib, u - px / 2, v), _unit_rays(calib, u + px / 2, v))
+    ang_v = _angle(_unit_rays(calib, u, v - py / 2), _unit_rays(calib, u, v + py / 2))
     foot = (ang_h * ang_v).sqrt()
     foot_feat = (torch.log2(foot / 0.01) / 3.0).clamp(-2.0, 2.0)
 
@@ -392,10 +559,8 @@ class CameraBEVSampler(nn.Module):
         K = calib.K.to(pts)
         pose = calib.vehicle_from_cam.to(pts)
         xc = (pts - pose[:3, 3]) @ pose[:3, :3]  # (Z, HW, 3) camera frame
-        z = xc[..., 2]
-        zs = z.clamp(min=1e-3)
-        u = K[0, 0] * xc[..., 0] / zs + K[0, 2]
-        v = K[1, 1] * xc[..., 1] / zs + K[1, 2]
+        uv, z = project_cam(calib, xc)  # includes the lens distortion of raw / fisheye images
+        u, v = uv[..., 0], uv[..., 1]
         Hin, Win = calib.image_hw
         gx, gy = u / Win * 2 - 1, v / Hin * 2 - 1
         vis = ((z > 0.1) & (gx.abs() <= 1) & (gy.abs() <= 1)).to(feat.dtype)  # (Z, HW)

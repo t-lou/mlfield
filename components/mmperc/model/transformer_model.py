@@ -326,6 +326,7 @@ class TransformerModel(nn.Module):
         self._geometry_on = bool(params.use_camera and geo.enabled and fusion_type == "perceiver")
         self._camera_modality = f"camera_{self._sensor_name}"
         self._calibrations: dict[str, object] = {}
+        self._reference_calibration = None
         self._calib_hw = dict(calibration_image_hw or {})
         self._calib_cache: dict[tuple, CameraCalib | None] = {}
         if self._geometry_on:
@@ -333,8 +334,13 @@ class TransformerModel(nn.Module):
                 self._calibrations[self._sensor_name] = load_sensor_calibration(
                     Path(params.path_calibration), sensor_name=self._sensor_name, sensor_type="camera"
                 )
+                if geo.reference_sensor is not None:
+                    self._reference_calibration = load_sensor_calibration(
+                        Path(params.path_calibration), sensor_name=geo.reference_sensor, sensor_type="camera"
+                    )
             except (OSError, KeyError, ValueError) as err:
                 warnings.warn(f"camera calibration could not be loaded ({err}); running without static geometry")
+                self._calibrations.clear()
         if self._use_fusion:
             if fusion_type == "futr":
                 self.fusion = FuTrFusionBlock(params=params)
@@ -358,7 +364,7 @@ class TransformerModel(nn.Module):
                     self.cam_bev_sampler = CameraBEVSampler(
                         bev_hw,
                         geo.bev_extent,
-                        z_levels=geo.z_levels,
+                        z_levels=tuple(z + geo.bev_ground_z for z in geo.z_levels),
                         camera_names=[self._sensor_name],
                         cell_xy=bev_cell_xy(bev_hw, geo.bev_extent, geo.bev_layout),
                     )
@@ -401,6 +407,8 @@ class TransformerModel(nn.Module):
                 tuple(image_hw),
                 axes=self.geometry_config.sensor_axes,
                 calib_hw=self._calib_hw.get(name),
+                undistorted=self.geometry_config.image_undistorted,
+                reference=self._reference_calibration,
             )
         return self._calib_cache[key]
 

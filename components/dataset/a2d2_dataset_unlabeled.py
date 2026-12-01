@@ -5,7 +5,7 @@ import json
 import os
 import random
 import tarfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from enum import Enum
 from pathlib import Path
 
@@ -62,8 +62,9 @@ class A2D2DatasetUnlabeled(Dataset):
       different workers can silently corrupt each other's data. It also makes the dataset safe to use
       with the ``spawn`` multiprocessing start method, since open tar handles are dropped before pickling
       (see ``__getstate__``).
-    - Tar members are indexed once per tar (name -> TarInfo) so per-item extraction is O(1) instead of
-      the O(n) linear scan that ``tarfile.extractfile(name: str)`` performs.
+    - Tar members are indexed once per tar (name -> (data offset, size), built in the first process and shared
+      with the workers, which only reopen file handles) so per-item extraction is a seek + read instead of the
+      O(n) linear scan of ``tarfile.extractfile(name: str)`` or a full header re-scan per worker.
     - ``__getitem__`` decodes images/point clouds to numpy arrays (or returns raw bytes if
       ``decode_images=False``) instead of returning live file objects, since file objects tied to a tar
       are not picklable and cannot cross the process boundary used by DataLoader workers.
@@ -93,6 +94,7 @@ class A2D2DatasetUnlabeled(Dataset):
         shuffle: bool = False,
         seed: int = 42,
         decode_images: bool = True,
+        sensor_positions: Sequence[str] | None = None,
     ):
         """
         Args:
@@ -103,6 +105,9 @@ class A2D2DatasetUnlabeled(Dataset):
                 useful for temporal modeling. If True, a fixed random permutation (seeded by ``seed``)
                 is used instead, so you can A/B test whether shuffling helps a non-temporal model.
             seed: Seed for the shuffle permutation, only used when ``shuffle=True``.
+            sensor_positions: Optional subset of ``_SENSOR_POSITIONS`` to open and decode (cameras and lidars). Each
+                item otherwise decodes all 6 cameras (1920x1208 PNGs) and 6 lidars, which dominates the load time;
+                a model that only uses some of them should not pay for the rest. Default: all.
             decode_images: If True (default), camera frames are decoded to HxWx3 uint8 numpy arrays and
                 lidar frames to a dict of numpy arrays. If False, raw bytes are returned instead (still
                 picklable, unlike the raw tar file objects the previous implementation returned).
@@ -116,12 +121,19 @@ class A2D2DatasetUnlabeled(Dataset):
 
         self.recording_time = recording_time
         self.decode_images = decode_images
+        positions = list(self._SENSOR_POSITIONS if sensor_positions is None else sensor_positions)
+        unknown = [p for p in positions if p not in self._SENSOR_POSITIONS]
+        assert not unknown, f"Unknown sensor positions: {unknown}"
+        self._active_positions = positions
         self.shuffle = shuffle
         self.seed = seed
 
         # Lazily-populated, per-process tar state. Never assume these survive a fork/spawn boundary -
         # always go through _ensure_tars_open().
         self._tars: dict = {}
+        # (sensor_type, position) -> {member name: (data offset, size)}. Built once by the first process that opens a
+        # tar (the main process) and then inherited by forked workers / pickled to spawned ones: workers only reopen
+        # the cheap file handles instead of re-scanning every tar (12 of them) with getmembers().
         self._tar_index: dict = {}
         self._owner_pid = -1
 
@@ -137,26 +149,23 @@ class A2D2DatasetUnlabeled(Dataset):
                     sensor_name=sensor_position,
                     sensor_type="camera",
                 )
-            except (FileNotFoundError, KeyError, ValueError):
+            except (FileNotFoundError, KeyError, ValueError) as exc:
+                logger.warning(f"No camera calibration for {sensor_position}: {exc}")
                 self._camera_calibrations[sensor_position] = None
 
         # Open any camera file, collect the sequence ids and load json for timestamps.
         camera_key = next(key for key in self._tars if key[0] == "camera")
-        camera_tar = self._tars[camera_key]
         self.sequence_ids: list = []
         self.timestamps: list = []
-        for name, member in self._tar_index[camera_key].items():
-            if not member.isfile():
-                continue
+        for name in self._tar_index[camera_key]:
             path_member = Path(name)
             if path_member.suffix != ".json":
                 continue
             sequence_id = path_member.stem.split("_")[-1]
-            fileobj = camera_tar.extractfile(member)
-            if fileobj is None:
+            raw_json = self._read_member(camera_key, name)
+            if raw_json is None:
                 continue
-            with fileobj as f:
-                data = json.load(f)
+            data = json.loads(raw_json)
             self.sequence_ids.append(sequence_id)
             self.timestamps.append(data["cam_tstamp"])
 
@@ -244,7 +253,7 @@ class A2D2DatasetUnlabeled(Dataset):
 
         self._close_tars()
         for sensor_type in self._SENSOR_TYPES:
-            for sensor_position in self._SENSOR_POSITIONS:
+            for sensor_position in self._active_positions:
                 pos_in_name = sensor_position.replace("_", "")
                 filename = f"camera_lidar-{self.recording_time}_{sensor_type}_{pos_in_name}.tar"
                 path = self.path_data / filename
@@ -254,7 +263,9 @@ class A2D2DatasetUnlabeled(Dataset):
                 tar = None
                 try:
                     tar = tarfile.open(path, mode="r")  # noqa: SIM115 - retained until _close_tars()
-                    members = {member.name: member for member in tar.getmembers()}
+                    index = self._tar_index.get((sensor_type, sensor_position))
+                    if index is None:  # first process only: one full header scan per tar
+                        index = {m.name: (m.offset_data, m.size) for m in tar.getmembers() if m.isfile()}
                 except Exception as exc:  # noqa: BLE001 - tolerate a single bad tar, don't crash the run
                     if tar is not None:
                         tar.close()
@@ -262,15 +273,14 @@ class A2D2DatasetUnlabeled(Dataset):
                     continue
                 logger.info(f"Path {path} found")
                 self._tars[(sensor_type, sensor_position)] = tar
-                self._tar_index[(sensor_type, sensor_position)] = members
+                self._tar_index[(sensor_type, sensor_position)] = index
         self._owner_pid = pid
 
     def _close_tars(self) -> None:
         for tar in self._tars.values():
             with contextlib.suppress(Exception):
                 tar.close()
-        self._tars = {}
-        self._tar_index = {}
+        self._tars = {}  # the offset index is kept: it stays valid and is shared with workers
 
     def close(self) -> None:
         """Explicitly release all open tar handles."""
@@ -293,13 +303,24 @@ class A2D2DatasetUnlabeled(Dataset):
         # docstring). Dropping them here plus resetting _owner_pid forces a fresh, safe reopen in
         # whichever process unpickles this dataset.
         state = self.__dict__.copy()
-        state["_tars"] = {}
-        state["_tar_index"] = {}
+        state["_tars"] = {}  # the light offset index is pickled along, so workers do not re-scan the tars
         state["_owner_pid"] = -1
         return state
 
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
+
+    def _read_member(self, key: tuple[str, str], name: str) -> bytes | None:
+        """Raw bytes of a tar member by direct seek using the cached (offset, size); None if it is not in the tar."""
+        entry = self._tar_index.get(key, {}).get(name)
+        if entry is None:
+            return None
+        fileobj = self._tars[key].fileobj
+        fileobj.seek(entry[0])
+        data = fileobj.read(entry[1])
+        if len(data) != entry[1]:
+            raise OSError(f"Short read for {name} in {key}: expected {entry[1]} bytes, got {len(data)}")
+        return data
 
     # -- decoding ---------------------------------------------------------------------------------
 
@@ -350,7 +371,7 @@ class A2D2DatasetUnlabeled(Dataset):
 
         result: dict = {}
 
-        for (sensor_type, sensor_position), tar in self._tars.items():
+        for (sensor_type, sensor_position), _tar in self._tars.items():
             path_dir = (
                 f"./camera_lidar/{_reformat_recording_time(self.recording_time)}/{sensor_type}/cam_{sensor_position}"
             )
@@ -360,18 +381,11 @@ class A2D2DatasetUnlabeled(Dataset):
             member_name = f"{path_dir}/{path_name}"
             logger.debug("Loading %s for %s %s", member_name, sensor_type, sensor_position)
 
-            tarinfo = self._tar_index.get((sensor_type, sensor_position), {}).get(member_name)
-            if tarinfo is None:
+            raw = self._read_member((sensor_type, sensor_position), member_name)
+            if raw is None:
                 logger.warning(f"Member {member_name} not found for {sensor_type} {sensor_position}")
                 result[(sensor_type, sensor_position)] = None
                 continue
-
-            fileobj = tar.extractfile(tarinfo)  # O(1): seeks directly using the cached TarInfo offset
-            if fileobj is None:
-                result[(sensor_type, sensor_position)] = None
-                continue
-            with fileobj as f:
-                raw = f.read()
 
             if not self.decode_images:
                 result[(sensor_type, sensor_position)] = raw
@@ -381,7 +395,7 @@ class A2D2DatasetUnlabeled(Dataset):
                 result[(sensor_type, sensor_position)] = self._decode_lidar(raw)
 
         cam_meta: dict[str, dict] = {}
-        for sensor_position in self._SENSOR_POSITIONS:
+        for sensor_position in self._active_positions:
             calibration = self._camera_calibrations.get(sensor_position)
             if calibration is None:
                 continue
@@ -393,6 +407,16 @@ class A2D2DatasetUnlabeled(Dataset):
                 if calibration.intrinsic is not None
                 else None,
                 "resolution": calibration.resolution,
+                # raw-image model and pose in the other direction (additive keys, existing ones are unchanged):
+                # the camera PNGs are the original (distorted) images, so geometry needs intrinsics_original +
+                # distortion + lens; "intrinsics" (CamMatrix) belongs to undistorted images only.
+                "intrinsics_original": np.asarray(calibration.intrinsic_original, dtype=np.float32)
+                if getattr(calibration, "intrinsic_original", None) is not None
+                else None,
+                "distortion": np.asarray(calibration.distortion, dtype=np.float32)
+                if calibration.distortion is not None
+                else None,
+                "lens": getattr(calibration, "lens", None),
             }
         result["cam_meta"] = cam_meta
 

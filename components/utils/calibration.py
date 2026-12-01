@@ -36,17 +36,38 @@ class PinholeCamera:
     K: np.ndarray
     vehicle_from_camera: np.ndarray
     image_hw: tuple[int, int]
+    distortion: np.ndarray | None = None  # coefficients of the image K belongs to (None: rectified image)
+    lens: str | None = (
+        None  # "Fisheye" (OpenCV equidistant, 4 coefficients) or "Telecam" (OpenCV Brown, k1 k2 p1 p2 k3)
+    )
 
     def project(self, points_vehicle: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """(N, 3) vehicle-frame points -> pixel coordinates (N, 2) and depth (N,) along the optical axis."""
+        """(N, 3) points in the reference frame -> pixel coordinates (N, 2) and depth (N,) along the optical axis."""
         pose = self.vehicle_from_camera
         xc = (np.asarray(points_vehicle, dtype=np.float64) - pose[:3, 3]) @ pose[:3, :3]
-        z = xc[:, 2]
-        zs = np.where(np.abs(z) < 1e-9, 1e-9, z)
+        x, y, z = xc[:, 0], xc[:, 1], xc[:, 2]
         k = self.K.astype(np.float64)
-        y = xc[:, 1] / zs
-        u = k[0, 0] * xc[:, 0] / zs + k[0, 1] * y + k[0, 2]
-        v = k[1, 1] * y + k[1, 2]
+        d = None if self.distortion is None else np.asarray(self.distortion, dtype=np.float64).reshape(-1)
+        if d is not None and self.lens == "Fisheye":
+            kk = np.zeros(4)
+            kk[: min(4, d.size)] = d[:4]
+            r = np.maximum(np.hypot(x, y), 1e-9)
+            th = np.arctan2(r, z)
+            thd = th * (1 + kk[0] * th**2 + kk[1] * th**4 + kk[2] * th**6 + kk[3] * th**8)
+            xd, yd = x * thd / r, y * thd / r
+        else:
+            zs = np.where(np.abs(z) < 1e-9, 1e-9, z)
+            xd, yd = x / zs, y / zs
+            if d is not None:
+                k1, k2, p1, p2, k3 = (list(d[:5]) + [0.0] * 5)[:5]
+                r2 = xd * xd + yd * yd
+                rad = 1 + k1 * r2 + k2 * r2**2 + k3 * r2**3
+                xd, yd = (
+                    xd * rad + 2 * p1 * xd * yd + p2 * (r2 + 2 * xd * xd),
+                    yd * rad + p1 * (r2 + 2 * yd * yd) + 2 * p2 * xd * yd,
+                )
+        u = k[0, 0] * xd + k[0, 1] * yd + k[0, 2]
+        v = k[1, 1] * yd + k[1, 2]
         return np.stack([u, v], axis=-1), z
 
 
@@ -71,6 +92,10 @@ class SensorCalibration:
     intrinsic: np.ndarray | None = None
     distortion: np.ndarray | None = None
     resolution: tuple[int, int] | None = None
+    # Raw-image model: ``intrinsic_original`` + ``distortion`` + ``lens`` describe the ORIGINAL (distorted) images,
+    # while ``intrinsic`` ("CamMatrix") belongs to the undistorted ones. Added after the old fields, all optional.
+    intrinsic_original: np.ndarray | None = None
+    lens: str | None = None
 
     # ---- pinhole geometry for the multimodal model (additive; nothing above changes) ----------------------------
     @property
@@ -78,20 +103,26 @@ class SensorCalibration:
         return self.intrinsic is not None and self.resolution is not None
 
     def intrinsic_for(
-        self, image_hw: tuple[int, int] | None = None, crop_xy: tuple[float, float] = (0.0, 0.0)
+        self,
+        image_hw: tuple[int, int] | None = None,
+        crop_xy: tuple[float, float] = (0.0, 0.0),
+        undistorted: bool = True,
     ) -> np.ndarray:
         """Intrinsics for the image the model actually sees.
 
         ``image_hw`` is the (H, W) of the model input after an aspect-preserving or per-axis *resize of the whole
         calibrated image* (default: the calibrated ``resolution``); ``crop_xy`` is the top-left corner of a crop taken
-        from the resized image, in resized pixels. ``intrinsic`` belongs to the undistorted images (CamMatrix).
+        from the resized image, in resized pixels. ``undistorted=True`` returns the matrix of the
+        undistorted images (CamMatrix); ``False`` the one of the original, distorted images (CamMatrixOriginal, to be
+        used together with ``distortion`` / ``lens``).
         """
         if self.intrinsic is None or self.resolution is None:
             raise ValueError(f"Calibration '{self.name}' has no intrinsics / resolution (not a camera).")
         h0, w0 = self.resolution
         h, w = (h0, w0) if image_hw is None else (int(image_hw[0]), int(image_hw[1]))
         sx, sy = w / w0, h / h0
-        k = np.asarray(self.intrinsic, dtype=np.float64).reshape(3, 3).copy()
+        base = self.intrinsic if (undistorted or self.intrinsic_original is None) else self.intrinsic_original
+        k = np.asarray(base, dtype=np.float64).reshape(3, 3).copy()
         k[0, :] *= sx
         k[1, :] *= sy
         k[0, 2] -= crop_xy[0]
@@ -110,13 +141,42 @@ class SensorCalibration:
         transform[:3, :3] = rotation
         return transform
 
+    def reference_from_camera(self, reference: SensorCalibration | None = None) -> np.ndarray:
+        """4x4 camera (OpenCV axes) -> reference frame. ``reference=None``: the vehicle frame.
+
+        With a reference sensor the target frame is that sensor's view frame (its origin and x/y/z view axes). A2D2
+        provides lidar points and 3D boxes in such a camera-view frame, so use the sensor whose frame your points
+        use (``front_center`` for the labeled A2D2 data) to get a pose that fits them."""
+        t_cam = self.vehicle_from_camera()
+        if reference is None:
+            return t_cam
+        t_ref = np.asarray(reference.pose.vehicle_from_sensor, dtype=np.float64).copy()
+        t_ref[:3, :3] = _orthonormalize(t_ref[:3, :3])
+        return np.linalg.inv(t_ref) @ t_cam
+
     def to_pinhole(
-        self, image_hw: tuple[int, int] | None = None, crop_xy: tuple[float, float] = (0.0, 0.0)
+        self,
+        image_hw: tuple[int, int] | None = None,
+        crop_xy: tuple[float, float] = (0.0, 0.0),
+        undistorted: bool = False,
+        reference: SensorCalibration | None = None,
     ) -> PinholeCamera:
-        """Pinhole camera (OpenCV camera frame, vehicle-frame pose, intrinsics for ``image_hw``)."""
+        """Camera model for the image the model sees (OpenCV camera frame, pose in the vehicle / reference frame).
+
+        ``undistorted=False`` (default) describes the raw A2D2 PNGs: CamMatrixOriginal + Distortion + Lens.
+        ``undistorted=True`` describes images that were rectified with the A2D2 ``undistort_image`` (CamMatrix, no
+        distortion). Without the raw-image fields (``intrinsic_original``) it falls back to CamMatrix."""
         h0, w0 = self.resolution if self.resolution is not None else (None, None)
         hw = (h0, w0) if image_hw is None else (int(image_hw[0]), int(image_hw[1]))
-        return PinholeCamera(self.intrinsic_for(hw, crop_xy), self.vehicle_from_camera(), tuple(hw))
+        raw = (not undistorted) and self.intrinsic_original is not None and self.distortion is not None and self.lens
+        k = self.intrinsic_for(hw, crop_xy, undistorted=not raw)
+        return PinholeCamera(
+            k,
+            self.reference_from_camera(reference),
+            tuple(hw),
+            np.asarray(self.distortion, dtype=np.float64).reshape(-1) if raw else None,
+            self.lens if raw else None,
+        )
 
 
 @dataclass
@@ -167,12 +227,16 @@ def _load_camera_info(name: str, info: dict[str, Any]) -> SensorCalibration:
         raise ValueError(f"Camera calibration for '{name}' missing Resolution.")
 
     resolution = (int(resolution_raw[1]), int(resolution_raw[0]))
+    original_raw = info.get("CamMatrixOriginal")
+    lens = info.get("Lens")
     return SensorCalibration(
         name=name,
         pose=pose,
         intrinsic=intrinsic,
         distortion=distortion,
         resolution=resolution,
+        intrinsic_original=None if original_raw is None else np.asarray(original_raw, dtype=np.float32),
+        lens=lens if isinstance(lens, str) else None,
     )
 
 
@@ -226,9 +290,14 @@ def load_camera_pinhole(
     sensor_name: str = "front_center",
     image_hw: tuple[int, int] | None = None,
     crop_xy: tuple[float, float] = (0.0, 0.0),
+    undistorted: bool = False,
+    reference_sensor: str | None = None,
 ) -> PinholeCamera:
-    """Camera calibration of ``sensor_name`` as a PinholeCamera for the image size the model sees."""
-    return load_sensor_calibration(path, sensor_name, "camera").to_pinhole(image_hw, crop_xy)
+    """Camera calibration of ``sensor_name`` as a PinholeCamera for the image size the model sees.
+
+    ``reference_sensor``: express the pose in the view frame of that camera instead of the vehicle frame."""
+    reference = load_sensor_calibration(path, reference_sensor, "camera") if reference_sensor else None
+    return load_sensor_calibration(path, sensor_name, "camera").to_pinhole(image_hw, crop_xy, undistorted, reference)
 
 
 def load_cams_lidars_calibration(
