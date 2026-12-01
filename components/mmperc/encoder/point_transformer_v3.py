@@ -92,6 +92,7 @@ from dataclasses import dataclass, replace
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from components.definitions.bev_params import BevParams
 
@@ -310,18 +311,11 @@ def points_to_voxels(
 
     if raw_features.shape[0]:
         keys = (((batch * nx + grid_coord[:, 0]) * ny + grid_coord[:, 1]) * nz) + grid_coord[:, 2]
-        _, inverse, counts = torch.unique(keys, sorted=True, return_inverse=True, return_counts=True)
+        unique_keys, inverse, counts = torch.unique(keys, sorted=True, return_inverse=True, return_counts=True)
         voxel_feat = raw_features.new_zeros(counts.numel(), feature_dim)
         voxel_feat.index_add_(0, inverse, raw_features)
         voxel_feat /= counts.unsqueeze(-1).to(voxel_feat.dtype)
         voxel_coord = voxel_feat[:, :3]
-        unique_keys, inverse, counts = torch.unique(
-            keys,
-            sorted=True,
-            return_inverse=True,
-            return_counts=True,
-        )
-
         voxel_grid_z = unique_keys % nz
         tmp = unique_keys // nz
 
@@ -528,14 +522,21 @@ def _spread3(x: torch.Tensor) -> torch.Tensor:
 
     Bit ``i`` of ``x`` moves to bit ``3 * i`` of the result (``... b2 b1 b0`` becomes
     ``... 00b2 00b1 00b0``), leaving room to interleave two further coordinates. Only the
-    low 21 bits are used, so the result fits into a non-negative int64 (63 bits). Written
-    with ``//`` and ``remainder`` instead of bit shifts so it runs on any backend.
+    low 21 bits are used, so the result fits into a non-negative int64 (63 bits).
+    Export uses arithmetic because ONNX backends do not all support int64 shifts.
     """
-    x = x.remainder(1 << 21)
-    out = torch.zeros_like(x)
-    for i in range(21):
-        out = out + ((x // (1 << i)).remainder(2) * (1 << (3 * i)))
-    return out
+    if torch.onnx.is_in_onnx_export():
+        x = x.remainder(1 << 21)
+        out = torch.zeros_like(x)
+        for i in range(21):
+            out = out + ((x // (1 << i)).remainder(2) * (1 << (3 * i)))
+        return out
+    x = x & 0x1FFFFF
+    x = (x | (x << 32)) & 0x1F00000000FFFF
+    x = (x | (x << 16)) & 0x1F0000FF0000FF
+    x = (x | (x << 8)) & 0x100F00F00F00F00F
+    x = (x | (x << 4)) & 0x10C30C30C30C30C3
+    return (x | (x << 2)) & 0x1249249249249249
 
 
 def _interleave(x0, x1, x2):
@@ -789,16 +790,36 @@ class SubMConv3d(nn.Module):
         Returns:
             ``(N, out_dim)`` features. Offsets are processed 8 at a time so that the
             gathered tensor ``(N, 8, in_dim)`` stays small instead of ``(N, k³, in_dim)``.
+            During backward, gathers are recomputed instead of retaining all k³ feature
+            copies. Missing neighbours never accumulate gradients into the padding row.
         """
         padded = torch.cat([feat, feat.new_zeros(1, feat.shape[1])], dim=0)  # row N = zeros for missing neighbours
         out = feat.new_zeros(feat.shape[0], self.out_dim, dtype=feat.dtype)
         for start in range(0, self.k3, 8):
             stop = min(start + 8, self.k3)
-            gathered = padded[nbr[:, start:stop]].permute(1, 0, 2)  # (chunk, N, in_dim)
-            out = out + torch.bmm(gathered, self.weight[start:stop]).sum(dim=0)
+            indices, weight = nbr[:, start:stop], self.weight[start:stop]
+            if torch.is_grad_enabled() and not torch.onnx.is_in_onnx_export():
+                part = checkpoint(
+                    self._convolve, padded, indices, weight, use_reentrant=False, preserve_rng_state=False
+                )
+            else:
+                part = self._convolve(padded, indices, weight)
+            out = out + part
+            del part
         if self.bias is not None:
             out = out + self.bias
         return out
+
+    @staticmethod
+    def _convolve(padded: torch.Tensor, indices: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        if torch.is_grad_enabled() and not torch.onnx.is_in_onnx_export():
+            gathered = F.embedding(indices, padded, padding_idx=padded.shape[0] - 1)
+        else:
+            gathered = padded[indices]
+            if padded.dtype == torch.float32 and not torch.is_autocast_enabled(padded.device.type):
+                return gathered.flatten(1) @ weight.flatten(0, 1)
+        # Preserve per-offset rounding during mixed-precision training.
+        return torch.bmm(gathered.permute(1, 0, 2), weight).sum(dim=0)
 
 
 # --------------------------------------------------------------------------- #

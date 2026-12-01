@@ -10,6 +10,7 @@ import torch.nn as nn
 from components.definitions.bev_params import BevParams
 from components.mmperc.encoder.point_transformer_v3 import (
     BEVGridSpec,
+    Point,
     PointGridSpec,
     PointTransformerV3Config,
     build_neighbors,
@@ -17,6 +18,7 @@ from components.mmperc.encoder.point_transformer_v3 import (
 from components.utils.config import load_yaml
 from components.utils.onnx_export import export_onnx
 from experiments.ssl.sonata import (
+    Sonata,
     SonataBackboneExport,
     SonataConfig,
     SonataExperimentConfig,
@@ -25,6 +27,8 @@ from experiments.ssl.sonata import (
     _single_item_collate,
     build_train_loader,
     concat_views,
+    match_points,
+    upcast,
 )
 from experiments.ssl.vis_sonata import (
     _effective_config,
@@ -54,6 +58,100 @@ class _FakePcdDataset:
     def __getitem__(self, index: int):
         assert index == 0
         return self.array, self.fields
+
+
+def test_upcast_matches_recursive_concatenation_and_gradients():
+    fine = Point(feat=torch.randn(7, 2, requires_grad=True))
+    middle = Point(
+        feat=torch.randn(4, 3, requires_grad=True),
+        pooling_parent=fine,
+        pooling_inverse=torch.tensor([2, 0, 1, 3, 0, 2, 1]),
+    )
+    top = Point(
+        feat=torch.randn(2, 4, requires_grad=True),
+        pooling_parent=middle,
+        pooling_inverse=torch.tensor([1, 0, 1, 0]),
+    )
+    origin = torch.randn(7, 3)
+    view = torch.zeros(7, dtype=torch.long)
+    scene = torch.ones(7, dtype=torch.long)
+    mask = torch.tensor([True, False, True, False, True, False, True])
+    expected = top.feat
+    for up, parent, inverse in (
+        (0, None, None),
+        (1, middle, top.pooling_inverse),
+        (2, fine, middle.pooling_inverse),
+    ):
+        if parent is not None:
+            expected = torch.cat((parent.feat, expected[inverse]), dim=1)
+        result = upcast(top, up, origin, view, scene, mask)
+        torch.testing.assert_close(result.feat, expected)
+        grad = torch.randn_like(expected)
+        params = [point.feat for point in (fine, middle, top)][2 - up :]
+        actual_grad = torch.autograd.grad(result.feat, params, grad, retain_graph=True)
+        expected_grad = torch.autograd.grad(expected, params, grad, retain_graph=True)
+        for actual, reference in zip(actual_grad, expected_grad):
+            torch.testing.assert_close(actual, reference)
+    torch.testing.assert_close(result.origin, origin)
+    assert torch.equal(result.mask, mask)
+    assert torch.equal(result.scene, scene)
+    assert torch.equal(result.view, view)
+
+
+def test_matching_bounds_both_distance_dimensions_and_preserves_neighbors():
+    generator = torch.Generator().manual_seed(7)
+    oa = torch.rand(23, 3, generator=generator)
+    ob = torch.rand(29, 3, generator=generator)
+    sa = torch.tensor([0] * 12 + [1] * 10 + [2])
+    sb = torch.tensor([0] * 20 + [1] * 9)
+    expected = set()
+    for scene in (0, 1):
+        a = (sa == scene).nonzero().squeeze(1)
+        b = (sb == scene).nonzero().squeeze(1)
+        distances, indices = torch.cdist(oa[a], ob[b]).topk(9, largest=False)
+        valid = distances <= 0.6
+        expected.update(zip(a[:, None].expand_as(indices)[valid].tolist(), b[indices][valid].tolist()))
+    with patch("experiments.ssl.sonata.torch.cdist", wraps=torch.cdist) as cdist:
+        ia, ib = match_points(oa, sa, ob, sb, k=9, radius=0.6, chunk=7)
+    assert set(zip(ia.tolist(), ib.tolist())) == expected
+    assert all(call.args[0].shape[0] <= 7 and call.args[1].shape[0] <= 7 for call in cdist.call_args_list)
+    ia, ib = match_points(oa, sa, ob, sb + 5, k=1, radius=0.6, chunk=7)
+    assert ia.numel() == ib.numel() == 0
+
+
+def test_sonata_skips_unused_teacher_head_and_keeps_student_gradients():
+    cfg = SonataConfig(
+        backbone=PointTransformerV3Config(
+            in_channels=1,
+            order=("z",),
+            enc_depths=(1,),
+            enc_channels=(4,),
+            enc_num_head=(1,),
+            enc_patch_size=(8,),
+            stem_kernel=3,
+            drop_path=0.0,
+        ),
+        up_cast_level=0,
+        num_prototypes=8,
+        head_hidden=8,
+        head_bottleneck=4,
+        mask_ratio=1.0,
+        match_radius=2.0,
+    )
+    model = Sonata(cfg)
+    grid = torch.cartesian_prod(torch.arange(2), torch.arange(2), torch.arange(2))
+    view = dict(
+        coord=grid.float(),
+        grid_coord=grid,
+        feat=torch.randn(8, 1),
+        batch=torch.zeros(8, dtype=torch.long),
+    )
+    with patch.object(model.teacher.unmask_head, "forward", wraps=model.teacher.unmask_head.forward) as unmask:
+        out = model({"global_views": [view, view]}, teacher_temp=0.07)
+    unmask.assert_not_called()
+    out["loss"].backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.student.parameters())
+    assert all(p.grad is None for p in model.teacher.parameters())
 
 
 def test_ply_semantic_labels_are_not_model_features():

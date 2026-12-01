@@ -26,12 +26,14 @@ torch.manual_seed(0)
 
 
 def test_z_order():
-    gc = torch.randint(0, 1 << 10, (500, 3))
-    ref = torch.zeros(500, dtype=torch.long)
-    for i in range(10):
-        for d in range(3):
-            ref |= ((gc[:, d] >> i) & 1) << (3 * i + (2 - d))
-    assert torch.equal(z_order_encode(gc, 10), ref)
+    for depth in (1, 7, 16, 21):
+        gc = torch.randint(0, 1 << depth, (500, 3))
+        gc[:2] = torch.tensor([[0, 0, 0], [(1 << depth) - 1] * 3])
+        ref = torch.zeros(500, dtype=torch.long)
+        for i in range(depth):
+            for d in range(3):
+                ref |= ((gc[:, d] >> i) & 1) << (3 * i + (2 - d))
+        assert torch.equal(z_order_encode(gc, depth), ref)
 
 
 def test_hilbert():
@@ -101,6 +103,48 @@ def test_submanifold_convolution_matches_reference():
     padded = torch.cat([feat, feat.new_zeros(1, feat.shape[1])])
     expected = sum(padded[neighbors[:, k]] @ conv.weight[k] for k in range(conv.k3)) + conv.bias
     assert torch.allclose(actual, expected, rtol=1e-5, atol=1e-5)
+    with torch.no_grad():
+        torch.testing.assert_close(conv(feat, neighbors), expected, rtol=1e-5, atol=1e-5)
+    grad = torch.randn_like(actual)
+    parameters = (feat, conv.weight, conv.bias)
+    actual_grads = torch.autograd.grad(actual, parameters, grad)
+    expected_grads = torch.autograd.grad(expected, parameters, grad)
+    for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+        torch.testing.assert_close(actual_grad, expected_grad, rtol=1e-4, atol=1e-5)
+
+
+def test_submanifold_convolution_autocast_gradients():
+    neighbors = torch.tensor([[2, 0, 1], [0, 1, 2]]).repeat(1, 9)
+    feat = torch.randn(2, 4, requires_grad=True)
+    conv = SubMConv3d(4, 8)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        actual = conv(feat, neighbors)
+        padded = torch.cat((feat, feat.new_zeros(1, 4)))
+        expected = feat.new_zeros(2, 8)
+        for start in range(0, conv.k3, 8):
+            gathered = padded[neighbors[:, start : start + 8]].permute(1, 0, 2)
+            expected = expected + torch.bmm(gathered, conv.weight[start : start + 8]).sum(0)
+        expected = expected + conv.bias
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    actual.sum().backward()
+    assert torch.isfinite(feat.grad).all()
+    assert torch.isfinite(conv.weight.grad).all()
+
+
+def test_submanifold_convolution_does_not_save_gathered_feature_copies():
+    feat = torch.randn(10, 4, requires_grad=True)
+    neighbors = torch.randint(0, 11, (10, 27))
+    conv = SubMConv3d(4, 8)
+    saved = []
+    with torch.autograd.graph.saved_tensors_hooks(lambda tensor: saved.append(tensor) or tensor, lambda tensor: tensor):
+        conv(feat, neighbors).sum().backward()
+    # Checkpoint inputs may alias the same padded features; count their storage only once.
+    feature_storages = {
+        tensor.untyped_storage().data_ptr(): tensor.untyped_storage().nbytes()
+        for tensor in saved
+        if tensor.is_floating_point()
+    }
+    assert sum(feature_storages.values()) <= (feat.numel() + 4 + conv.weight.numel()) * feat.element_size()
 
 
 def test_grid_pooling_decodes_unique_keys():
