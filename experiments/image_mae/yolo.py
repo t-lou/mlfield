@@ -1151,7 +1151,15 @@ class ModelEMA:
 
 @torch.no_grad()
 def _evaluate(
-    model, data_loader, device, distill_weight, num_classes, loss_type="v2", amp_context=None, compute_ap=True
+    model,
+    data_loader,
+    device,
+    distill_weight,
+    num_classes,
+    loss_type="v2",
+    amp_context=None,
+    compute_ap=True,
+    with_teacher=True,
 ):
     """Validation loss and (optionally) AP50 / AP of the model on a detection loader.
 
@@ -1168,7 +1176,7 @@ def _evaluate(
     for images, targets, _ in data_loader:
         images = images.to(device)
         with amp_context:
-            predictions, distill_loss = model(images)
+            predictions, distill_loss = model(images, with_teacher=with_teacher)
         predictions = [p.float() for p in predictions]
         total_detection += compute_yolo_loss(
             predictions, targets, num_classes=num_classes, device=device, loss_type=loss_type
@@ -1372,6 +1380,7 @@ def train(
     distill_final_fraction: float = 0.0,
     distill_fg_floor: float = 1.0,
     teacher_random_init: bool = False,
+    eval_with_teacher: bool = True,
 ):
     """Train YOLO with flexible architecture and optional knowledge distillation.
 
@@ -1398,6 +1407,8 @@ def train(
         distill_final_fraction: Weight at the end of training as a fraction of ``distill_weight``
         distill_fg_floor: 1.0 = every cell counts equally; < 1 weights cells inside ground-truth boxes
             with 1 and background cells with this value (the mean weight is normalized to 1)
+        eval_with_teacher: Run the teacher during validation to log the distillation loss (costs one teacher pass over
+            the validation set per epoch). False: validation loss = detection loss, no teacher forward.
         teacher_random_init: Control experiment, the teacher has the checkpoint's architecture but random weights
         max_steps: Maximum number of training steps (default: -1, meaning no limit)
         num_workers: Number of DataLoader workers
@@ -1610,6 +1621,7 @@ def train(
                 loss_type=loss_type,
                 amp_context=amp_context,
                 compute_ap=eval_ap,
+                with_teacher=eval_with_teacher,
             )
         val_loss = metrics["loss"]
         ap_text = f" | AP50={metrics['ap50']:.4f} AP={metrics['ap']:.4f}" if "ap" in metrics else ""
@@ -1713,6 +1725,11 @@ def main():
         "--distill-fg-floor", type=float, default=1.0, help="Weight of background cells (1.0 = no foreground weighting)"
     )
     parser.add_argument(
+        "--no-eval-teacher",
+        action="store_true",
+        help="Skip the teacher in validation (faster, the validation distillation loss is not logged)",
+    )
+    parser.add_argument(
         "--teacher-random-init",
         action="store_true",
         help="Control: teacher with the checkpoint's architecture but random weights",
@@ -1782,6 +1799,7 @@ def main():
         distill_final_fraction=args.distill_final_fraction,
         distill_fg_floor=args.distill_fg_floor,
         teacher_random_init=args.teacher_random_init,
+        eval_with_teacher=not args.no_eval_teacher,
     )
 
 

@@ -39,16 +39,6 @@ where each ``view`` is a batched point cloud dict::
 
 Every (view, scene) pair must contain at least one point.
 
-Memory and runtime
-------------------
-Sparse convolutions recompute gathered features during backward and skip gradients
-for missing neighbours; parameter shapes and checkpoint keys are unchanged. Up-casting
-gathers each stage directly at the requested resolution and concatenates only once.
-Cross-view matching remains exact (quadratic compute per scene), but tiles both axes
-of the distance matrix. ``max_loss_points`` limits student loss points, not the teacher
-targets: Sinkhorn still balances all teacher points and retains an M-by-K distribution
-per active head. The teacher unmask head is skipped when there are no local views.
-
 The CLI training adapter treats the configured XYZ fields as coordinates and uses
 the other fields from the first point cloud as feature channels, excluding common
 label fields by default. Later point clouds are aligned by field name; missing
@@ -105,6 +95,7 @@ from components.mmperc.encoder.point_transformer_v3 import (
     PointTransformerV3Encoder,
     adapt_ptv3_config_for_input,
     adapt_ptv3_config_for_output,
+    annotate_input,
     build_neighbors,
     points_to_voxels,
     serialize,
@@ -199,7 +190,7 @@ class SonataBackbone(PointTransformerV3Encoder):
 
     def forward(self, data: dict, mask: torch.Tensor | None = None) -> Point:
         """``mask`` (N,) bool in input point order; True -> feature replaced by mask token."""
-        point = self._prepare(data)
+        point = annotate_input(self._prepare(data), self.serial_depth)
         grid_bound = 1 << self.serial_depth
         with torch.no_grad():
             nbr_stem = build_neighbors(point.grid_coord, point.batch, self.stem_kernel, grid_bound)
@@ -400,12 +391,9 @@ def upcast(top: Point, up: int, origin, view_id, scene, mask) -> Encoded:
     n = len(chain)
     t = n - 1 - up
 
-    m_up = torch.arange(chain[t].feat.shape[0], device=top.feat.device)
-    features = [chain[t].feat]
-    for s in range(t + 1, n):
-        m_up = chain[s].pooling_inverse[m_up]
-        features.append(chain[s].feat[m_up])
-    feat = torch.cat(features, dim=-1) if len(features) > 1 else features[0]
+    feat = chain[-1].feat
+    for s in range(n - 1, t, -1):
+        feat = torch.cat([chain[s - 1].feat, feat[chain[s].pooling_inverse]], dim=-1)
 
     m = torch.arange(chain[0].feat.shape[0], device=feat.device)  # finest -> level t
     for s in range(1, t + 1):
@@ -433,8 +421,9 @@ def _dist_sum(x: torch.Tensor) -> torch.Tensor:
 @torch.no_grad()
 def sinkhorn_knopp(logits: torch.Tensor, temp: float, iters: int = 3) -> torch.Tensor:
     """Teacher targets (M, K): rows sum to 1, prototype usage balanced (DINOv2 centering)."""
-    logits = logits.float()
-    Q = (logits - logits.max()).div_(temp).exp_().t()  # (K, M)
+    # one (M, K) float32 buffer, all steps in place (the head output is a fresh tensor, never aliased)
+    Q = logits.float()
+    Q = (Q.clone() if Q is logits else Q).sub_(Q.max()).div_(temp).exp_().t()  # (K, M) view
     K = Q.shape[0]
     world = (
         torch.distributed.get_world_size()
@@ -454,9 +443,7 @@ def sinkhorn_knopp(logits: torch.Tensor, temp: float, iters: int = 3) -> torch.T
 
 @torch.no_grad()
 def match_points(oa, sa, ob, sb, k: int, radius: float, chunk: int = 4096):
-    """Exact scene-wise radius kNN, with both distance-matrix dimensions bounded by chunk."""
-    if k < 1 or chunk < 1:
-        raise ValueError("k and chunk must be positive")
+    """k nearest neighbours of every a-point among b-points of the same scene (within radius)."""
     ia_out, ib_out = [], []
     for s in torch.unique(sa):
         ia = (sa == s).nonzero().squeeze(1)
@@ -464,23 +451,11 @@ def match_points(oa, sa, ob, sb, k: int, radius: float, chunk: int = 4096):
         if ib.numel() == 0:
             continue
         kk = min(k, ib.numel())
-        targets = ob[ib].float()
-        for i in range(0, ia.numel(), chunk):
-            idx = ia[i : i + chunk]
-            queries = oa[idx].float()
-            dist = queries.new_empty((idx.numel(), 0))
-            nn_idx = ib.new_empty((idx.numel(), 0))
-            for j in range(0, ib.numel(), chunk):
-                d = torch.cdist(queries, targets[j : j + chunk])
-                block_dist, block_idx = d.topk(min(kk, d.shape[1]), dim=1, largest=False)
-                del d
-                if j == 0:
-                    dist, nn_idx = block_dist, block_idx
-                    continue
-                candidates = torch.cat((dist, block_dist), dim=1)
-                candidate_idx = torch.cat((nn_idx, block_idx + j), dim=1)
-                dist, nearest = candidates.topk(min(kk, candidates.shape[1]), dim=1, largest=False)
-                nn_idx = candidate_idx.gather(1, nearest)
+        step = max(256, min(chunk, (1 << 26) // ib.numel()))  # bound the (step, |ib|) distance matrix to ~256 MB
+        for i in range(0, ia.numel(), step):
+            idx = ia[i : i + step]
+            d = torch.cdist(oa[idx].float(), ob[ib].float())
+            dist, nn_idx = d.topk(kk, dim=1, largest=False)
             keep = dist <= radius
             ia_out.append(idx[:, None].expand_as(nn_idx)[keep])
             ib_out.append(ib[nn_idx][keep])
@@ -495,7 +470,6 @@ def aggregate_targets(q: torch.Tensor, ia, ib, n_a: int, chunk: int = 16384):
     """Mean teacher distribution over the matched neighbours of every student point."""
     tgt = q.new_zeros(n_a, q.shape[1])
     cnt = q.new_zeros(n_a)
-    chunk = min(chunk, max(1, 4_194_304 // q.shape[1]))
     for i in range(0, ia.numel(), chunk):
         a, b = ia[i : i + chunk], ib[i : i + chunk]
         tgt.index_add_(0, a, q[b])
@@ -503,10 +477,19 @@ def aggregate_targets(q: torch.Tensor, ia, ib, n_a: int, chunk: int = 16384):
     return tgt, cnt
 
 
-def soft_ce(logits: torch.Tensor, target: torch.Tensor, temp: float) -> torch.Tensor:
+def soft_ce(logits: torch.Tensor, target: torch.Tensor, temp: float, denom: torch.Tensor | None = None) -> torch.Tensor:
+    """Mean cross-entropy ``-sum_k target * log_softmax(logits / temp)`` over the rows.
+
+    Computed as ``logsumexp(z) * sum(target) - <target, z>`` so that no (M, K) log-probability and product
+    tensors are materialised. Rows whose target is all zero contribute exactly 0; with ``denom`` (the number of
+    rows that count) they can stay in the batch instead of being indexed out (which would copy (M, K) tensors).
+    """
     if logits.shape[0] == 0:
         return logits.sum() * 0.0
-    return -(target * F.log_softmax(logits.float() / temp, dim=-1)).sum(-1).mean()
+    z = logits.float()
+    z = z.div(temp) if z is logits else z.div_(temp)
+    per_row = torch.logsumexp(z, dim=-1) * target.sum(-1) - torch.einsum("mk,mk->m", target, z)
+    return per_row.mean() if denom is None else per_row.sum() / denom
 
 
 # --------------------------------------------------------------------------- #
@@ -531,14 +514,20 @@ class Sonata(nn.Module):
         top = net.backbone(data, mask)
         return upcast(top, self.cfg.up_cast_level, origin, view_id, scene, mask)
 
-    def _matched_loss(self, s_logits, q_t, o_s, sc_s, o_t, sc_t, target_ids) -> torch.Tensor | None:
+    def _matched_loss(self, s_logits, q_t, o_s, sc_s, o_t, sc_t, idt=None) -> torch.Tensor | None:
+        """Student rows vs. teacher targets. ``o_t`` / ``sc_t`` belong to the teacher rows ``idt`` of ``q_t``
+        (all rows if ``idt`` is None); the targets are aggregated straight from ``q_t``, never copied."""
         c = self.cfg
         ia, ib = match_points(o_s, sc_s, o_t, sc_t, c.match_k, c.match_radius)
-        tgt, cnt = aggregate_targets(q_t, ia, target_ids[ib], s_logits.shape[0])
+        if idt is not None:
+            ib = idt[ib]
+        tgt, cnt = aggregate_targets(q_t, ia, ib, s_logits.shape[0])
         valid = cnt > 0
-        if not valid.any():
+        n_valid = valid.sum()
+        if int(n_valid) == 0:
             return None
-        return soft_ce(s_logits[valid], tgt[valid] / cnt[valid, None], c.student_temp)
+        tgt.div_(cnt.clamp_min(1.0)[:, None])  # unmatched rows stay all-zero and contribute nothing
+        return soft_ce(s_logits, tgt, c.student_temp, denom=n_valid)
 
     @staticmethod
     def _mean(losses: list[torch.Tensor], ref: torch.Tensor) -> torch.Tensor:
@@ -555,6 +544,7 @@ class Sonata(nn.Module):
         with torch.no_grad():
             t = self._encode(self.teacher, gviews, masked=False)
             q_mask = sinkhorn_knopp(self.teacher.mask_head(t.feat), teacher_temp, c.sinkhorn_iters)
+            # the unmask targets are only needed for local views
             q_unmask = (
                 sinkhorn_knopp(self.teacher.unmask_head(t.feat), teacher_temp, c.sinkhorn_iters) if lviews else None
             )
@@ -589,18 +579,18 @@ class Sonata(nn.Module):
         # (the unmask head always participates so the parameter set is identical on every step)
         l_unmask = sum(p.sum() for p in self.student.unmask_head.parameters()) * 0.0
         if lviews:
-            assert q_unmask is not None
             sl = self._encode(self.student, lviews, masked=False)
             keep = self._subsample(torch.arange(sl.feat.shape[0], device=sl.feat.device))
             s_un_logits = self.student.unmask_head(sl.feat[keep])
             l_view, l_scene, l_origin = sl.view[keep], sl.scene[keep], sl.origin[keep]
             un = []
+            t_rows = [(t.view == w).nonzero().squeeze(1) for w in range(Vg)]  # teacher rows of every global view
             for l_ in range(len(lviews)):
                 ids = (l_view == l_).nonzero().squeeze(1)
                 if ids.numel() == 0:
                     continue
                 for w in range(Vg):
-                    idt = (t.view == w).nonzero().squeeze(1)
+                    idt = t_rows[w]
                     loss = self._matched_loss(
                         s_un_logits[ids], q_unmask, l_origin[ids], l_scene[ids], t.origin[idt], t.scene[idt], idt
                     )
@@ -611,10 +601,9 @@ class Sonata(nn.Module):
 
         total = c.mask_loss_weight * l_mask + c.roll_mask_loss_weight * l_roll + c.unmask_loss_weight * l_unmask
         # collapse monitors: sharp targets (low entropy) and balanced prototype usage (-> 1.0)
-        tgt_entropy = (
-            -sum((q * q.clamp_min(1e-12).log()).sum() for q in q_mask.split(max(1, 4_194_304 // q_mask.shape[1])))
-            / q_mask.shape[0]
-        )
+        tgt_entropy = sum(
+            torch.special.entr(q_mask[i : i + 8192]).sum() for i in range(0, q_mask.shape[0], 8192)
+        ) / max(q_mask.shape[0], 1)
         usage = q_mask.mean(0)
         usage_ppl = torch.exp(-(usage * usage.clamp_min(1e-12).log()).sum()) / usage.numel()
         return dict(
@@ -894,18 +883,15 @@ class SonataTrainer:
         while self.step < c.max_steps:
             lr, mom, tt = self._schedules(self.step)
             self.opt.zero_grad(set_to_none=True)
-            should_log = (self.step + 1) % c.log_every == 0
-            logs: dict[str, torch.Tensor] = {}
+            logs: dict[str, float] = {}
             for _ in range(c.grad_accum_steps):
                 batch, it = self._next_batch(it)
                 batch = to_device(batch, self.device)
                 with torch.autocast(self.device.type, dtype=amp_dtype, enabled=use_amp):
                     out = self.model(batch, teacher_temp=tt)
                 (out["loss"] / c.grad_accum_steps).backward()
-                if should_log:
-                    for k, v in out.items():
-                        value = v.detach() / c.grad_accum_steps
-                        logs[k] = logs[k] + value if k in logs else value
+                for k, v in out.items():
+                    logs[k] = logs.get(k, 0.0) + float(v.detach()) / c.grad_accum_steps
 
             grad_norm = torch.nn.utils.clip_grad_norm_(student_params, c.grad_clip)
             if torch.isfinite(grad_norm):
@@ -915,12 +901,11 @@ class SonataTrainer:
                 logger.warning("step %d: non-finite grad norm, update skipped", self.step)
             self.step += 1
 
-            if should_log:
-                log_values = {k: float(v) for k, v in logs.items()}
+            if self.step % c.log_every == 0:
                 logger.info(
                     "step %d | loss %.4f (mask %.4f roll %.4f unmask %.4f) | H_tgt %.2f usage %.2f | gn %.2f | lr %.2e | ema %.5f | T_t %.3f",
-                    self.step, log_values["loss"], log_values["mask"], log_values["roll_mask"], log_values["unmask"],
-                    log_values["target_entropy"], log_values["proto_usage"], float(grad_norm), lr, mom, tt,
+                    self.step, logs["loss"], logs["mask"], logs["roll_mask"], logs["unmask"],
+                    logs["target_entropy"], logs["proto_usage"], float(grad_norm), lr, mom, tt,
                 )  # fmt: skip
             if self.eval_fn is not None and c.eval_every and self.step % c.eval_every == 0:
                 self.model.eval()

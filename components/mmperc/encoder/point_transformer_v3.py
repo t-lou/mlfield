@@ -139,6 +139,8 @@ class PointTransformerV3Config:
             hash grid bound for neighbour lookup.
         stem_kernel: Kernel size (odd) of the sparse convolution in the stem.
         enc_mode: If True, build the encoder only and return the last encoder stage.
+        grad_checkpoint: Recompute every block's activations in the backward pass instead of storing them
+            (training only, roughly -60 % activation memory for ~+30 % time). Does not change the results.
     """
 
     in_channels: int = 6
@@ -161,6 +163,7 @@ class PointTransformerV3Config:
     serial_depth: int = 16
     stem_kernel: int = 5
     enc_mode: bool = False
+    grad_checkpoint: bool = False
 
 
 @dataclass(frozen=True)
@@ -311,11 +314,18 @@ def points_to_voxels(
 
     if raw_features.shape[0]:
         keys = (((batch * nx + grid_coord[:, 0]) * ny + grid_coord[:, 1]) * nz) + grid_coord[:, 2]
-        unique_keys, inverse, counts = torch.unique(keys, sorted=True, return_inverse=True, return_counts=True)
+        _, inverse, counts = torch.unique(keys, sorted=True, return_inverse=True, return_counts=True)
         voxel_feat = raw_features.new_zeros(counts.numel(), feature_dim)
         voxel_feat.index_add_(0, inverse, raw_features)
         voxel_feat /= counts.unsqueeze(-1).to(voxel_feat.dtype)
         voxel_coord = voxel_feat[:, :3]
+        unique_keys, inverse, counts = torch.unique(
+            keys,
+            sorted=True,
+            return_inverse=True,
+            return_counts=True,
+        )
+
         voxel_grid_z = unique_keys % nz
         tmp = unique_keys // nz
 
@@ -522,21 +532,14 @@ def _spread3(x: torch.Tensor) -> torch.Tensor:
 
     Bit ``i`` of ``x`` moves to bit ``3 * i`` of the result (``... b2 b1 b0`` becomes
     ``... 00b2 00b1 00b0``), leaving room to interleave two further coordinates. Only the
-    low 21 bits are used, so the result fits into a non-negative int64 (63 bits).
-    Export uses arithmetic because ONNX backends do not all support int64 shifts.
+    low 21 bits are used, so the result fits into a non-negative int64 (63 bits). Written
+    with ``//`` and ``remainder`` instead of bit shifts so it runs on any backend.
     """
-    if torch.onnx.is_in_onnx_export():
-        x = x.remainder(1 << 21)
-        out = torch.zeros_like(x)
-        for i in range(21):
-            out = out + ((x // (1 << i)).remainder(2) * (1 << (3 * i)))
-        return out
-    x = x & 0x1FFFFF
-    x = (x | (x << 32)) & 0x1F00000000FFFF
-    x = (x | (x << 16)) & 0x1F0000FF0000FF
-    x = (x | (x << 8)) & 0x100F00F00F00F00F
-    x = (x | (x << 4)) & 0x10C30C30C30C30C3
-    return (x | (x << 2)) & 0x1249249249249249
+    x = x.remainder(1 << 21)
+    out = torch.zeros_like(x)
+    for i in range(21):
+        out = out + ((x // (1 << i)).remainder(2) * (1 << (3 * i)))
+    return out
 
 
 def _interleave(x0, x1, x2):
@@ -611,6 +614,23 @@ def hilbert_encode(gc: torch.Tensor, depth: int) -> torch.Tensor:
 
 
 @torch.no_grad()
+def annotate_input(point: Point, depth: int) -> Point:
+    """One-time validation of the finest-level input, so that later stages need no host synchronisation.
+
+    Checks the coordinate range / batch width once and stores ``num_clouds`` and ``grid_bound`` (side length of the
+    voxel grid) on the point. ``serialize`` and ``GridPooling`` use them instead of reading ``max()`` of device
+    tensors at every stage; ``GridPooling`` carries both values to the coarser levels (coordinates only shrink).
+    """
+    assert depth <= 21, "depth > 21 overflows int64 Morton codes"
+    gc, batch = point.grid_coord.long(), point.batch.long()
+    num_clouds = int(batch.max()) + 1
+    assert int(gc.min()) >= 0 and int(gc.max()) < (1 << depth), "grid_coord out of range for depth"
+    assert (num_clouds - 1).bit_length() + 3 * depth <= 62, "batch index + code does not fit in int64"
+    point.num_clouds = num_clouds
+    point.grid_bound = 1 << depth
+    return point
+
+
 def serialize(point: Point, order: Sequence[str], depth: int, shuffle_orders: bool) -> Point:
     """Compute serialization orders + per-stage patch bookkeeping (cloud sizes, caches).
 
@@ -639,10 +659,12 @@ def serialize(point: Point, order: Sequence[str], depth: int, shuffle_orders: bo
         * ``min_cloud``      smallest cloud size; upper bound for the patch size.
         * ``layout_cache``   empty dict, filled lazily by ``patch_layout``.
     """
-    assert depth <= 21, "depth > 21 overflows int64 Morton codes"
     gc, batch = point.grid_coord.long(), point.batch.long()
-    assert int(gc.min()) >= 0 and int(gc.max()) < (1 << depth), "grid_coord out of range for depth"
-    assert int(batch.max()).bit_length() + 3 * depth <= 62, "batch index + code does not fit in int64"
+    annotated = "num_clouds" in point  # ``annotate_input`` already validated the (finer) input
+    if not annotated:
+        assert depth <= 21, "depth > 21 overflows int64 Morton codes"
+        assert int(gc.min()) >= 0 and int(gc.max()) < (1 << depth), "grid_coord out of range for depth"
+        assert int(batch.max()).bit_length() + 3 * depth <= 62, "batch index + code does not fit in int64"
     codes = []
     for o in order:
         g = gc[:, [2, 1, 0]] if o.endswith("-trans") else gc
@@ -661,9 +683,15 @@ def serialize(point: Point, order: Sequence[str], depth: int, shuffle_orders: bo
     inverse = torch.empty_like(perm).scatter_(1, perm, torch.arange(perm.shape[1], device=perm.device).expand_as(perm))
     point.serial_order, point.serial_inverse = perm, inverse
     # per-stage patch bookkeeping; clouds appear in ascending batch id in the sorted order
-    _, sizes = torch.unique(batch, sorted=True, return_counts=True)
+    if annotated:
+        # cloud ids are contiguous 0..B-1: a scatter-add needs neither unique() nor a size read-back
+        sizes = torch.zeros(point.num_clouds, dtype=torch.long, device=batch.device).scatter_add_(
+            0, batch, torch.ones_like(batch)
+        )
+    else:
+        _, sizes = torch.unique(batch, sorted=True, return_counts=True)
     point.cloud_sizes = sizes
-    point.min_cloud = int(sizes.min())
+    point.min_cloud = int(sizes.min())  # the one remaining read-back: the patch size is a Python integer
     point.layout_cache = {}
     return point
 
@@ -746,6 +774,65 @@ def build_neighbors(
     return out
 
 
+# Elements gathered per point and chunk in the sparse convolution (bounds the transient (N, chunk * C) buffer).
+_GATHER_ELEMS = 2048
+
+
+class _SubMConvFunction(torch.autograd.Function):
+    """``out[i] = sum_j feat[nbr[i, j]] @ W[j]`` with a backward that re-gathers instead of storing.
+
+    The straightforward implementation (gather + bmm) keeps the gathered ``(N, k^3, C)`` tensor for the
+    backward pass, i.e. ``k^3`` times the size of the features, for every convolution of the network. Here only
+    ``feat``, ``weight`` and ``nbr`` are saved; the gather is repeated chunk-wise in the backward pass. The forward
+    result is identical (up to summation order); the offsets of a chunk are folded into ONE matmul
+    ``(N, chunk * C) @ (chunk * C, O)`` instead of a batched matmul followed by a sum.
+    """
+
+    @staticmethod
+    def forward(ctx, feat, weight, nbr):
+        n, c = feat.shape
+        k3, _, o = weight.shape
+        ctx.save_for_backward(feat, weight, nbr)
+        rows = max(1, _GATHER_ELEMS // c)
+        padded = torch.cat([feat, feat.new_zeros(1, c)], dim=0)  # row N = zeros for missing neighbours
+        out = None
+        for start in range(0, k3, rows):
+            stop = min(start + rows, k3)
+            gathered = padded[nbr[:, start:stop]].reshape(n, (stop - start) * c)
+            part = gathered @ weight[start:stop].reshape((stop - start) * c, o)
+            part = part.float() if part.dtype in (torch.float16, torch.bfloat16) else part
+            out = part if out is None else out.add_(part)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        feat, weight, nbr = ctx.saved_tensors
+        n, c = feat.shape
+        k3, _, o = weight.shape
+        grad_out = grad_out.to(feat.dtype).contiguous()
+        grad_feat = grad_weight = None
+        if ctx.needs_input_grad[1]:
+            padded = torch.cat([feat, feat.new_zeros(1, c)], dim=0)
+            grad_weight = torch.empty_like(weight)
+            rows = max(1, _GATHER_ELEMS // c)
+            for start in range(0, k3, rows):
+                stop = min(start + rows, k3)
+                gathered = padded[nbr[:, start:stop]].reshape(n, (stop - start) * c)
+                grad_weight[start:stop] = (gathered.t() @ grad_out).reshape(stop - start, c, o)
+        if ctx.needs_input_grad[0]:
+            # scatter-add (not a gather over the mirrored offsets) so that duplicate voxels stay exact
+            acc_dtype = torch.promote_types(feat.dtype, torch.float32)
+            acc = torch.zeros(n + 1, c, device=feat.device, dtype=acc_dtype)
+            rows = max(1, (_GATHER_ELEMS // 2) // max(c, o))
+            for start in range(0, k3, rows):
+                stop = min(start + rows, k3)
+                w_cat = weight[start:stop].permute(2, 0, 1).reshape(o, (stop - start) * c)
+                grad_gathered = (grad_out @ w_cat).reshape(-1, c).to(acc_dtype)
+                acc.index_add_(0, nbr[:, start:stop].reshape(-1), grad_gathered)
+            grad_feat = acc[:n].to(feat.dtype)
+        return grad_feat, grad_weight, None
+
+
 class SubMConv3d(nn.Module):
     """Submanifold sparse conv (stride 1) == spconv.SubMConv3d, via gather + matmul.
 
@@ -788,38 +875,32 @@ class SubMConv3d(nn.Module):
             nbr: ``(N, k³)`` neighbour table from ``build_neighbors`` (sentinel ``N``).
 
         Returns:
-            ``(N, out_dim)`` features. Offsets are processed 8 at a time so that the
-            gathered tensor ``(N, 8, in_dim)`` stays small instead of ``(N, k³, in_dim)``.
-            During backward, gathers are recomputed instead of retaining all k³ feature
-            copies. Missing neighbours never accumulate gradients into the padding row.
+            ``(N, out_dim)`` features. The offsets are processed in chunks so that the gathered tensor stays small,
+            and the backward pass re-gathers instead of storing it (see ``_SubMConvFunction``).
         """
-        padded = torch.cat([feat, feat.new_zeros(1, feat.shape[1])], dim=0)  # row N = zeros for missing neighbours
-        out = feat.new_zeros(feat.shape[0], self.out_dim, dtype=feat.dtype)
-        for start in range(0, self.k3, 8):
-            stop = min(start + 8, self.k3)
-            indices, weight = nbr[:, start:stop], self.weight[start:stop]
-            if torch.is_grad_enabled() and not torch.onnx.is_in_onnx_export():
-                part = checkpoint(
-                    self._convolve, padded, indices, weight, use_reentrant=False, preserve_rng_state=False
-                )
-            else:
-                part = self._convolve(padded, indices, weight)
-            out = out + part
-            del part
+        if torch.onnx.is_in_onnx_export() or torch.jit.is_tracing():
+            return self._forward_reference(feat, nbr)
+        weight = self.weight
+        if torch.is_autocast_enabled(feat.device.type):
+            # cast once per layer (N * C) instead of every gathered copy (k^3 * N * C)
+            dtype = torch.get_autocast_dtype(feat.device.type)
+            feat, weight = feat.to(dtype), weight.to(dtype)
+        out = _SubMConvFunction.apply(feat, weight, nbr)
         if self.bias is not None:
             out = out + self.bias
         return out
 
-    @staticmethod
-    def _convolve(padded: torch.Tensor, indices: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-        if torch.is_grad_enabled() and not torch.onnx.is_in_onnx_export():
-            gathered = F.embedding(indices, padded, padding_idx=padded.shape[0] - 1)
-        else:
-            gathered = padded[indices]
-            if padded.dtype == torch.float32 and not torch.is_autocast_enabled(padded.device.type):
-                return gathered.flatten(1) @ weight.flatten(0, 1)
-        # Preserve per-offset rounding during mixed-precision training.
-        return torch.bmm(gathered.permute(1, 0, 2), weight).sum(dim=0)
+    def _forward_reference(self, feat: torch.Tensor, nbr: torch.Tensor) -> torch.Tensor:
+        """Plain gather + bmm (what ONNX export traces)."""
+        padded = torch.cat([feat, feat.new_zeros(1, feat.shape[1])], dim=0)  # row N = zeros for missing neighbours
+        out = feat.new_zeros(feat.shape[0], self.out_dim, dtype=feat.dtype)
+        for start in range(0, self.k3, 8):
+            stop = min(start + 8, self.k3)
+            gathered = padded[nbr[:, start:stop]].permute(1, 0, 2)  # (chunk, N, in_dim)
+            out = out + torch.bmm(gathered, self.weight[start:stop]).sum(dim=0)
+        if self.bias is not None:
+            out = out + self.bias
+        return out
 
 
 # --------------------------------------------------------------------------- #
@@ -1028,8 +1109,10 @@ class Block(nn.Module):
         attn_drop=0.0,
         proj_drop=0.0,
         drop_path=0.0,
+        checkpoint=False,
     ):
         super().__init__()
+        self.use_checkpoint = checkpoint
         self.cpe_conv = SubMConv3d(dim, dim, 3, bias=True)
         self.cpe_lin = nn.Linear(dim, dim)
         self.cpe_norm = nn.LayerNorm(dim)
@@ -1039,10 +1122,18 @@ class Block(nn.Module):
         self.mlp = MLP(dim, int(dim * mlp_ratio), proj_drop)
         self.drop_path = DropPath(drop_path)
 
+    def _body(self, feat: torch.Tensor, point: Point) -> torch.Tensor:
+        feat = feat + self.cpe_norm(self.cpe_lin(self.cpe_conv(feat, point.nbr)))
+        feat = feat + self.drop_path(self.attn(self.norm1(feat), point))
+        feat = feat + self.drop_path(self.mlp(self.norm2(feat)))
+        return feat
+
     def forward(self, point: Point) -> Point:
-        point.feat = point.feat + self.cpe_norm(self.cpe_lin(self.cpe_conv(point.feat, point.nbr)))
-        point.feat = point.feat + self.drop_path(self.attn(self.norm1(point.feat), point))
-        point.feat = point.feat + self.drop_path(self.mlp(self.norm2(point.feat)))
+        if self.use_checkpoint and self.training and torch.is_grad_enabled() and point.feat.requires_grad:
+            # RNG state (drop-path, dropout) is restored for the recomputation, so the result is unchanged
+            point.feat = checkpoint(self._body, point.feat, point, use_reentrant=False)
+        else:
+            point.feat = self._body(point.feat, point)
         return point
 
 
@@ -1075,7 +1166,8 @@ class GridPooling(nn.Module):
     def forward(self, point: Point) -> Point:
         gc = point.grid_coord.long() // self.stride
         b = point.batch.long()
-        S = int(gc.max()) + 1
+        # side length of the coarse grid: static when the finest input was annotated, else read back from the data
+        S = point.grid_bound // self.stride + 1 if "grid_bound" in point else int(gc.max()) + 1
         key = ((b * S + gc[:, 0]) * S + gc[:, 1]) * S + gc[:, 2]  # unique id per (cloud, coarse voxel)
         uniq, inv, counts = torch.unique(key, return_inverse=True, return_counts=True)
         M = uniq.shape[0]
@@ -1104,6 +1196,7 @@ class GridPooling(nn.Module):
             batch=new_b,
             pooling_parent=point,
             pooling_inverse=inv,
+            **({"num_clouds": point.num_clouds, "grid_bound": S} if "num_clouds" in point else {}),
         )
 
 
@@ -1221,6 +1314,7 @@ class PointTransformerV3Encoder(nn.Module):
                         attn_drop,
                         proj_drop,
                         dpr[c + i],
+                        config.grad_checkpoint,
                     )
                     for i in range(enc_depths[s])
                 )
@@ -1252,6 +1346,7 @@ class PointTransformerV3Encoder(nn.Module):
                             attn_drop,
                             proj_drop,
                             dp[i],
+                            config.grad_checkpoint,
                         )
                         for i in range(dec_depths[s])
                     )
@@ -1376,7 +1471,7 @@ class PointTransformerV3Encoder(nn.Module):
         first), serialize, build the 3x3x3 neighbour table, run the blocks, (3) unless
         ``enc_mode``, walk back up with unpooling + decoder blocks.
         """
-        point = self._prepare(data)
+        point = annotate_input(self._prepare(data), self.serial_depth)
         with torch.no_grad():
             grid_bound = 1 << self.serial_depth
             nbr_stem = build_neighbors(point.grid_coord, point.batch, self.stem_kernel, grid_bound)
