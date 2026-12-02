@@ -1595,12 +1595,17 @@ def train(
         train_distill_loss = float(running_distill_loss) / max(num_steps, 1)
 
         # validate the averaged weights if there are any
+        # the validation loss uses the weight the schedule has reached at the end of this epoch, so that val_loss
+        # stays comparable to the training loss (and equals the detection loss once the weight has decayed to 0)
+        val_distill_weight = _distill_weight_at(
+            distill_weight, distill_schedule, (epoch + 1) / max(total_epochs, 1), distill_final_fraction
+        )
         with ema.applied_to(model) if ema is not None else nullcontext():
             metrics = _evaluate(
                 model,
                 val_loader,
                 device,
-                distill_weight,
+                val_distill_weight,
                 config.num_classes,
                 loss_type=loss_type,
                 amp_context=amp_context,
