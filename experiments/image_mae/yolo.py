@@ -1261,6 +1261,15 @@ def _load_teacher_model(teacher_model_name, teacher_checkpoint_path, teacher_var
     if teacher_model_name.lower() == "none":
         return None
 
+    if teacher_kwargs.get("input_norm") is None:
+        # Detection data is ImageNet-normalized; in-house DINO was trained on [0, 1].
+        teacher_kwargs["input_norm"] = (
+            "denormalize"
+            if teacher_model_name.lower() == "dino"
+            else "none"
+            if teacher_model_name.lower() in ("dino-v1", "dino-v2")
+            else "imagenet"
+        )
     logger.info(f"Creating {teacher_model_name} teacher model...")
     # Errors (missing / incompatible checkpoint) are raised on purpose: continuing would silently train
     # without a teacher, or worse against a randomly initialized one.
@@ -1367,7 +1376,7 @@ def train(  # noqa: C901
     num_workers: int | None = None,
     seed: int = 42,
     teacher_input_size: int | None = None,
-    teacher_input_norm: str = "imagenet",
+    teacher_input_norm: str | None = None,
     loss_type: str = "v2",
     use_amp: bool = True,
     amp_dtype: str = "bfloat16",
@@ -1392,7 +1401,7 @@ def train(  # noqa: C901
     Args:
         data_root: Root directory for COCO dataset
         variant: YOLO variant to train ('s', 'm', 'l', 'xl')
-        teacher_model_name: Teacher model to use ('none', 'mae', 'dino', 'ijepa')
+        teacher_model_name: 'none', 'mae', 'dino' (in-house), 'dino-v1'/'dino-v2' (official), or 'ijepa'
         teacher_checkpoint_path: Path to teacher checkpoint (if None, uses default)
         teacher_variant: 'auto' (taken from the checkpoint) or e.g. 'small', 'base'; checked only
         epochs: Number of training epochs
@@ -1414,8 +1423,9 @@ def train(  # noqa: C901
         num_workers: Number of DataLoader workers
         seed: Random seed for model init and data shuffling
         teacher_input_size: Resolution the teacher sees (default: the resolution it was trained at)
-        teacher_input_norm: 'imagenet' if the YOLO images are in [0, 1] (the teacher normalizes them),
-            'none' if they are already ImageNet-normalized
+        teacher_input_norm: 'imagenet' normalizes [0, 1], 'none' leaves inputs unchanged,
+            'denormalize' undoes ImageNet normalization. None selects the DINO recipe automatically
+            and preserves the historical 'imagenet' setting for other teachers.
         loss_type: "v2" (anchor free, CIoU, default) or "legacy" (the loss up to version 1; the head output is
             then interpreted with absolute coordinates, no AP is computed)
         use_amp: Mixed precision on CUDA (bfloat16 if supported, else float16 with loss scaling)
@@ -1640,6 +1650,7 @@ def train(  # noqa: C901
             "train_loss": train_loss,
             "val_loss": val_loss,
             "loss_type": loss_type,
+            "num_classes": config.num_classes,
         }
         if "ap" in metrics:
             checkpoint.update({"val_ap50": metrics["ap50"], "val_ap": metrics["ap"]})
@@ -1669,20 +1680,20 @@ def main():
         "--teacher",
         type=str,
         default="none",
-        choices=["none", "mae", "dino", "ijepa"],
-        help="Teacher model for knowledge distillation (default: none for baseline training)",
+        choices=["none", "mae", "dino", "dino-v1", "dino-v2", "ijepa"],
+        help="Teacher: dino = in-house checkpoint; dino-v1/dino-v2 = official pretrained Hub backbone",
     )
     parser.add_argument(
         "--teacher-checkpoint",
         type=str,
         default=None,
-        help="Path to teacher checkpoint (auto-detect if not specified)",
+        help="In-house checkpoint (auto-detected if omitted), or official raw backbone weights (download if omitted)",
     )
     parser.add_argument(
         "--teacher-variant",
         type=str,
         default="auto",
-        help="Variant of the teacher ('auto' = read from the checkpoint; otherwise only checked against it)",
+        help="In-house: auto infers architecture. Official: small (default), base; v2 also large, giant",
     )
     parser.add_argument(
         "--teacher-input-size",
@@ -1693,10 +1704,10 @@ def main():
     parser.add_argument(
         "--teacher-input-norm",
         type=str,
-        default="imagenet",
-        choices=["imagenet", "none"],
-        help="'imagenet': YOLO images are in [0, 1] and are normalized for the teacher; "
-        "'none': they are already ImageNet-normalized",
+        default=None,
+        choices=["imagenet", "none", "denormalize"],
+        help="Teacher input transform: imagenet = normalize; none = unchanged; denormalize = undo ImageNet norm. "
+        "Default: denormalize for in-house DINO, none for official DINO, imagenet for other teachers.",
     )
     parser.add_argument("--epochs", type=int, default=100, help="Number of training epochs")
     parser.add_argument("--start-epoch", type=int, default=0, help="Starting epoch for training (useful for resuming)")
@@ -1806,3 +1817,19 @@ def main():
 if __name__ == "__main__":
     configure_logger("yolo")
     main()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

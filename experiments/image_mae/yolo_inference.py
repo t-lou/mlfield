@@ -2,9 +2,7 @@
 YOLOv8-s Inference Script
 
 Usage:
-    python -m image_mae.yolo_inference -i input.jpg -o output.png
-    python -m image_mae.yolo_inference -i input.jpg -o output.png --checkpoint yolo_checkpoint/final.pth
-    python -m image_mae.yolo_inference -i input.jpg -o output.png --conf-threshold 0.4 --iou-threshold 0.5
+    python -m experiments.image_mae.yolo_inference -i input.jpg -o output.png --checkpoint epoch_100.pth
 """
 
 import argparse
@@ -13,9 +11,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 import torch
-from logger import configure_logger, logger
+from components.utils.logger import configure_logger, logger
+from experiments.image_mae.yolo import YOLOArchConfig, YOLOv8, YOLOVariant, _reshape_yolo_prediction, decode_predictions
 from PIL import Image
-from yolo import YOLOv8s
 
 
 class YOLOInference:
@@ -27,7 +25,8 @@ class YOLOInference:
         device: str = None,
         conf_threshold: float = 0.5,
         iou_threshold: float = 0.45,
-        num_classes: int = 80,
+        num_classes: int | None = None,
+        loss_type: str = "auto",
     ):
         """
         Initialize YOLO inference engine.
@@ -42,16 +41,17 @@ class YOLOInference:
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.conf_threshold = conf_threshold
         self.iou_threshold = iou_threshold
-        self.num_classes = num_classes
-
-        # Load model
-        self.model = YOLOv8s(num_classes=num_classes, use_mae_distillation=False)
-        self.model.to(self.device)
+        self.num_classes = num_classes if num_classes is not None else 80
+        if loss_type not in ("auto", "v2", "legacy"):
+            raise ValueError("loss_type must be 'auto', 'v2' or 'legacy'")
+        self.loss_type = loss_type
 
         # Load checkpoint if provided
         if checkpoint_path:
-            self._load_checkpoint(checkpoint_path)
+            self._load_checkpoint(checkpoint_path, num_classes)
         else:
+            self.model = YOLOv8(num_classes=self.num_classes).to(self.device)
+            self.loss_type = "v2" if loss_type == "auto" else loss_type
             logger.warning("⚠️  No checkpoint provided. Using untrained model (weights initialized randomly).")
 
         self.model.eval()
@@ -138,32 +138,52 @@ class YOLOInference:
             "toothbrush",
         ]
 
-    def _load_checkpoint(self, checkpoint_path: str):
-        """Load model weights from checkpoint, skipping unexpected keys."""
+    def _load_checkpoint(self, checkpoint_path: str, num_classes: int | None = None):
+        """Restore detector architecture and EMA weights; omit only the training-only adapter."""
         ckpt_path = Path(checkpoint_path)
         if not ckpt_path.exists():
             raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
 
         logger.info(f"Loading checkpoint: {checkpoint_path}")
-        checkpoint = torch.load(str(ckpt_path), map_location=self.device)
+        checkpoint = torch.load(str(ckpt_path), map_location=self.device, weights_only=True)
 
         # Support both raw state_dict and checkpoint dicts with metadata.
         if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
-            state_dict = checkpoint["model_state_dict"]
+            state_dict = checkpoint.get("ema_state_dict", checkpoint["model_state_dict"])
         else:
             state_dict = checkpoint
 
-        result = self.model.load_state_dict(state_dict, strict=False)
-        if result.missing_keys:
-            logger.warning(
-                "Missing keys when loading checkpoint: %s",
-                ", ".join(result.missing_keys),
-            )
-        if result.unexpected_keys:
-            logger.warning(
-                "Unexpected keys in checkpoint skipped: %s",
-                ", ".join(result.unexpected_keys),
-            )
+        if self.loss_type == "auto":
+            self.loss_type = checkpoint.get("loss_type", "legacy")
+            if "loss_type" not in checkpoint:
+                logger.warning("Checkpoint has no loss_type; assuming legacy. Pass --loss-type v2 for raw v2 weights.")
+        if self.loss_type not in ("v2", "legacy"):
+            raise ValueError(f"Unknown checkpoint loss_type: {self.loss_type}")
+        stem_channels = state_dict["backbone.stem.conv.weight"].shape[0]
+        variants = {32: YOLOVariant.S, 48: YOLOVariant.M, 64: YOLOVariant.L, 80: YOLOVariant.XL}
+        if stem_channels not in variants:
+            raise ValueError(f"Unsupported checkpoint stem width: {stem_channels}")
+        outputs = state_dict["head.head3.1.weight"].shape[0]
+        self.num_classes = (
+            num_classes
+            if num_classes is not None
+            else checkpoint.get("num_classes", 80 if outputs in (85, 255) else outputs - 5)
+        )
+        if outputs not in (self.num_classes + 5, 3 * (self.num_classes + 5)):
+            raise ValueError("Checkpoint detection head does not match num_classes")
+        self.model = YOLOv8(num_classes=self.num_classes, arch=YOLOArchConfig(variant=variants[stem_channels])).to(
+            self.device
+        )
+        # Older checkpoints have three predictions per cell; only prediction 0 was box/class trained.
+        if outputs == 3 * (self.num_classes + 5):
+            for name in ("head3", "head4", "head5"):
+                head = getattr(self.model.head, name)
+                previous = head[1]
+                head[1] = torch.nn.Conv2d(previous.in_channels, outputs, kernel_size=1).to(self.device)
+        detector_state = {
+            key: value for key, value in state_dict.items() if not key.startswith("backbone.teacher_adapter.")
+        }
+        self.model.load_state_dict(detector_state, strict=True)
 
     def preprocess(self, image_path: str, image_size: int = 640) -> tuple[torch.Tensor, tuple[int, int]]:
         """
@@ -204,6 +224,24 @@ class YOLOInference:
                 'bbox': (x_min, y_min, x_max, y_max) in original image coordinates
             }
         """
+        if self.loss_type == "v2":
+            boxes, scores, labels = decode_predictions(
+                predictions,
+                num_classes=self.num_classes,
+                conf_threshold=self.conf_threshold,
+                iou_threshold=self.iou_threshold,
+            )[0]
+            scale = torch.tensor([*original_size, *original_size], dtype=boxes.dtype)
+            boxes = (boxes.clamp(0, 1) * scale).int()
+            return [
+                {
+                    "class_id": int(label),
+                    "class_name": self.class_names[int(label)] if self.num_classes == 80 else str(int(label)),
+                    "confidence": float(score),
+                    "bbox": tuple(box.tolist()),
+                }
+                for box, score, label in zip(boxes, scores, labels)
+            ]
         p3_pred, p4_pred, p5_pred = predictions
         detections = []
 
@@ -216,7 +254,7 @@ class YOLOInference:
 
         for scale_idx, (pred, _stride) in enumerate(zip(pred_list, scales)):
             batch_size, channels, grid_h, grid_w = pred.shape
-            pred = pred.permute(0, 2, 3, 1).reshape(batch_size, grid_h, grid_w, 3, -1)
+            pred = _reshape_yolo_prediction(pred, self.num_classes).permute(0, 2, 3, 1, 4)
 
             # pred[..., 0:4] = [x_center, y_center, w, h] (normalized)
             # pred[..., 4] = objectness (logit)
@@ -225,7 +263,7 @@ class YOLOInference:
             for b in range(batch_size):
                 for i in range(grid_h):
                     for j in range(grid_w):
-                        for a in range(3):
+                        for a in range(1):
                             objectness_logit = pred[b, i, j, a, 4]
                             objectness = torch.sigmoid(objectness_logit).item()
 
@@ -265,7 +303,7 @@ class YOLOInference:
 
                             # Get class scores
                             class_logits = pred[b, i, j, a, 5:]
-                            class_scores = torch.softmax(class_logits, dim=0)
+                            class_scores = torch.sigmoid(class_logits)
                             class_id = class_scores.argmax().item()
                             class_conf = class_scores[class_id].item()
 
@@ -277,7 +315,9 @@ class YOLOInference:
                             detections.append(
                                 {
                                     "class_id": class_id,
-                                    "class_name": self.class_names[class_id],
+                                    "class_name": self.class_names[class_id]
+                                    if self.num_classes == 80
+                                    else str(class_id),
                                     "confidence": final_conf,
                                     "objectness": objectness,
                                     "class_conf": class_conf,
@@ -343,7 +383,7 @@ class YOLOInference:
             List of detections with bbox, class_id, class_name, and confidence
         """
         img_tensor, original_size = self.preprocess(image_path, image_size)
-        predictions, _ = self.model(img_tensor)
+        predictions, _ = self.model(img_tensor, with_teacher=False)
         detections = self.postprocess(predictions, original_size, image_size)
         return detections
 
@@ -372,7 +412,7 @@ class YOLOInference:
             class_id = det["class_id"]
 
             # Draw bounding box
-            color = tuple(map(int, colors[class_id]))
+            color = tuple(map(int, colors[class_id % len(colors)]))
             cv2.rectangle(img, (x_min, y_min), (x_max, y_max), color, 2)
 
             # Draw label
@@ -409,6 +449,7 @@ def inference_and_draw(
     iou_threshold: float = 0.45,
     image_size: int = 640,
     device: str = None,
+    loss_type: str = "auto",
 ):
     """
     Run inference on an image and draw detections.
@@ -429,11 +470,13 @@ def inference_and_draw(
         device=device,
         conf_threshold=conf_threshold,
         iou_threshold=iou_threshold,
+        loss_type=loss_type,
     )
 
     # Run inference and draw detections
     logger.info(f"Running inference on: {image_path}")
-    draw_detections(inferencer, image_path, output_path)
+    detections = inferencer.infer(image_path, image_size=image_size)
+    YOLOInference.draw_detections(image_path, detections, output_path)
 
 
 def draw_detections(inference: YOLOInference, image_path: str, output_path: str):
@@ -463,6 +506,12 @@ def parse_args():
     parser.add_argument("--iou-threshold", type=float, default=0.45, help="IoU threshold for NMS")
     parser.add_argument("--image-size", type=int, default=640, help="Model input size")
     parser.add_argument("--device", type=str, default=None, help="Device (cuda/cpu)")
+    parser.add_argument(
+        "--loss-type",
+        choices=("auto", "v2", "legacy"),
+        default="auto",
+        help="Box decoder; auto reads checkpoint metadata, or assumes legacy for metadata-free checkpoints",
+    )
     return parser.parse_args()
 
 
@@ -479,6 +528,7 @@ def main():
         iou_threshold=args.iou_threshold,
         image_size=args.image_size,
         device=args.device,
+        loss_type=args.loss_type,
     )
 
 

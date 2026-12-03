@@ -13,6 +13,7 @@ Which weights are used:
 - MAE:    the encoder (``encoder.*`` of the model state dict, as written by ``MAE.save_checkpoint``)
 - DINO:   the EMA teacher backbone (``teacher`` entry of the session checkpoint, ``backbone.vit.*``)
 - I-JEPA: the EMA target encoder (``target_encoder.*`` of the ``model`` entry, as in the I-JEPA paper)
+- dino-v1/v2: official Torch Hub backbones, using published weights or a supplied raw backbone state dict.
 """
 
 import math
@@ -262,17 +263,16 @@ class _VitTeacher(TeacherModel):
             input_size: Resolution the images are resized to for the teacher. Default: the
                 resolution the teacher was trained at. Larger sizes work (the position embedding
                 is interpolated) but cost more and are further from the training distribution.
-            input_norm: "imagenet": the images are in [0, 1] and are normalized with the ImageNet
-                mean / std before the teacher (as in all SSL trainers); "none": the images already
-                are normalized.
+            input_norm: "imagenet" normalizes [0, 1] RGB; "none" passes tensors unchanged;
+                "denormalize" undoes ImageNet normalization for teachers trained on [0, 1].
             use_amp: bfloat16 autocast on CUDA (the returned features are float32).
             random_init: CONTROL EXPERIMENT. The architecture is taken from the checkpoint, but the weights are
                 freshly (randomly) initialized and frozen. Distilling from this teacher measures how much of a
                 distillation gain comes from the *architecture / extra supervision signal* and not from the
                 SSL knowledge. Compare against the real teacher with identical settings.
         """
-        if input_norm not in ("imagenet", "none"):
-            raise ValueError("input_norm must be 'imagenet' or 'none'")
+        if input_norm not in ("imagenet", "none", "denormalize"):
+            raise ValueError("input_norm must be 'imagenet', 'none' or 'denormalize'")
         path = _resolve_checkpoint(checkpoint_path, self.DEFAULT_DIR, self.PATTERNS)
         state = _extract_backbone(_load_state(path), self.SECTIONS, self.PREFIXES, path)
         config, inferred = _config_from_encoder_state(state, variant)
@@ -294,6 +294,7 @@ class _VitTeacher(TeacherModel):
         self.config = config
         self._input_size = int(input_size) if input_size else config.base_res
         self._normalize = input_norm == "imagenet"
+        self._denormalize = input_norm == "denormalize"
         self._use_amp = use_amp
         self._device = torch.device("cpu")
         self._mean = torch.tensor(IMAGENET_MEAN).view(1, 3, 1, 1)
@@ -359,13 +360,13 @@ class _VitTeacher(TeacherModel):
             x = F.interpolate(x, size=(size, size), mode="bilinear", align_corners=False, antialias=True)
         if self._normalize:
             x = (x - self._mean) / self._std
+        elif self._denormalize:
+            x = x * self._std + self._mean
 
-        patch = self.encoder._patch_size
+        patch = self.config.patch_size
         use_amp = self._use_amp and x.device.type == "cuda"
         with torch.autocast(device_type=x.device.type, dtype=torch.bfloat16, enabled=use_amp):
-            tokens = self.encoder.forward_full(x)  # (B, [CLS +] N, C)
-        if self.encoder.add_cls_token:
-            tokens = tokens[:, 1:]
+            tokens = self._patch_tokens(x)
 
         batch, num_tokens, channels = tokens.shape
         grid_h, grid_w = x.shape[2] // patch, x.shape[3] // patch
@@ -373,6 +374,10 @@ class _VitTeacher(TeacherModel):
             raise RuntimeError(f"Teacher produced {num_tokens} tokens for a {grid_h}x{grid_w} patch grid")
         features = tokens.float().reshape(batch, grid_h, grid_w, channels).permute(0, 3, 1, 2).contiguous()
         return features, channels, patch
+
+    def _patch_tokens(self, x: torch.Tensor) -> torch.Tensor:
+        tokens = self.encoder.forward_full(x)
+        return tokens[:, 1:] if self.encoder.add_cls_token else tokens
 
 
 class MAETeacher(_VitTeacher):
@@ -405,6 +410,78 @@ class DINOTeacher(_VitTeacher):
     PREFIXES = ("backbone.vit.", "vit.", "")
 
 
+class OfficialDINOTeacher(_VitTeacher):
+    """Official frozen DINOv1/v2 Hub backbones, without projection heads."""
+
+    def __init__(
+        self,
+        version: str,
+        checkpoint_path: str | None = None,
+        variant: str = "auto",
+        input_size: int | None = None,
+        input_norm: str = "none",
+        use_amp: bool = True,
+        random_init: bool = False,
+    ):
+        if version not in ("v1", "v2"):
+            raise ValueError("Official DINO version must be 'v1' or 'v2'")
+        if input_norm not in ("imagenet", "none", "denormalize"):
+            raise ValueError("input_norm must be 'imagenet', 'none' or 'denormalize'")
+        variant_key = str(variant).strip().lower()
+        variants = {"s": "s", "small": "s", "auto": "s", "b": "b", "base": "b"}
+        if version == "v2":
+            variants.update({"l": "l", "large": "l", "g": "g", "giant": "g"})
+        if variant_key not in variants:
+            raise ValueError(f"Unsupported official DINO {version} variant {variant!r}; choices: {sorted(variants)}")
+        selected = variants[variant_key]
+        patch = 16 if version == "v1" else 14
+        size = input_size if input_size is not None else (224 if version == "v1" else 518)
+        if size < patch or size % patch:
+            raise ValueError(f"Official DINO {version} input_size must be a positive multiple of {patch}, got {size}")
+        repository = "facebookresearch/dino:main" if version == "v1" else "facebookresearch/dinov2:main"
+        hub_name = f"dino_vit{selected}16" if version == "v1" else f"dinov2_vit{selected}14"
+        path = Path(checkpoint_path) if checkpoint_path else None
+        if path is not None and not path.is_file():
+            raise FileNotFoundError(f"Official backbone checkpoint not found: {path}")
+        self.encoder = torch.hub.load(
+            repository, hub_name, pretrained=path is None and not random_init, trust_repo=True
+        )
+        if path is not None and not random_init:
+            self.encoder.load_state_dict(torch.load(path, map_location="cpu", weights_only=True), strict=True)
+        for parameter in self.encoder.parameters():
+            parameter.requires_grad = False
+        self.encoder.eval()
+        self.version = version
+        self.variant = selected.upper()
+        self.NAME = f"Official-DINO{version}"
+        self.random_init = random_init
+        if random_init:
+            logger.warning("Official DINO teacher uses RANDOM weights (control experiment)")
+        self.checkpoint_path = path
+        self.config = ViTConfig.from_variant(
+            ViTVariant.S,
+            embed_dim=self.encoder.embed_dim,
+            depth=len(self.encoder.blocks),
+            num_heads=self.encoder.blocks[0].attn.num_heads,
+            patch_size=patch,
+            base_res=size,
+            mlp_ratio=4.0,
+            add_cls_token=True,
+        )
+        self._input_size = size
+        self._normalize = input_norm == "imagenet"
+        self._denormalize = input_norm == "denormalize"
+        self._use_amp = use_amp
+        self._device = torch.device("cpu")
+        self._mean = torch.tensor(IMAGENET_MEAN).view(1, 3, 1, 1)
+        self._std = torch.tensor(IMAGENET_STD).view(1, 3, 1, 1)
+
+    def _patch_tokens(self, x: torch.Tensor) -> torch.Tensor:
+        if self.version == "v2":
+            return self.encoder.forward_features(x)["x_norm_patchtokens"]
+        return self.encoder.get_intermediate_layers(x, n=1)[0][:, 1:]
+
+
 class IJEPATeacher(_VitTeacher):
     """
     I-JEPA (Image Joint-Embedding Predictive Architecture) as a teacher model.
@@ -430,9 +507,10 @@ def create_teacher_model(
     Factory function to create a teacher model.
 
     Args:
-        teacher_name: Name of the teacher model ('mae', 'dino', 'ijepa', 'none')
-        checkpoint_path: Path to a checkpoint file or a checkpoint directory (newest file)
-        variant: "auto" (from the checkpoint) or a name like 'small', 'base', 'L' (checked only)
+        teacher_name: 'mae', 'dino' (in-house), 'dino-v1'/'dino-v2' (official), 'ijepa', or 'none'
+        checkpoint_path: In-house checkpoint file/directory, or official raw backbone weights.
+            Omit to use the in-house default directory or download official published weights.
+        variant: In-house "auto" infers the architecture; official "auto" selects small.
         **kwargs: ``input_size``, ``input_norm``, ``use_amp``, ``random_init`` (see ``_VitTeacher``)
 
     Returns:
@@ -444,10 +522,19 @@ def create_teacher_model(
             teacher would silently train the detector against noise.
     """
     teacher_name_lower = teacher_name.lower()
+    if teacher_name_lower in ("dino-v1", "dino-v2"):
+        return OfficialDINOTeacher(
+            version=teacher_name_lower.removeprefix("dino-"),
+            checkpoint_path=checkpoint_path,
+            variant=variant,
+            **kwargs,
+        )
     teachers = {"mae": MAETeacher, "dino": DINOTeacher, "ijepa": IJEPATeacher}
 
     if teacher_name_lower == "none":
         return None
     if teacher_name_lower not in teachers:
-        raise ValueError(f"Unknown teacher model: {teacher_name}. Supported: 'mae', 'dino', 'ijepa', 'none'")
+        raise ValueError(
+            f"Unknown teacher model: {teacher_name}. Supported: 'mae', 'dino', 'dino-v1', 'dino-v2', 'ijepa', 'none'"
+        )
     return teachers[teacher_name_lower](checkpoint_path=checkpoint_path, variant=variant, **kwargs)
