@@ -953,7 +953,7 @@ def decode_predictions(
     return results
 
 
-def average_precision(detections, ground_truths, num_classes=80):
+def average_precision(detections, ground_truths, num_classes=80):  # noqa: C901
     """COCO-style AP (101-point interpolation) averaged over IoU 0.50:0.05:0.95, and AP50.
 
     Args:
@@ -1351,7 +1351,7 @@ def _build_optimizer(model: nn.Module, config: YOLOConfig) -> torch.optim.Optimi
     return torch.optim.SGD(groups, lr=config.learning_rate, momentum=0.937, nesterov=True)
 
 
-def train(
+def train(  # noqa: C901
     data_root: str = "./data/kaggle/coco/coco2017/",
     variant: str = "s",
     teacher_model_name: str = "none",

@@ -196,19 +196,19 @@ class MAE(nn.Module):
     @staticmethod
     def _masking_indices(
         n: int,
-        l: int,
+        num_patches: int,
         mask_ratio: float,
-        device: torch.device,  # noqa: E741
+        device: torch.device,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Random per-sample split into kept and masked patches.
 
         Returns:
-            ids_keep (n, len_keep), mask (n, l) float32 with 1 = masked, ids_restore (n, l)
+            ids_keep (n, len_keep), mask (n, num_patches) float32 with 1 = masked, ids_restore (n, num_patches)
         """
         # the epsilon guards against float error, e.g. 100 * (1 - 0.7) = 30.000000000000004
-        len_keep = max(1, int(l * (1 - mask_ratio) + 1e-6))
+        len_keep = max(1, int(num_patches * (1 - mask_ratio) + 1e-6))
 
-        noise = torch.rand(n, l, device=device)
+        noise = torch.rand(n, num_patches, device=device)
         ids_shuffle = torch.argsort(noise, dim=1)
         ids_restore = torch.argsort(ids_shuffle, dim=1)
 
@@ -245,8 +245,8 @@ class MAE(nn.Module):
             >>> x_masked, mask, restore_ids = mae.random_masking(x, mask_ratio=0.75)
             >>> x_masked.shape  # (2, 49, 768) - only 25% of patches
         """
-        n, l, d = x.shape  # noqa: E741
-        ids_keep, mask, ids_restore = self._masking_indices(n, l, mask_ratio, x.device)
+        n, num_patches, d = x.shape
+        ids_keep, mask, ids_restore = self._masking_indices(n, num_patches, mask_ratio, x.device)
         x_masked = torch.gather(x, dim=1, index=ids_keep.unsqueeze(-1).expand(-1, -1, d))
         return x_masked, mask, ids_restore
 

@@ -333,7 +333,7 @@ def _load_optimizer_state(checkpoint_path: Path, optimizer: torch.optim.Optimize
     return True
 
 
-def train(
+def train(  # noqa: C901
     model: MAE,
     config: MAEConfig,
     steps: int = -1,

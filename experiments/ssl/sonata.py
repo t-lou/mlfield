@@ -534,7 +534,7 @@ class Sonata(nn.Module):
         return torch.stack(losses).mean() if losses else ref.sum() * 0.0
 
     # -- forward ------------------------------------------------------------ #
-    def forward(self, batch: dict, teacher_temp: float) -> dict[str, torch.Tensor]:
+    def forward(self, batch: dict, teacher_temp: float) -> dict[str, torch.Tensor]:  # noqa: C901
         c = self.cfg
         gviews, lviews = batch["global_views"], batch.get("local_views") or []
         Vg = len(gviews)

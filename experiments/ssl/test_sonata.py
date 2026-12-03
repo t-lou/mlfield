@@ -17,6 +17,7 @@ from components.mmperc.encoder.point_transformer_v3 import (
 )
 from components.utils.config import load_yaml
 from components.utils.onnx_export import export_onnx
+from experiments.ssl import vis_sonata
 from experiments.ssl.sonata import (
     Sonata,
     SonataBackboneExport,
@@ -339,6 +340,107 @@ def test_visualizer_reads_teacher_temperature_from_experiment_config():
         assert _read_teacher_temperature(config_path) == 0.05
 
 
+def test_visualizer_uses_training_feature_order_and_scaling():
+    values = np.array([[2, 0, 0, 0, 10], [4, 1, 0, 0, np.inf]], dtype=np.float32)
+    xyz, features, names = vis_sonata._prepare_cloud_array(
+        Path("cloud.pcd"), values, ("b", "x", "y", "z", "a"), ("x", "y", "z"), ("a", "b")
+    )
+    assert names == ("b", "a")
+    np.testing.assert_allclose(features, [[0.02, 0.1], [0.04, 0.0]])
+    assert xyz.shape == (2, 3)
+
+
+def test_visualizer_main_loads_default_experiment_config(tmp_path, monkeypatch):
+    config_dir = tmp_path / "experiments" / "ssl"
+    config_dir.mkdir(parents=True)
+    (config_dir / "sonata_config.yml").write_text(
+        "model:\n  input_grid:\n    min_xyz: [0, 0, 0]\n    max_xyz: [10, 10, 10]\n"
+        "    voxel_size_xyz: [1, 1, 1]\n"
+        "train:\n  teacher_temp_end: 0.12\n"
+        "data:\n  coord_fields: [px, py, pz]\n  feature_fields: [reflectance]\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["vis_sonata", "model.onnx", "cloud.pcd"])
+    xyz = np.array([[1, 1, 1], [2, 2, 2]], dtype=np.float32)
+    feat = np.array([[0.2], [0.4]], dtype=np.float32)
+    observed = {}
+
+    def load_cloud(path, coord_fields, feature_fields):
+        observed["fields"] = (coord_fields, feature_fields)
+        return xyz, feat, feature_fields
+
+    def run_onnx(path, xyz, feat, grid_coord, requested_points, seed, config):
+        observed["grid"] = config.input_grid
+        observed["grid_coord"] = grid_coord
+        logits = np.array([[1, 0], [0, 1]], dtype=np.float32)
+        return xyz, logits, logits, None
+
+    monkeypatch.setattr(vis_sonata, "_load_cloud", load_cloud)
+    monkeypatch.setattr(vis_sonata, "_run_onnx_with_logits", run_onnx)
+    monkeypatch.setattr(vis_sonata, "_render", lambda *args: None)
+    original_compute_metrics = vis_sonata.compute_metrics
+
+    def compute_metrics(*args):
+        observed["temperature"] = args[-1]
+        return original_compute_metrics(*args)
+
+    monkeypatch.setattr(vis_sonata, "compute_metrics", compute_metrics)
+    assert vis_sonata.main() == 0
+    assert observed["fields"] == (("px", "py", "pz"), ("reflectance",))
+    assert tuple(observed["grid"].max_xyz) == (10, 10, 10)
+    assert observed["grid_coord"].tolist() == [[1, 1, 1], [2, 2, 2]]
+    assert observed["temperature"] == 0.12
+
+    custom_config = tmp_path / "custom.yml"
+    custom_config.write_text(
+        "train:\n  teacher_temp_end: 0.2\ndata:\n  coord_fields: [x, y, z]\n  feature_fields: [signal]\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "sys.argv",
+        ["vis_sonata", "model.onnx", "cloud.pcd", "--cfg", str(custom_config), "--coord-fields", "a,b,c"],
+    )
+    assert vis_sonata.main() == 0
+    assert observed["fields"] == (("a", "b", "c"), ("signal",))
+    assert observed["temperature"] == 0.2
+
+
+def test_visualizer_maps_pooled_logits_without_reordering_full_resolution_features():
+    class FakeSession:
+        def __init__(self, path, providers):
+            pass
+
+        def get_inputs(self):
+            return [
+                SimpleNamespace(name=name, shape=shape)
+                for name, shape in (("features", (4, 1)), ("grid_coord", (4, 3)), ("batch", (4,)))
+            ]
+
+        def get_outputs(self):
+            return [SimpleNamespace(name=name) for name in ("mask_logits", "unmask_logits", "encoded_features")]
+
+        def run(self, names, feed):
+            logits = np.array([[10, 0], [20, 0], [30, 0], [40, 0]], dtype=np.float32)
+            return [logits, logits, np.arange(4, dtype=np.float32)[:, None]]
+
+    config = SonataConfig(
+        backbone=PointTransformerV3Config(
+            enc_depths=(1, 1), enc_channels=(4, 8), enc_num_head=(1, 2), enc_patch_size=(8, 8), stride=(1,)
+        ),
+        up_cast_level=0,
+    )
+    runtime = ModuleType("onnxruntime")
+    runtime.InferenceSession = FakeSession
+    grid = np.array([[3, 0, 0], [2, 0, 0], [1, 0, 0], [0, 0, 0]], dtype=np.int64)
+    with patch.dict("sys.modules", {"onnxruntime": runtime}):
+        _, logits, _, features = _run_onnx_with_logits(
+            Path("model.onnx"), grid.astype(np.float32), np.ones((4, 1), dtype=np.float32), grid, config=config
+        )
+    np.testing.assert_array_equal(logits[:, 0], [40, 30, 20, 10])
+    np.testing.assert_array_equal(features[:, 0], [0, 1, 2, 3])
+
+
 def test_visualizer_uses_yaml_model_config_for_inference_geometry():
     with TemporaryDirectory() as temp_dir:
         config_path = Path(temp_dir) / "sonata.yaml"
@@ -562,6 +664,12 @@ def test_sonata_full_onnx_export():
         torch.testing.assert_close(eager_mask, torch.as_tensor(mask), rtol=1e-4, atol=1e-5)
         torch.testing.assert_close(eager_unmask, torch.as_tensor(unmask), rtol=1e-4, atol=1e-5)
         torch.testing.assert_close(eager_features, torch.as_tensor(features), rtol=1e-4, atol=1e-5)
+        _, vis_mask, vis_unmask, vis_features = _run_onnx_with_logits(
+            path, grid.numpy().astype(np.float32), feat.numpy(), grid.numpy(), config=cfg
+        )
+        np.testing.assert_allclose(vis_mask, mask, rtol=1e-4, atol=1e-5)
+        np.testing.assert_allclose(vis_unmask, unmask, rtol=1e-4, atol=1e-5)
+        np.testing.assert_allclose(vis_features, features, rtol=1e-4, atol=1e-5)
 
 
 def test_neighbor_export_matches_eager():

@@ -475,7 +475,9 @@ class ModalityEncoder(nn.Module):
         # proj(x) + modality_embed without a full-size elementwise pass: the embedding rides on the bias
         return F.linear(x, self.proj.weight, self.proj.bias + self.modality_embed.view(-1))
 
-    def encode(self, x: Tensor | TokenSet, spatial_hint: tuple[int, int] | None = None) -> tuple[Tensor, Tensor | None]:
+    def encode(  # noqa: C901
+        self, x: Tensor | TokenSet, spatial_hint: tuple[int, int] | None = None
+    ) -> tuple[Tensor, Tensor | None]:
         """-> tokens (B, N, latent_dim), key mask (B, N) bool or None"""
         spec = self.spec
         mask = None

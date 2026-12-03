@@ -411,7 +411,7 @@ def adapt_ptv3_config_for_input(
     return replace(config, serial_depth=depth)
 
 
-def adapt_ptv3_stride_for_output(
+def adapt_ptv3_stride_for_output(  # noqa: C901
     config: PointTransformerV3Config,
     input_grid: PointGridSpec,
     output_voxel_size_xyz: tuple[float, float, float] | float,

@@ -17,6 +17,11 @@ The full ONNX export runs both prototype heads on the same unmasked teacher
 features. It cannot measure masked/unmasked-view agreement; that check is
 reported as unavailable rather than comparing unrelated head assignments.
 Assignment confidence uses the configured teacher temperature (or its default).
+The experiment config defaults to ./experiments/ssl/sonata_config.yml, as in
+training. Run from the project root or pass --path-config.
+
+Fixed-shape ONNX exports use a synthetic lattice; mapping the cloud onto it
+approximates spatial order but does not preserve the training voxel geometry.
 
 Caveat: these are collapse / consistency detectors. PASS means "no sign of
 failure", not "good downstream". Thresholds are heuristics; the most reliable use
@@ -185,20 +190,15 @@ def _prepare_cloud_array(
     if not len(xyz):
         raise ValueError(f"{path}: contains no finite XYZ coordinates")
 
-    if selected_features is None:
-        feature_names = DEFAULT_FEATURE_FIELDS
-    else:
-        feature_names = selected_features
-        missing = [name for name in feature_names if name.lower() not in field_to_idx]
-        if missing:
-            raise ValueError(f"{path}: requested feature fields {missing} are absent; available fields: {fields}")
-        if any(name.lower() in coord_names for name in feature_names):
-            raise ValueError("Coordinate fields cannot also be listed as feature fields")
+    requested_features = DEFAULT_FEATURE_FIELDS if selected_features is None else selected_features
+    requested_names = tuple(name.strip().lower() for name in requested_features)
+    missing = [name for name in requested_names if name not in field_to_idx]
+    if missing:
+        raise ValueError(f"{path}: requested feature fields {missing} are absent; available fields: {fields}")
+    feature_names = tuple(field for field in fields if field.lower() in requested_names)
     if feature_names:
         feat = torch.stack([tensor[:, field_to_idx[name.lower()]] for name in feature_names], dim=1)[valid]
-        feat = torch.nan_to_num(feat)
-        feat = (feat - feat.mean(dim=0, keepdim=True)) / feat.std(dim=0, keepdim=True, unbiased=False).clamp_min(1e-6)
-        feat = feat.clamp(-10, 10)
+        feat = torch.nan_to_num(feat, nan=0.0, posinf=0.0, neginf=0.0) / 100.0
     else:
         feat = xyz.clone()
     return xyz.numpy(), feat.numpy(), feature_names
@@ -277,7 +277,7 @@ def output_point_map(
         raise ValueError(f"grid coordinates must have non-empty shape (N, 3), got {grid_coord.shape}")
     if output_count < 1:
         raise ValueError("output feature count must be positive")
-    if output_count == len(grid_coord):
+    if output_count == len(grid_coord) and stride_factors is None:
         return np.arange(len(grid_coord))
     if stride_factors is None:
         factors = []
@@ -366,19 +366,25 @@ def _run_onnx_with_logits(
 
     n_points = len(xyz_input)
     output_rows = mask_logits.shape[0]
-    if output_rows != n_points:
+    if output_rows != n_points or config is not None:
         stride_factors = None
         if config is not None:
             backbone = config.backbone
             strides = backbone.stride or (2,) * (len(backbone.enc_depths) - 1)
             stage = len(backbone.enc_depths) - 1 - config.up_cast_level
-            if 0 <= stage < len(backbone.enc_depths):
-                stride_factors = (1, *np.cumprod(strides[:stage]).astype(int).tolist())
-        mapping = output_point_map(grid_coord, output_rows, stride_factors)
+            if not 0 <= stage < len(backbone.enc_depths):
+                raise ValueError(f"invalid up_cast_level {config.up_cast_level} for {len(backbone.enc_depths)} stages")
+            if stage == 0:
+                if output_rows != n_points:
+                    raise ValueError(f"Model returned {output_rows} logits for {n_points} input points at stage 0")
+                mapping = np.arange(n_points)
+            else:
+                stride_factors = (math.prod(strides[:stage]),)
+                mapping = output_point_map(grid_coord, output_rows, stride_factors)
+        else:
+            mapping = output_point_map(grid_coord, output_rows)
         mask_logits = mask_logits[mapping]
         unmask_logits = unmask_logits[mapping]
-        if features is not None and features.shape[0] == output_rows:
-            features = features[mapping]
 
     if features is not None and features.shape[0] != n_points:
         print(
@@ -784,8 +790,15 @@ def main() -> int:
     parser.add_argument("cloud", type=Path, help="Point cloud file (.pcd or .ply)")
     parser.add_argument("--mode", default="all", choices=MODES, help="View(s) to render (default: all, 2x2 linked)")
     parser.add_argument("--num-points", type=int, default=None, help="Downsample to this many points")
-    parser.add_argument("--coord-fields", default="x,y,z", help="Coordinate field names (default: x,y,z)")
-    parser.add_argument("--cfg", type=Path, help="Sonata config YAML")
+    parser.add_argument("--coord-fields", help="Override config coordinate field names (comma-separated)")
+    parser.add_argument(
+        "--path-config",
+        "--cfg",
+        dest="path_config",
+        type=Path,
+        default=Path("./experiments/ssl/sonata_config.yml"),
+        help="Sonata experiment YAML config (default: ./experiments/ssl/sonata_config.yml)",
+    )
     parser.add_argument("--cmap", default="viridis", help="Colormap for the confidence view")
     parser.add_argument("--background", default="black", help="Background color")
     parser.add_argument("--point-size", type=float, default=4.0)
@@ -799,11 +812,19 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        coord_fields = tuple(f.strip() for f in args.coord_fields.split(",") if f.strip())
-        xyz, feat, _ = _load_cloud(args.cloud, coord_fields, None)
-        config = _read_config(args.cfg) if args.cfg is not None else SonataConfig()
-        teacher_temp = _read_teacher_temperature(args.cfg)
-        config, input_grid = _effective_config(config, None)
+        experiment = load_yaml(args.path_config, SonataExperimentConfig)
+        coord_fields = (
+            tuple(f.strip() for f in args.coord_fields.split(",") if f.strip())
+            if args.coord_fields is not None
+            else experiment.data.coord_fields
+        )
+        if len(coord_fields) != 3:
+            raise ValueError("coordinate fields must contain exactly three field names")
+        xyz, feat, _ = _load_cloud(args.cloud, coord_fields, experiment.data.feature_fields)
+        teacher_temp = experiment.train.teacher_temp_end
+        if not math.isfinite(teacher_temp) or teacher_temp <= 0:
+            raise ValueError(f"teacher temperature must be finite and positive, got {teacher_temp}")
+        config, input_grid = _effective_config(experiment.model, None)
         xyz, feat, grid_coord = _voxelize_cloud(xyz, feat, input_grid)
         print(f"Loaded {len(xyz):,} points from {args.cloud}")
 
@@ -837,7 +858,7 @@ def main() -> int:
             _save_diagnostics(args.diagnostics, metrics, extras)
 
         views = build_views(args.mode, metrics, extras, args.cmap, features is not None)
-        n_bad = sum(r[0] != PASS for r in rows)
+        n_bad = sum(r[0] in (WARN, FAIL) for r in rows)
         _render(
             xyz_in,
             views,

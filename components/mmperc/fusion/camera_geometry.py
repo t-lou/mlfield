@@ -232,7 +232,7 @@ def _as_K(x) -> Tensor | None:
     return None
 
 
-def calib_from_sensor_calibration(
+def calib_from_sensor_calibration(  # noqa: C901
     calibration,
     image_hw: tuple[int, int],
     axes: Literal["opencv", "flu", "auto"] = "auto",
@@ -261,14 +261,16 @@ def calib_from_sensor_calibration(
     pose = _lookup(calibration, ["pose"])
     T = _lookup(pose, ["vehicle_from_sensor"]) if pose is not None else None
     if T is None:
-        warnings.warn("calibration has no pose.vehicle_from_sensor; camera geometry disabled for this camera")
+        warnings.warn(
+            "calibration has no pose.vehicle_from_sensor; camera geometry disabled for this camera", stacklevel=2
+        )
         return None
     if axes == "auto":
         axes = _lookup(pose, ["axes"]) or "opencv"
     if reference is not None:
         ref_pose = _lookup(_lookup(reference, ["pose"]), ["vehicle_from_sensor"])
         if ref_pose is None:
-            warnings.warn("reference calibration has no pose; camera geometry disabled for this camera")
+            warnings.warn("reference calibration has no pose; camera geometry disabled for this camera", stacklevel=2)
             return None
         T = torch.linalg.inv(_orthonormal_pose(ref_pose)) @ _orthonormal_pose(T)
     dist, dist_model = None, None
@@ -289,7 +291,9 @@ def calib_from_sensor_calibration(
             if K is not None:
                 break
     if K is None:
-        warnings.warn("no pinhole intrinsics found on the calibration; pass `intrinsics=`. Geometry disabled.")
+        warnings.warn(
+            "no pinhole intrinsics found on the calibration; pass `intrinsics=`. Geometry disabled.", stacklevel=2
+        )
         return None
     if calib_hw is None:
         res = _lookup(calibration, ["resolution"])
@@ -301,7 +305,9 @@ def calib_from_sensor_calibration(
         if w is not None and h is not None:
             calib_hw = (int(h), int(w))
         else:
-            warnings.warn("calibration image size unknown: assuming the intrinsics refer to the model input size")
+            warnings.warn(
+                "calibration image size unknown: assuming the intrinsics refer to the model input size", stacklevel=2
+            )
             calib_hw = tuple(image_hw)
     calib = CameraCalib.from_sensor(T, K, calib_hw, axes, dist=dist, dist_model=dist_model)
     if tuple(calib_hw) != tuple(image_hw):

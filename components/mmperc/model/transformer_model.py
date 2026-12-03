@@ -278,7 +278,7 @@ class TransformerModel(nn.Module):
       image (needs ``geometry.bev_extent`` and the map layout of the LiDAR BEV).
     """
 
-    def __init__(
+    def __init__(  # noqa: C901
         self,
         params: MmpercParams,
         vit_config: ViTConfig | None = None,
@@ -319,7 +319,8 @@ class TransformerModel(nn.Module):
         geo = self.geometry_config
         if fusion_type == "futr" and geometry is not None and geo.enabled:
             warnings.warn(
-                "FuTrFusionBlock cannot use camera calibration; geometry is ignored (use fusion_type='perceiver')"
+                "FuTrFusionBlock cannot use camera calibration; geometry is ignored (use fusion_type='perceiver')",
+                stacklevel=2,
             )
         self._use_fusion = params.use_lidar and params.use_camera
         # geometry needs a camera and the perceiver fusion; the BEV sampler additionally needs the LiDAR branch
@@ -339,7 +340,9 @@ class TransformerModel(nn.Module):
                         Path(params.path_calibration), sensor_name=geo.reference_sensor, sensor_type="camera"
                     )
             except (OSError, KeyError, ValueError) as err:
-                warnings.warn(f"camera calibration could not be loaded ({err}); running without static geometry")
+                warnings.warn(
+                    f"camera calibration could not be loaded ({err}); running without static geometry", stacklevel=2
+                )
                 self._calibrations.clear()
         if self._use_fusion:
             if fusion_type == "futr":
