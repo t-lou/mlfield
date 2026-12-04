@@ -8,7 +8,7 @@ import torch
 from components.vit.dino_defs import DINOConfig
 from components.vit.dino_model import DINOModel
 from components.vit.teacher_models import IMAGENET_MEAN, IMAGENET_STD, create_teacher_model
-from experiments.image_mae.yolo import YOLOArchConfig, YOLOv8, YOLOVariant, _load_teacher_model
+from experiments.image_mae.yolo import YOLOArchConfig, YOLOv8, YOLOVariant, _load_teacher_model, decode_predictions
 from experiments.image_mae.yolo_inference import YOLOInference, inference_and_draw
 from PIL import Image
 
@@ -51,6 +51,20 @@ def test_official_teacher_features_are_frozen_spatial_tokens(name, patch, expect
 
 def patch_hub(backbone):
     return patch("torch.hub.load", return_value=backbone)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_decode_predictions_cpu_nms_for_cuda_predictions():
+    prediction = torch.full((2, 8, 2, 2), -30.0)
+    prediction[0, :4, 0, 1] = torch.tensor([0, 0, -math.log(4), -math.log(4)])
+    prediction[0, 4, 0, 1] = 10
+    prediction[0, 7, 0, 1] = 10
+    expected = decode_predictions([prediction], num_classes=3, conf_threshold=0.5)
+    actual = decode_predictions([prediction.cuda()], num_classes=3, conf_threshold=0.5, nms_on_cpu=True)
+    for actual_image, expected_image in zip(actual, expected):
+        for actual_tensor, expected_tensor in zip(actual_image, expected_image):
+            assert actual_tensor.device.type == "cpu"
+            torch.testing.assert_close(actual_tensor, expected_tensor)
 
 
 def test_official_local_weights_and_random_control(tmp_path):
@@ -192,5 +206,3 @@ def test_inference_and_draw_forwards_requested_resolution():
     with patch("experiments.image_mae.yolo_inference.YOLOInference") as inference:
         inference_and_draw("checkpoint.pth", "input.png", "out.png", image_size=320)
     inference.return_value.infer.assert_called_once_with("input.png", image_size=320)
-
-

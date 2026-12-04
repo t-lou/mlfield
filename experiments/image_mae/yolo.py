@@ -918,12 +918,19 @@ def compute_yolo_loss(predictions, targets, num_classes=80, device="cuda", loss_
 
 @torch.no_grad()
 def decode_predictions(
-    predictions, num_classes=80, conf_threshold=0.001, iou_threshold=0.6, max_det=100, pre_nms_top_k=1000
+    predictions,
+    num_classes=80,
+    conf_threshold=0.001,
+    iou_threshold=0.6,
+    max_det=100,
+    pre_nms_top_k=1000,
+    nms_on_cpu=False,
 ):
     """Turn raw head outputs (v2 parametrization) into detections.
 
     Returns one ``(boxes xyxy normalized (n, 4), scores (n,), labels (n,))`` tuple per image, on the CPU.
     The score is objectness times the best class probability; NMS is applied per class.
+    Set ``nms_on_cpu`` to use the CPU torchvision NMS kernel instead of the predictions' device.
     """
     boxes, objectness, class_prob = [], [], []
     for prediction in predictions:
@@ -948,6 +955,8 @@ def decode_predictions(
         if image_scores.numel() > pre_nms_top_k:
             image_scores, top = image_scores.topk(pre_nms_top_k)
             image_boxes, image_labels = image_boxes[top], image_labels[top]
+        if nms_on_cpu:
+            image_boxes, image_scores, image_labels = image_boxes.cpu(), image_scores.cpu(), image_labels.cpu()
         kept = batched_nms(image_boxes, image_scores, image_labels, iou_threshold)[:max_det]
         results.append((image_boxes[kept].cpu(), image_scores[kept].cpu(), image_labels[kept].cpu()))
     return results
@@ -1160,6 +1169,7 @@ def _evaluate(
     amp_context=None,
     compute_ap=True,
     with_teacher=True,
+    nms_on_cpu=False,
 ):
     """Validation loss and (optionally) AP50 / AP of the model on a detection loader.
 
@@ -1184,7 +1194,7 @@ def _evaluate(
         total_distill += distill_loss.detach().float()
 
         if compute_ap:
-            detections.extend(decode_predictions(predictions, num_classes=num_classes))
+            detections.extend(decode_predictions(predictions, num_classes=num_classes, nms_on_cpu=nms_on_cpu))
             for image_targets in targets:
                 image_targets = image_targets.reshape(-1, 5).float().cpu()
                 ground_truths.append((_xywh_to_xyxy(image_targets[:, :4]), image_targets[:, 4].long()))
@@ -1390,6 +1400,7 @@ def train(  # noqa: C901
     distill_fg_floor: float = 1.0,
     teacher_random_init: bool = False,
     eval_with_teacher: bool = True,
+    nms_on_cpu: bool = False,
 ):
     """Train YOLO with flexible architecture and optional knowledge distillation.
 
@@ -1433,6 +1444,7 @@ def train(  # noqa: C901
         ema_decay: Decay of the weight EMA used for validation and saved with every checkpoint (0 = no EMA)
         grad_clip: Max gradient norm (0 = no clipping)
         eval_ap: Compute AP50 / AP on the validation set after every epoch (costs CPU time)
+        nms_on_cpu: Run validation NMS on CPU instead of the prediction device
         distill_batch_fraction: Fraction of every training batch that goes through the teacher (0 < f <= 1).
             "auto" (default) picks the largest fraction for which the teacher adds at most 50% to the step
             time, judged by FLOPs: 1.0 for ViT-T/S/M teachers, less for B / L / XL. The distillation loss is a
@@ -1632,6 +1644,7 @@ def train(  # noqa: C901
                 amp_context=amp_context,
                 compute_ap=eval_ap,
                 with_teacher=eval_with_teacher,
+                nms_on_cpu=nms_on_cpu,
             )
         val_loss = metrics["loss"]
         ap_text = f" | AP50={metrics['ap50']:.4f} AP={metrics['ap']:.4f}" if "ap" in metrics else ""
@@ -1774,6 +1787,11 @@ def main():
     )
     parser.add_argument("--no-eval-ap", action="store_true", help="Skip the AP computation after each epoch")
     parser.add_argument(
+        "--nms-on-cpu",
+        action="store_true",
+        help="Run validation NMS on CPU (useful when the torchvision CUDA kernel does not support the GPU)",
+    )
+    parser.add_argument(
         "--num-workers",
         type=int,
         default=None,
@@ -1804,6 +1822,7 @@ def main():
         ema_decay=args.ema_decay,
         grad_clip=args.grad_clip,
         eval_ap=not args.no_eval_ap,
+        nms_on_cpu=args.nms_on_cpu,
         distill_batch_fraction=args.distill_batch_fraction,
         distill_loss_type=args.distill_loss,
         distill_schedule=args.distill_schedule,
@@ -1817,19 +1836,3 @@ def main():
 if __name__ == "__main__":
     configure_logger("yolo")
     main()
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
