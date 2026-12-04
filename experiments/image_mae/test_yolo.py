@@ -1,3 +1,4 @@
+import json
 import math
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -8,9 +9,20 @@ import torch
 from components.vit.dino_defs import DINOConfig
 from components.vit.dino_model import DINOModel
 from components.vit.teacher_models import IMAGENET_MEAN, IMAGENET_STD, create_teacher_model
-from experiments.image_mae.yolo import YOLOArchConfig, YOLOv8, YOLOVariant, _load_teacher_model, decode_predictions
+from experiments.image_mae.yolo import (
+    YOLOArchConfig,
+    YOLOConfig,
+    YOLOTrainingAugmentation,
+    YOLOv8,
+    YOLOVariant,
+    _create_detection_loaders,
+    _foreground_mask,
+    _load_teacher_model,
+    decode_predictions,
+)
 from experiments.image_mae.yolo_inference import YOLOInference, inference_and_draw
 from PIL import Image
+from torchvision.transforms import v2
 
 
 class _OfficialBackbone(torch.nn.Module):
@@ -67,6 +79,94 @@ def test_decode_predictions_cpu_nms_for_cuda_predictions():
             torch.testing.assert_close(actual_tensor, expected_tensor)
 
 
+def test_augmentation_transforms_and_sanitizes_boxes():
+    augmentation = YOLOTrainingAugmentation(8)
+    augmentation.transform = v2.Compose(
+        [
+            v2.CenterCrop(8),
+            v2.RandomAffine(degrees=0),
+            v2.RandomHorizontalFlip(p=1),
+            v2.SanitizeBoundingBoxes(),
+        ]
+    )
+    image = torch.zeros(3, 10, 10)
+    image[:, 2:6, 2:6] = 1
+    targets = torch.tensor([[0.4, 0.4, 0.4, 0.4, 2], [0.05, 0.05, 0.1, 0.1, 7], [0.15, 0.5, 0.3, 0.4, 4]])
+    params = {"angle": 0.0, "translate": (2, 0), "scale": 1.0, "shear": (0.0, 0.0)}
+    with (
+        patch.object(v2.RandomAffine, "make_params", return_value=params),
+        patch("torch.rand", return_value=torch.tensor(0.5)),
+    ):
+        transformed, result = augmentation(image, targets)
+    torch.testing.assert_close(result, torch.tensor([[0.375, 0.375, 0.5, 0.5, 2.0], [0.625, 0.5, 0.25, 0.5, 4.0]]))
+    expected = torch.zeros(3, 8, 8)
+    expected[:, 1:5, 1:5] = 1
+    torch.testing.assert_close(transformed, expected, atol=0.08, rtol=0)
+
+
+def test_augmentation_noise_and_empty_targets():
+    augmentation = YOLOTrainingAugmentation(8)
+    augmentation.transform = v2.Compose([v2.SanitizeBoundingBoxes()])
+    image = torch.full((3, 8, 8), 0.99)
+    with (
+        patch("torch.rand", return_value=torch.tensor(0.0)),
+        patch("torch.randn_like", return_value=torch.ones_like(image)),
+    ):
+        transformed, targets = augmentation(image, torch.empty(0, 5))
+    torch.testing.assert_close(transformed, torch.ones_like(image))
+    assert targets.shape == (0, 5)
+
+
+def test_augmentation_rotated_box_matches_image():
+    augmentation = YOLOTrainingAugmentation(64)
+    image = torch.zeros(3, 64, 64)
+    image[:, 18:42, 16:32] = 1
+    targets = torch.tensor([[24 / 64, 30 / 64, 16 / 64, 24 / 64, 2]])
+    affine = {"angle": 20.0, "translate": (3, -2), "scale": 1.05, "shear": (0.0, 0.0)}
+    draws = [torch.tensor(value) for value in (1.0, 0.0, 1.0, 1.0, 1.0)]
+    with patch.object(v2.RandomAffine, "make_params", return_value=affine), patch("torch.rand", side_effect=draws):
+        transformed, result = augmentation(image, targets)
+    positions = torch.nonzero(transformed[0] > 0.5)
+    pixel_bounds = torch.tensor(
+        [positions[:, 1].min(), positions[:, 0].min(), positions[:, 1].max() + 1, positions[:, 0].max() + 1]
+    ).float()
+    center, size = result[0, :2] * 64, result[0, 2:4] * 64
+    box_bounds = torch.cat((center - size / 2, center + size / 2))
+    torch.testing.assert_close(box_bounds, pixel_bounds, atol=1.5, rtol=0)
+    assert result[0, 4] == 2
+
+
+def test_augmentation_is_opt_in_and_only_used_for_training(tmp_path):
+    (tmp_path / "annotations").mkdir()
+    for split in ("train", "val"):
+        (tmp_path / f"{split}2017").mkdir()
+        pixels = np.arange(32 * 32 * 3, dtype=np.uint8).reshape(32, 32, 3)
+        Image.fromarray(pixels).save(tmp_path / f"{split}2017" / "image.png")
+        annotations = {
+            "images": [{"id": 1, "file_name": "image.png", "width": 32, "height": 32}],
+            "categories": [{"id": 3, "name": "object"}],
+            "annotations": [{"id": 1, "image_id": 1, "category_id": 3, "bbox": [8, 8, 16, 16], "area": 256}],
+        }
+        (tmp_path / "annotations" / f"instances_{split}2017.json").write_text(json.dumps(annotations))
+    config = YOLOConfig(image_size=32, batch_size=1)
+    baseline, _ = _create_detection_loaders(str(tmp_path), config, 0, 42)
+    augmented, validation = _create_detection_loaders(str(tmp_path), config, 0, 42, augment=True)
+    baseline_image, baseline_targets, _ = next(iter(baseline))
+    val_image, val_targets, _ = next(iter(validation))
+    torch.testing.assert_close(baseline_image, val_image)
+    torch.testing.assert_close(baseline_targets[0], val_targets[0])
+    assert baseline.dataset.yolo_transform is None
+    assert validation.dataset.yolo_transform is None
+    assert isinstance(augmented.dataset.yolo_transform, YOLOTrainingAugmentation)
+    torch.manual_seed(42)
+    train_image, train_targets, _ = next(iter(augmented))
+    assert train_image.shape == baseline_image.shape
+    assert not torch.equal(train_image, baseline_image)
+    boxes = train_targets[0][:, :4]
+    assert ((boxes[:, :2] - boxes[:, 2:] / 2) >= -1e-6).all()
+    assert ((boxes[:, :2] + boxes[:, 2:] / 2) <= 1 + 1e-6).all()
+
+
 def test_official_local_weights_and_random_control(tmp_path):
     path = tmp_path / "weights.pth"
     torch.save({"weight": torch.tensor(7.0)}, path)
@@ -84,14 +184,80 @@ def test_official_local_weights_and_random_control(tmp_path):
         create_teacher_model("dino-v1", variant="large")
 
 
-@pytest.mark.parametrize(("name", "expected"), [("dino", "denormalize"), ("dino-v1", "none"), ("dino-v2", "none")])
-def test_yolo_selects_dino_training_normalization(name, expected):
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [("dino", "denormalize"), ("dino-v1", "none"), ("dino-v2", "none"), ("mae", "none"), ("ijepa", "none")],
+)
+def test_yolo_selects_teacher_training_normalization(name, expected):
     fake = SimpleNamespace(
         to=lambda device: SimpleNamespace(model_name=name, feature_dim=16),
     )
     with patch("experiments.image_mae.yolo.create_teacher_model", return_value=fake) as factory:
         _load_teacher_model(name, None, "auto", "cpu", input_norm=None)
     assert factory.call_args.kwargs["input_norm"] == expected
+
+
+def test_yolo_preserves_explicit_teacher_normalization():
+    fake = SimpleNamespace(to=lambda device: SimpleNamespace(model_name="mae", feature_dim=16))
+    with patch("experiments.image_mae.yolo.create_teacher_model", return_value=fake) as factory:
+        _load_teacher_model("mae", None, "auto", "cpu", input_norm="imagenet")
+    assert factory.call_args.kwargs["input_norm"] == "imagenet"
+
+
+@pytest.mark.parametrize("input_norm", ["none", "denormalize"])
+def test_augmented_dataset_boxes_and_teacher_share_the_image(tmp_path, input_norm):
+    (tmp_path / "annotations").mkdir()
+    (tmp_path / "train2017").mkdir()
+    pixels = np.zeros((64, 96, 3), dtype=np.uint8)
+    pixels[16:48, 24:72] = 255
+    Image.fromarray(pixels).save(tmp_path / "train2017" / "image.png")
+    annotations = {
+        "images": [{"id": 1, "file_name": "image.png", "width": 96, "height": 64}],
+        "categories": [{"id": 3, "name": "object"}],
+        "annotations": [{"id": 1, "image_id": 1, "category_id": 3, "bbox": [24, 16, 48, 32], "area": 1536}],
+    }
+    (tmp_path / "annotations" / "instances_train2017.json").write_text(json.dumps(annotations))
+    from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset
+
+    dataset = COCOLikeDetectionDataset(str(tmp_path), image_size=64, yolo_transform=YOLOTrainingAugmentation(64))
+    crop = {"top": 8, "left": 8, "height": 48, "width": 48}
+    affine = {"angle": 0.0, "translate": (4, -4), "scale": 1.0, "shear": (0.0, 0.0)}
+    draws = [torch.tensor(value) for value in (0.0, 0.0, 0.0, 1.0, 1.0)]
+    with (
+        patch.object(v2.RandomResizedCrop, "make_params", return_value=crop),
+        patch.object(v2.RandomAffine, "make_params", return_value=affine),
+        patch("torch.rand", side_effect=draws),
+    ):
+        image, targets, _ = dataset[0]
+    torch.testing.assert_close(targets, torch.tensor([[0.4375, 0.4375, 2 / 3, 2 / 3, 0.0]]))
+    mean = torch.tensor(IMAGENET_MEAN).view(3, 1, 1)
+    std = torch.tensor(IMAGENET_STD).view(3, 1, 1)
+    raw_image = image * std + mean
+    foreground_pixels = torch.nonzero(raw_image[0] > 0.5)
+    torch.testing.assert_close(foreground_pixels.amin(0).float(), torch.tensor([7.0, 7.0]), atol=1, rtol=0)
+    torch.testing.assert_close(foreground_pixels.amax(0).float(), torch.tensor([48.0, 48.0]), atol=1, rtol=0)
+    mask = _foreground_mask([targets], 4, 4, "cpu")
+    expected_mask = torch.zeros(1, 1, 4, 4)
+    expected_mask[:, :, :3, :3] = 1
+    torch.testing.assert_close(mask, expected_mask)
+
+    backbone = _OfficialBackbone()
+    with patch_hub(backbone):
+        teacher = create_teacher_model("dino-v1", input_size=32, input_norm=input_norm)
+    model = YOLOv8(num_classes=1, teacher_model=teacher).train()
+    model.distill_fraction = 0.5
+    model.distill_fg_floor = 0.25
+    images = torch.stack((image, torch.zeros_like(image)))
+    with torch.no_grad():
+        _, loss = model(images, fg_mask=mask.expand(2, -1, -1, -1))
+    expected_input = torch.nn.functional.interpolate(
+        image.unsqueeze(0), size=(32, 32), mode="bilinear", align_corners=False, antialias=True
+    )
+    if input_norm == "denormalize":
+        expected_input = expected_input * std.unsqueeze(0) + mean.unsqueeze(0)
+    torch.testing.assert_close(backbone.last_input, expected_input)
+    assert torch.isfinite(loss)
+    assert not backbone.training and not backbone.weight.requires_grad
 
 
 def test_teacher_can_undo_detection_dataset_normalization():

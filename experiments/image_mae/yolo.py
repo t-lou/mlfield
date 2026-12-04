@@ -39,7 +39,9 @@ from components.utils.device import get_device, resolve_num_workers
 from components.utils.logger import configure_logger, logger
 from components.vit.teacher_models import TeacherModel, create_teacher_model
 from torch.utils.data import DataLoader
+from torchvision import tv_tensors
 from torchvision.ops import batched_nms, complete_box_iou_loss
+from torchvision.transforms import InterpolationMode, v2
 
 
 class YOLOVariant(Enum):
@@ -1039,6 +1041,43 @@ def _collate_coco_detection(batch):
     return torch.stack(images, dim=0), list(targets), list(image_ids)
 
 
+class YOLOTrainingAugmentation:
+    """Apply image and box augmentations before ImageNet normalization."""
+
+    def __init__(self, image_size: int):
+        self.transform = v2.Compose(
+            [
+                v2.RandomApply([v2.RandomResizedCrop(image_size, scale=(0.8, 1.0), ratio=(0.9, 1.1))], p=0.5),
+                v2.RandomApply(
+                    [
+                        v2.RandomAffine(
+                            degrees=5,
+                            translate=(0.05, 0.05),
+                            scale=(0.9, 1.1),
+                            interpolation=InterpolationMode.BILINEAR,
+                        )
+                    ],
+                    p=0.7,
+                ),
+                v2.RandomHorizontalFlip(p=0.5),
+                v2.RandomApply([v2.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.05)], p=0.5),
+                v2.SanitizeBoundingBoxes(),
+            ]
+        )
+
+    def __call__(self, image: torch.Tensor, targets: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        height, width = image.shape[-2:]
+        scale = targets.new_tensor([width, height, width, height])
+        boxes = tv_tensors.BoundingBoxes(targets[:, :4] * scale, format="CXCYWH", canvas_size=(height, width))
+        image, target = self.transform(image, {"boxes": boxes, "labels": targets[:, 4]})
+        if torch.rand(()) < 0.15:
+            image = (image + torch.randn_like(image) * 0.02).clamp(0, 1)
+        height, width = image.shape[-2:]
+        scale = targets.new_tensor([width, height, width, height])
+        boxes = target["boxes"].as_subclass(torch.Tensor) / scale
+        return image, torch.cat((boxes, target["labels"].unsqueeze(1)), dim=1)
+
+
 def _xywh_to_xyxy(boxes):
     """Convert boxes from [x_center, y_center, width, height] to [x1, y1, x2, y2]."""
     x_center, y_center, box_width, box_height = boxes.unbind(dim=-1)
@@ -1273,14 +1312,9 @@ def _load_teacher_model(teacher_model_name, teacher_checkpoint_path, teacher_var
 
     if teacher_kwargs.get("input_norm") is None:
         # Detection data is ImageNet-normalized; in-house DINO was trained on [0, 1].
-        teacher_kwargs["input_norm"] = (
-            "denormalize"
-            if teacher_model_name.lower() == "dino"
-            else "none"
-            if teacher_model_name.lower() in ("dino-v1", "dino-v2")
-            else "imagenet"
-        )
+        teacher_kwargs["input_norm"] = "denormalize" if teacher_model_name.lower() == "dino" else "none"
     logger.info(f"Creating {teacher_model_name} teacher model...")
+    logger.info(f"Teacher input normalization: {teacher_kwargs['input_norm']}")
     # Errors (missing / incompatible checkpoint) are raised on purpose: continuing would silently train
     # without a teacher, or worse against a randomly initialized one.
     teacher_model = create_teacher_model(
@@ -1297,9 +1331,14 @@ def _load_teacher_model(teacher_model_name, teacher_checkpoint_path, teacher_var
     return teacher_model
 
 
-def _create_detection_loaders(data_root, config, num_workers, seed):
+def _create_detection_loaders(data_root, config, num_workers, seed, augment=False):
     resolved_num_workers = resolve_num_workers(num_workers)
-    train_dataset = COCOLikeDetectionDataset(data_root, split="train", image_size=config.image_size)
+    train_dataset = COCOLikeDetectionDataset(
+        data_root,
+        split="train",
+        image_size=config.image_size,
+        yolo_transform=YOLOTrainingAugmentation(config.image_size) if augment else None,
+    )
     val_dataset = COCOLikeDetectionDataset(data_root, split="val", image_size=config.image_size)
     train_loader_kwargs = {
         "batch_size": config.batch_size,
@@ -1401,6 +1440,7 @@ def train(  # noqa: C901
     teacher_random_init: bool = False,
     eval_with_teacher: bool = True,
     nms_on_cpu: bool = False,
+    augment: bool = False,
 ):
     """Train YOLO with flexible architecture and optional knowledge distillation.
 
@@ -1435,8 +1475,8 @@ def train(  # noqa: C901
         seed: Random seed for model init and data shuffling
         teacher_input_size: Resolution the teacher sees (default: the resolution it was trained at)
         teacher_input_norm: 'imagenet' normalizes [0, 1], 'none' leaves inputs unchanged,
-            'denormalize' undoes ImageNet normalization. None selects the DINO recipe automatically
-            and preserves the historical 'imagenet' setting for other teachers.
+            'denormalize' undoes ImageNet normalization. None selects 'denormalize' for in-house DINO
+            and 'none' for MAE, I-JEPA and official DINO, as the detection dataset is already normalized.
         loss_type: "v2" (anchor free, CIoU, default) or "legacy" (the loss up to version 1; the head output is
             then interpreted with absolute coordinates, no AP is computed)
         use_amp: Mixed precision on CUDA (bfloat16 if supported, else float16 with loss scaling)
@@ -1445,6 +1485,7 @@ def train(  # noqa: C901
         grad_clip: Max gradient norm (0 = no clipping)
         eval_ap: Compute AP50 / AP on the validation set after every epoch (costs CPU time)
         nms_on_cpu: Run validation NMS on CPU instead of the prediction device
+        augment: Apply random crop, affine, horizontal flip, color jitter and noise to training images and boxes
         distill_batch_fraction: Fraction of every training batch that goes through the teacher (0 < f <= 1).
             "auto" (default) picks the largest fraction for which the teacher adds at most 50% to the step
             time, judged by FLOPs: 1.0 for ViT-T/S/M teachers, less for B / L / XL. The distillation loss is a
@@ -1491,7 +1532,7 @@ def train(  # noqa: C901
         input_norm=teacher_input_norm,
         random_init=teacher_random_init,
     )
-    train_loader, val_loader = _create_detection_loaders(data_root, config, num_workers, seed)
+    train_loader, val_loader = _create_detection_loaders(data_root, config, num_workers, seed, augment=augment)
 
     model = YOLOv8(
         num_classes=config.num_classes,
@@ -1516,6 +1557,7 @@ def train(  # noqa: C901
     logger.info(f"Training YOLOv8-{variant} with distillation: {teacher_model_name}")
     logger.info(f"Device: {device}, loss: {loss_type}, amp: {use_amp and on_cuda}, ema: {ema_decay}")
     logger.info(f"Config: batch_size={config.batch_size}, epochs={config.epochs}, lr={config.learning_rate}")
+    logger.info(f"Training augmentation: {'enabled' if augment else 'disabled'}")
 
     if teacher_model is None:
         logger.info("No teacher model - training baseline YOLO")
@@ -1664,6 +1706,7 @@ def train(  # noqa: C901
             "val_loss": val_loss,
             "loss_type": loss_type,
             "num_classes": config.num_classes,
+            "augment": augment,
         }
         if "ap" in metrics:
             checkpoint.update({"val_ap50": metrics["ap50"], "val_ap": metrics["ap"]})
@@ -1720,7 +1763,7 @@ def main():
         default=None,
         choices=["imagenet", "none", "denormalize"],
         help="Teacher input transform: imagenet = normalize; none = unchanged; denormalize = undo ImageNet norm. "
-        "Default: denormalize for in-house DINO, none for official DINO, imagenet for other teachers.",
+        "Default: denormalize for in-house DINO; none for MAE, I-JEPA and official DINO.",
     )
     parser.add_argument("--epochs", type=int, default=100, help="Number of training epochs")
     parser.add_argument("--start-epoch", type=int, default=0, help="Starting epoch for training (useful for resuming)")
@@ -1787,6 +1830,11 @@ def main():
     )
     parser.add_argument("--no-eval-ap", action="store_true", help="Skip the AP computation after each epoch")
     parser.add_argument(
+        "--augment",
+        action="store_true",
+        help="Apply random crop, affine, horizontal flip, color jitter and noise to training images",
+    )
+    parser.add_argument(
         "--nms-on-cpu",
         action="store_true",
         help="Run validation NMS on CPU (useful when the torchvision CUDA kernel does not support the GPU)",
@@ -1823,6 +1871,7 @@ def main():
         grad_clip=args.grad_clip,
         eval_ap=not args.no_eval_ap,
         nms_on_cpu=args.nms_on_cpu,
+        augment=args.augment,
         distill_batch_fraction=args.distill_batch_fraction,
         distill_loss_type=args.distill_loss,
         distill_schedule=args.distill_schedule,

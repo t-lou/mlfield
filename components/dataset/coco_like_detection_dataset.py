@@ -1,4 +1,5 @@
 import os
+from collections.abc import Callable
 from enum import Enum
 
 import torch
@@ -19,7 +20,14 @@ class COCOLikeDetectionDataset(Dataset):
     Handles loading images and annotations from COCO format.
     """
 
-    def __init__(self, coco_root: str, split: str = "train", image_size: int | None = 640, mode: Mode = Mode.YOLO):
+    def __init__(
+        self,
+        coco_root: str,
+        split: str = "train",
+        image_size: int | None = 640,
+        mode: Mode = Mode.YOLO,
+        yolo_transform: Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None = None,
+    ):
         """
         Args:
             coco_root: Root directory containing train2017, val2017, annotations
@@ -28,13 +36,18 @@ class COCOLikeDetectionDataset(Dataset):
                 In DETR mode, pass None to keep each image at its original size
                 (canonical DETR-style), or an int to resize to a fixed square
                 (simplified, YOLO-like) — boxes/areas are scaled to match either way.
+            yolo_transform: Optional joint transform of the [0, 1] image tensor and normalized YOLO targets,
+                applied before ImageNet normalization.
         """
         if mode == Mode.YOLO:
             assert image_size is not None, "In YOLO mode the image size is necessary."
+        elif yolo_transform is not None:
+            raise ValueError("yolo_transform is only supported in YOLO mode")
 
         self.image_size = image_size
         self.split = split
         self.mode = mode
+        self.yolo_transform = yolo_transform
 
         image_dir = os.path.join(coco_root, f"{split}2017")
         ann_file = os.path.join(coco_root, "annotations", f"instances_{split}2017.json")
@@ -46,12 +59,9 @@ class COCOLikeDetectionDataset(Dataset):
         self.category_id_to_index = {category_id: index for index, category_id in enumerate(self.category_ids)}
 
         # Standard COCO normalization
-        self.transform = transforms.Compose(
-            [
-                transforms.ToTensor(),
-                transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-            ]
-        )
+        self.to_tensor = transforms.ToTensor()
+        self.normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+        self.transform = transforms.Compose([self.to_tensor, self.normalize])
 
         self.image_dir = image_dir
 
@@ -82,7 +92,11 @@ class COCOLikeDetectionDataset(Dataset):
         else:
             targets = self._format_detr(anns, img_id, orig_w, orig_h)
 
-        img = self.transform(img)
+        if self.yolo_transform is None:
+            img = self.transform(img)
+        else:
+            img, targets = self.yolo_transform(self.to_tensor(img), targets)
+            img = self.normalize(img)
         return img, targets, img_id
 
     def _format_yolo(self, anns, orig_w, orig_h):
