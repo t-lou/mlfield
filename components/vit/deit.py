@@ -149,7 +149,8 @@ class DeiT(VitEncoder):
             raise ValueError("DeiT needs a class token (add_cls_token=True)")
         if not config.qkv_bias:
             warnings.warn(
-                "DeiT uses qkv bias; the given config has qkv_bias=False (non-canonical, no pretrained compatibility)"
+                "DeiT uses qkv bias; the given config has qkv_bias=False (non-canonical, no pretrained compatibility)",
+                stacklevel=2,
             )
         super().__init__(config=config)
 
@@ -457,6 +458,21 @@ class DeiTDistillationLoss(nn.Module):
 
 
 # --------------------------------------------------------------------------- #
+def _smoke_test_invalid_inputs(model, teacher, imgs, labels):
+    plain = deit_tiny(num_classes=10, distilled=False).train()
+    assert plain(imgs).shape == (2, 10) and plain.dist_token is None and plain.forward_features(imgs).shape[1] == 197
+    try:
+        DeiTDistillationLoss(soft_target_cross_entropy, teacher, "hard")(imgs, plain(imgs), labels)
+        raise SystemExit("expected ValueError")
+    except ValueError:
+        pass
+    try:
+        model(imgs, patch_keep_mask=torch.ones(2, 196, dtype=torch.bool))
+        raise SystemExit("expected NotImplementedError")
+    except NotImplementedError:
+        pass
+
+
 def _smoke_test():
     torch.manual_seed(0)
 
@@ -528,19 +544,8 @@ def _smoke_test():
     ref = 0.7 * F.cross_entropy(outs[0], labels) + 0.3 * F.cross_entropy(outs[1], teacher(imgs).argmax(1))
     assert torch.allclose(hard, ref, atol=1e-6)
 
-    # non-distilled model: single tensor, no distillation token
-    plain = deit_tiny(num_classes=10, distilled=False).train()
-    assert plain(imgs).shape == (2, 10) and plain.dist_token is None and plain.forward_features(imgs).shape[1] == 197
-    try:
-        DeiTDistillationLoss(soft_target_cross_entropy, teacher, "hard")(imgs, plain(imgs), labels)
-        raise SystemExit("expected ValueError")
-    except ValueError:
-        pass
-    try:
-        model(imgs, patch_keep_mask=torch.ones(2, 196, dtype=torch.bool))
-        raise SystemExit("expected NotImplementedError")
-    except NotImplementedError:
-        pass
+    # non-distilled model: single tensor, no distillation token; invalid inputs raise.
+    _smoke_test_invalid_inputs(model, teacher, imgs, labels)
 
     # the teacher must stay in eval mode when the criterion is switched to train mode
     bn_teacher = nn.Sequential(nn.Flatten(), nn.Linear(3 * 224 * 224, 10), nn.BatchNorm1d(10))
