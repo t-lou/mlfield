@@ -18,6 +18,7 @@ from experiments.image_mae.yolo import (
     _create_detection_loaders,
     _foreground_mask,
     _load_teacher_model,
+    _should_save_checkpoint,
     _teacher_report_metadata,
     _write_training_report,
     decode_predictions,
@@ -231,6 +232,13 @@ def test_yolo_teacher_report_metadata_and_json_export(tmp_path):
     _write_training_report(report_path, report)
     assert json.loads(report_path.read_text(encoding="utf-8")) == report
     assert not report_path.with_name(report_path.name + ".tmp").exists()
+
+
+def test_yolo_saves_checkpoints_every_ten_epochs_and_at_final_epoch():
+    assert not _should_save_checkpoint(9, 23)
+    assert _should_save_checkpoint(10, 23)
+    assert _should_save_checkpoint(20, 23)
+    assert _should_save_checkpoint(23, 23)
 
 
 @pytest.mark.parametrize("input_norm", ["none", "denormalize"])

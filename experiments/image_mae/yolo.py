@@ -110,6 +110,10 @@ class YOLOConfig:
     iou_threshold: float = 0.45  # IoU threshold for NMS
 
 
+def _should_save_checkpoint(epoch: int, final_epoch: int) -> bool:
+    return epoch % 10 == 0 or epoch == final_epoch
+
+
 # ============================================================================
 # YOLO Architecture Components
 # ============================================================================
@@ -1744,26 +1748,29 @@ def train(  # noqa: C901
             f"{ap_text}"
         )
 
-        checkpoint = {
-            "epoch": epoch + 1,
-            "model_state_dict": model.state_dict(),
-            "optimizer_state_dict": optimizer.state_dict(),
-            "train_loss": train_loss,
-            "val_loss": val_loss,
-            "loss_type": loss_type,
-            "num_classes": config.num_classes,
-            "augment": augment,
-        }
-        if "ap" in metrics:
-            checkpoint.update({"val_ap50": metrics["ap50"], "val_ap": metrics["ap"]})
-        if ema is not None:
-            checkpoint.update({"ema_state_dict": ema.state_dict(), "ema_updates": ema.updates})
-        if scaler is not None:
-            checkpoint["scaler_state_dict"] = scaler.state_dict()
-        checkpoint_path = Path(save_dir) / f"epoch_{epoch + 1:03d}.pth"
-        tmp_path = checkpoint_path.with_name(checkpoint_path.name + ".tmp")
-        torch.save(checkpoint, tmp_path)
-        tmp_path.replace(checkpoint_path)
+        epoch_number = epoch + 1
+        if _should_save_checkpoint(epoch_number, total_epochs):
+            checkpoint = {
+                "epoch": epoch_number,
+                "model_state_dict": model.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(),
+                "train_loss": train_loss,
+                "val_loss": val_loss,
+                "loss_type": loss_type,
+                "num_classes": config.num_classes,
+                "augment": augment,
+            }
+            if "ap" in metrics:
+                checkpoint.update({"val_ap50": metrics["ap50"], "val_ap": metrics["ap"]})
+            if ema is not None:
+                checkpoint.update({"ema_state_dict": ema.state_dict(), "ema_updates": ema.updates})
+            if scaler is not None:
+                checkpoint["scaler_state_dict"] = scaler.state_dict()
+            checkpoint_path = Path(save_dir) / f"epoch_{epoch_number:03d}.pth"
+            tmp_path = checkpoint_path.with_name(checkpoint_path.name + ".tmp")
+            torch.save(checkpoint, tmp_path)
+            tmp_path.replace(checkpoint_path)
+            logger.info(f"Saved checkpoint: {checkpoint_path}")
 
         validation_metrics = {
             "loss": val_loss,
@@ -1774,7 +1781,7 @@ def train(  # noqa: C901
             validation_metrics.update({"ap50": metrics["ap50"], "map": metrics["ap"]})
         report["epochs"].append(
             {
-                "epoch": epoch + 1,
+                "epoch": epoch_number,
                 "steps": num_steps,
                 "samples": num_samples,
                 "train": {
