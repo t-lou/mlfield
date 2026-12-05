@@ -1364,7 +1364,7 @@ def _create_detection_loaders(data_root, config, num_workers, seed, augment=Fals
     val_dataset = COCOLikeDetectionDataset(data_root, split="val", image_size=config.image_size)
     train_loader_kwargs = {
         "batch_size": config.batch_size,
-        "shuffle": True,
+        "shuffle": False,
         "pin_memory": torch.cuda.is_available(),
         "collate_fn": _collate_coco_detection,
         "generator": torch.Generator().manual_seed(seed),
