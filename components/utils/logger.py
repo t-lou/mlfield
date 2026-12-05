@@ -6,13 +6,17 @@ from datetime import datetime
 logger = logging.getLogger()
 
 
-def configure_logger(logger_name: str, level: str = "INFO") -> logging.Logger:
+def configure_logger(
+    logger_name: str,
+    level: str = "INFO",
+    log_dir: str | os.PathLike[str] = "logs",
+) -> logging.Logger:
     """Configure a logger with both console and file handlers."""
     # Convert level string to logging constant
     log_level = getattr(logging, level.upper(), logging.INFO)
 
     # Create logs directory if missing
-    os.makedirs("logs", exist_ok=True)
+    os.makedirs(log_dir, exist_ok=True)
 
     # Configure logger
     logger.name = logger_name
@@ -21,7 +25,7 @@ def configure_logger(logger_name: str, level: str = "INFO") -> logging.Logger:
 
     # Build log file path
     start_time = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S")
-    log_file = f"logs/{logger_name}_{start_time}.log"
+    log_file = os.path.join(log_dir, f"{logger_name}_{start_time}.log")
 
     # Formatter
     formatter = logging.Formatter("%(asctime)s | %(name)s | %(levelname)s | %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
@@ -36,7 +40,15 @@ def configure_logger(logger_name: str, level: str = "INFO") -> logging.Logger:
     fh.setLevel(log_level)
     fh.setFormatter(formatter)
 
-    # Attach handlers (avoid duplicates)
-    if not logger.handlers:
-        logger.addHandler(ch)
-        logger.addHandler(fh)
+    # Replace handlers from previous calls without disturbing handlers owned by callers.
+    for handler in logger.handlers[:]:
+        if getattr(handler, "_mlfield_configured", False):
+            logger.removeHandler(handler)
+            handler.close()
+
+    ch._mlfield_configured = True
+    fh._mlfield_configured = True
+    logger.addHandler(ch)
+    logger.addHandler(fh)
+
+    return logger

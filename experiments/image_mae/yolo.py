@@ -1922,6 +1922,7 @@ def main():
     )
 
     args = parser.parse_args()
+    configure_logger("yolo", log_dir=args.save_dir)
 
     train(
         data_root=args.data_root,
@@ -1959,5 +1960,4 @@ def main():
 
 
 if __name__ == "__main__":
-    configure_logger("yolo")
     main()
