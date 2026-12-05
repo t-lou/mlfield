@@ -18,6 +18,8 @@ from experiments.image_mae.yolo import (
     _create_detection_loaders,
     _foreground_mask,
     _load_teacher_model,
+    _teacher_report_metadata,
+    _write_training_report,
     decode_predictions,
 )
 from experiments.image_mae.yolo_inference import YOLOInference, inference_and_draw
@@ -202,6 +204,33 @@ def test_yolo_preserves_explicit_teacher_normalization():
     with patch("experiments.image_mae.yolo.create_teacher_model", return_value=fake) as factory:
         _load_teacher_model("mae", None, "auto", "cpu", input_norm="imagenet")
     assert factory.call_args.kwargs["input_norm"] == "imagenet"
+
+
+def test_yolo_teacher_report_metadata_and_json_export(tmp_path):
+    assert _teacher_report_metadata("none", None) is None
+
+    checkpoint_path = tmp_path / "mae.pth"
+    local_teacher = SimpleNamespace(
+        model_name="MAE-S",
+        checkpoint_path=checkpoint_path,
+        random_init=False,
+    )
+    assert _teacher_report_metadata("mae", local_teacher) == {
+        "type": "mae",
+        "model_name": "MAE-S",
+        "source": "local_checkpoint",
+        "checkpoint_path": str(checkpoint_path),
+        "random_init": False,
+    }
+
+    downloaded_teacher = SimpleNamespace(model_name="Official-DINOv2-S", checkpoint_path=None)
+    assert _teacher_report_metadata("dino-v2", downloaded_teacher)["source"] == "downloaded"
+
+    report_path = tmp_path / "reports" / "training_report.json"
+    report = {"metadata": {"augmentation": True}, "epochs": [{"epoch": 1, "validation": {"map": 0.25}}]}
+    _write_training_report(report_path, report)
+    assert json.loads(report_path.read_text(encoding="utf-8")) == report
+    assert not report_path.with_name(report_path.name + ".tmp").exists()
 
 
 @pytest.mark.parametrize("input_norm", ["none", "denormalize"])

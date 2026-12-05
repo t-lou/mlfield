@@ -24,6 +24,7 @@ Why Teacher Models Help:
 """
 
 import argparse
+import json
 import math
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -1331,6 +1332,27 @@ def _load_teacher_model(teacher_model_name, teacher_checkpoint_path, teacher_var
     return teacher_model
 
 
+def _teacher_report_metadata(teacher_model_name, teacher_model):
+    if teacher_model is None:
+        return None
+
+    checkpoint_path = getattr(teacher_model, "checkpoint_path", None)
+    return {
+        "type": teacher_model_name.lower(),
+        "model_name": teacher_model.model_name,
+        "source": "local_checkpoint" if checkpoint_path is not None else "downloaded",
+        "checkpoint_path": str(checkpoint_path) if checkpoint_path is not None else None,
+        "random_init": bool(getattr(teacher_model, "random_init", False)),
+    }
+
+
+def _write_training_report(report_path: Path, report: dict) -> None:
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = report_path.with_name(report_path.name + ".tmp")
+    tmp_path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    tmp_path.replace(report_path)
+
+
 def _create_detection_loaders(data_root, config, num_workers, seed, augment=False):
     resolved_num_workers = resolve_num_workers(num_workers)
     train_dataset = COCOLikeDetectionDataset(
@@ -1441,6 +1463,7 @@ def train(  # noqa: C901
     eval_with_teacher: bool = True,
     nms_on_cpu: bool = False,
     augment: bool = False,
+    report_path: str | None = None,
 ):
     """Train YOLO with flexible architecture and optional knowledge distillation.
 
@@ -1486,6 +1509,7 @@ def train(  # noqa: C901
         eval_ap: Compute AP50 / AP on the validation set after every epoch (costs CPU time)
         nms_on_cpu: Run validation NMS on CPU instead of the prediction device
         augment: Apply random crop, affine, horizontal flip, color jitter and noise to training images and boxes
+        report_path: JSON training report path (default: ``<save_dir>/training_report.json``)
         distill_batch_fraction: Fraction of every training batch that goes through the teacher (0 < f <= 1).
             "auto" (default) picks the largest fraction for which the teacher adds at most 50% to the step
             time, judged by FLOPs: 1.0 for ViT-T/S/M teachers, less for B / L / XL. The distillation loss is a
@@ -1533,6 +1557,7 @@ def train(  # noqa: C901
         random_init=teacher_random_init,
     )
     train_loader, val_loader = _create_detection_loaders(data_root, config, num_workers, seed, augment=augment)
+    report_output_path = Path(report_path) if report_path is not None else Path(save_dir) / "training_report.json"
 
     model = YOLOv8(
         num_classes=config.num_classes,
@@ -1597,6 +1622,24 @@ def train(  # noqa: C901
     total_epochs = start_epoch + config.epochs
     steps_per_epoch = max(1, min(len(train_loader), max_steps) if max_steps > 0 else len(train_loader))
     warmup_steps = int(config.warmup_epochs * steps_per_epoch)
+    report = {
+        "metadata": {
+            "teacher": _teacher_report_metadata(teacher_model_name, teacher_model),
+            "augmentation": augment,
+            "batch_size": config.batch_size,
+            "loss_type": loss_type,
+            "validation_with_teacher": eval_with_teacher,
+            "ap_enabled": eval_ap and loss_type == "v2",
+            "training_dataset_samples": len(train_loader.dataset),
+            "steps_per_epoch": steps_per_epoch,
+            "samples_per_epoch": min(len(train_loader.dataset), steps_per_epoch * config.batch_size),
+            "start_epoch": start_epoch,
+            "requested_epochs": config.epochs,
+            "max_steps_per_epoch": max_steps if max_steps > 0 else None,
+            "total_samples_processed": 0,
+        },
+        "epochs": [],
+    }
 
     def learning_rate_at(epoch: int, step_in_epoch: int) -> float:
         lr = 0.5 * config.learning_rate * (1.0 + math.cos(math.pi * epoch / max(total_epochs, 1)))
@@ -1613,8 +1656,10 @@ def train(  # noqa: C901
         running_detection_loss = torch.zeros((), device=device)
         running_distill_loss = torch.zeros((), device=device)
         num_steps = 0
+        num_samples = 0
 
         for i_step, (images, targets, _) in enumerate(train_loader, start=1):
+            num_samples += images.shape[0]
             images = images.to(device, non_blocking=True)
             if on_cuda:
                 images = images.contiguous(memory_format=torch.channels_last)
@@ -1668,6 +1713,7 @@ def train(  # noqa: C901
         train_loss = float(running_loss) / max(num_steps, 1)
         train_detection_loss = float(running_detection_loss) / max(num_steps, 1)
         train_distill_loss = float(running_distill_loss) / max(num_steps, 1)
+        report["metadata"]["total_samples_processed"] += num_samples
 
         # validate the averaged weights if there are any
         # the validation loss uses the weight the schedule has reached at the end of this epoch, so that val_loss
@@ -1718,6 +1764,29 @@ def train(  # noqa: C901
         tmp_path = checkpoint_path.with_name(checkpoint_path.name + ".tmp")
         torch.save(checkpoint, tmp_path)
         tmp_path.replace(checkpoint_path)
+
+        validation_metrics = {
+            "loss": val_loss,
+            "detection_loss": metrics["detection_loss"],
+            "distill_loss": metrics["distill_loss"],
+        }
+        if "ap" in metrics:
+            validation_metrics.update({"ap50": metrics["ap50"], "map": metrics["ap"]})
+        report["epochs"].append(
+            {
+                "epoch": epoch + 1,
+                "steps": num_steps,
+                "samples": num_samples,
+                "train": {
+                    "loss": train_loss,
+                    "detection_loss": train_detection_loss,
+                    "distill_loss": train_distill_loss,
+                },
+                "validation": validation_metrics,
+            }
+        )
+        _write_training_report(report_output_path, report)
+        logger.info(f"Updated training report: {report_output_path}")
 
 
 def main():
@@ -1771,6 +1840,12 @@ def main():
     parser.add_argument("--learning-rate", type=float, default=1e-2, help="Peak learning rate (SGD)")
     parser.add_argument(
         "--save-dir", type=str, default="yolo_checkpoints", help="Directory to save checkpoints and logs"
+    )
+    parser.add_argument(
+        "--report-path",
+        type=str,
+        default=None,
+        help="JSON training report path (default: <save-dir>/training_report.json)",
     )
     parser.add_argument(
         "--distill-weight", type=float, default=0.1, help="Weight for knowledge distillation loss (start value)"
@@ -1879,6 +1954,7 @@ def main():
         distill_fg_floor=args.distill_fg_floor,
         teacher_random_init=args.teacher_random_init,
         eval_with_teacher=not args.no_eval_teacher,
+        report_path=args.report_path,
     )
 
 

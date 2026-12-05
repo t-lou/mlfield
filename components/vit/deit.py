@@ -195,7 +195,7 @@ class DeiT(VitEncoder):
         n_extra = self.num_extra_tokens
         n_patch = self.pos_embed.shape[1] - n_extra
         old = math.isqrt(n_patch)
-        if H == old and W == old:
+        if old == H and old == W:
             return self.pos_embed
         extra, spatial = self.pos_embed[:, :n_extra], self.pos_embed[:, n_extra:]
         spatial = spatial.float().reshape(1, old, old, -1).permute(0, 3, 1, 2)
