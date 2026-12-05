@@ -1,17 +1,126 @@
+"""COCO-like detection dataset with a lightweight, worker-friendly annotation index.
+
+Efficiency notes (why this file looks the way it does):
+
+- The annotation JSON is parsed once into a handful of flat numpy arrays (boxes, category indices, areas,
+  crowd flags, per-image offsets, file names) and the parsed JSON is dropped. A ``pycocotools.COCO`` object
+  holds millions of small Python objects; DataLoader workers are forked, and Python's reference counting
+  writes to every object it touches, so each worker gradually duplicates the whole index (several GB for
+  COCO train with a handful of workers). Flat numpy arrays are never written to and stay shared.
+- The index is cached as ``.npz`` next to the annotation file (or in ``cache_dir`` / ``~/.cache``), so
+  later runs skip the JSON parsing entirely.
+- ``pycocotools.COCO`` is still available as the lazy ``dataset.coco`` property (e.g. for COCOeval in the
+  main process); it is only loaded when accessed and is never sent to the workers.
+- Images are decoded with PIL using JPEG draft mode (DCT-domain downscaling for images much larger than the
+  target size), resized in uint8 and converted with ``pil_to_tensor`` (no float conversion on the CPU).
+- ``return_uint8=True`` returns uint8 CHW tensors and leaves ``/255`` + ImageNet normalization to the
+  consumer (ideally on the GPU): 4x less CPU work, 4x less inter-process and host-to-device traffic.
+"""
+
+import hashlib
+import json
 import os
 from collections.abc import Callable
 from enum import Enum
+from functools import cached_property
+from pathlib import Path
 
+import numpy as np
 import torch
 from PIL import Image
-from pycocotools.coco import COCO
 from torch.utils.data import Dataset
-from torchvision import transforms
+from torchvision.transforms.v2 import functional as TF
+
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
+
+_INDEX_VERSION = 1
 
 
 class Mode(Enum):
     YOLO = "yolo"
     DETR = "detr"
+
+
+def _build_index(ann_file: Path) -> dict[str, np.ndarray]:
+    """Parse a COCO annotation file into flat numpy arrays (annotations grouped per image, file order kept)."""
+    with open(ann_file, encoding="utf-8") as f:
+        data = json.load(f)
+
+    images = data.get("images", [])
+    image_ids = np.array([image["id"] for image in images], dtype=np.int64)
+    file_names = np.array([image["file_name"].encode("utf-8") for image in images], dtype=np.bytes_)
+    category_ids = np.array(sorted(category["id"] for category in data.get("categories", [])), dtype=np.int64)
+
+    annotations = data.get("annotations", [])
+    position = {image_id: index for index, image_id in enumerate(image_ids.tolist())}
+    ann_image = np.array([position.get(a["image_id"], -1) for a in annotations], dtype=np.int64)
+    ann_bbox = np.array([a["bbox"] for a in annotations], dtype=np.float32).reshape(-1, 4)
+    ann_category = np.array([a["category_id"] for a in annotations], dtype=np.int64)
+    ann_area = np.array([a.get("area", 0.0) for a in annotations], dtype=np.float32)
+    ann_iscrowd = np.array([a.get("iscrowd", 0) for a in annotations], dtype=np.uint8)
+    del data, annotations
+
+    # category id -> contiguous index, -1 for ids that are not in "categories"
+    if len(category_ids):
+        slot = np.searchsorted(category_ids, ann_category).clip(max=len(category_ids) - 1)
+        ann_category_index = np.where(category_ids[slot] == ann_category, slot, -1)
+    else:
+        ann_category_index = np.full_like(ann_category, -1)
+
+    # group per image, keeping the annotation order of the file (as pycocotools does)
+    valid = ann_image >= 0
+    order = np.flatnonzero(valid)[np.argsort(ann_image[valid], kind="stable")]
+    counts = np.bincount(ann_image[order], minlength=len(image_ids))
+    offsets = np.zeros(len(image_ids) + 1, dtype=np.int64)
+    np.cumsum(counts, out=offsets[1:])
+
+    return {
+        "image_ids": image_ids,
+        "file_names": file_names,
+        "category_ids": category_ids,
+        "offsets": offsets,
+        "ann_bbox": ann_bbox[order],
+        "ann_category_index": ann_category_index[order].astype(np.int32),
+        "ann_area": ann_area[order],
+        "ann_iscrowd": ann_iscrowd[order],
+    }
+
+
+def _index_cache_candidates(ann_file: Path, cache_dir: str | os.PathLike | None) -> list[Path]:
+    stat = ann_file.stat()
+    key = hashlib.sha1(f"{ann_file.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{_INDEX_VERSION}".encode()).hexdigest()[
+        :16
+    ]
+    name = f".{ann_file.stem}.{key}.index.npz"
+    if cache_dir is not None:
+        return [Path(cache_dir) / name]
+    return [ann_file.parent / name, Path.home() / ".cache" / "coco_like_index" / name]
+
+
+def load_annotation_index(ann_file: str | os.PathLike, cache_dir: str | os.PathLike | None = None) -> dict:
+    """Flat annotation index of a COCO json, cached as .npz (first writable cache location wins)."""
+    ann_file = Path(ann_file)
+    candidates = _index_cache_candidates(ann_file, cache_dir)
+    for path in candidates:
+        if path.exists():
+            try:
+                with np.load(path, allow_pickle=False) as cached:
+                    return {key: cached[key] for key in cached.files}
+            except (OSError, ValueError, KeyError):
+                pass  # corrupt / partial cache, rebuild below
+
+    index = _build_index(ann_file)
+    for path in candidates:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp.npz")
+            np.savez(tmp_path, **index)
+            tmp_path.replace(path)
+            break
+        except OSError:
+            continue  # read-only dataset directory etc., try the next location
+    return index
 
 
 class COCOLikeDetectionDataset(Dataset):
@@ -27,6 +136,8 @@ class COCOLikeDetectionDataset(Dataset):
         image_size: int | None = 640,
         mode: Mode = Mode.YOLO,
         yolo_transform: Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None = None,
+        return_uint8: bool = False,
+        cache_dir: str | None = None,
     ):
         """
         Args:
@@ -36,8 +147,14 @@ class COCOLikeDetectionDataset(Dataset):
                 In DETR mode, pass None to keep each image at its original size
                 (canonical DETR-style), or an int to resize to a fixed square
                 (simplified, YOLO-like) — boxes/areas are scaled to match either way.
-            yolo_transform: Optional joint transform of the [0, 1] image tensor and normalized YOLO targets,
-                applied before ImageNet normalization.
+            yolo_transform: Optional joint transform of the image tensor and normalized YOLO targets,
+                applied before ImageNet normalization. It receives a uint8 image if ``return_uint8`` is True,
+                otherwise a float image in [0, 1] (as before).
+            return_uint8: Return uint8 (3, H, W) images without normalization; the consumer applies
+                ``/255`` and the ImageNet normalization (see ``IMAGENET_MEAN`` / ``IMAGENET_STD``), ideally on
+                the GPU. False keeps the previous behavior (normalized float32).
+            cache_dir: Where to cache the parsed annotation index (default: next to the annotation file,
+                falling back to ``~/.cache/coco_like_index``).
         """
         if mode == Mode.YOLO:
             assert image_size is not None, "In YOLO mode the image size is necessary."
@@ -48,95 +165,99 @@ class COCOLikeDetectionDataset(Dataset):
         self.split = split
         self.mode = mode
         self.yolo_transform = yolo_transform
+        self.return_uint8 = return_uint8
 
-        image_dir = os.path.join(coco_root, f"{split}2017")
-        ann_file = os.path.join(coco_root, "annotations", f"instances_{split}2017.json")
+        self.image_dir = os.path.join(coco_root, f"{split}2017")
+        self.ann_file = os.path.join(coco_root, "annotations", f"instances_{split}2017.json")
 
-        self.coco = COCO(ann_file)
-        self.image_ids = list(self.coco.imgs.keys())
+        index = load_annotation_index(self.ann_file, cache_dir)
+        self.image_ids = index["image_ids"]  # numpy int64 array, same order as the json "images" list
+        self._file_names = index["file_names"]
+        self._offsets = index["offsets"]
+        self._ann_bbox = index["ann_bbox"]
+        self._ann_category_index = index["ann_category_index"]
+        self._ann_area = index["ann_area"]
+        self._ann_iscrowd = index["ann_iscrowd"]
         # COCO category IDs are sparse/non-contiguous, so map them to [0, num_classes-1].
-        self.category_ids = sorted(self.coco.getCatIds())
-        self.category_id_to_index = {category_id: index for index, category_id in enumerate(self.category_ids)}
+        self.category_ids = index["category_ids"].tolist()
+        self.category_id_to_index = {category_id: i for i, category_id in enumerate(self.category_ids)}
 
-        # Standard COCO normalization
-        self.to_tensor = transforms.ToTensor()
-        self.normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-        self.transform = transforms.Compose([self.to_tensor, self.normalize])
+        self._mean = torch.tensor(IMAGENET_MEAN).view(3, 1, 1)
+        self._std = torch.tensor(IMAGENET_STD).view(3, 1, 1)
 
-        self.image_dir = image_dir
+    @cached_property
+    def coco(self):
+        """The pycocotools API object, loaded lazily (only needed for e.g. COCOeval, never in the workers)."""
+        from pycocotools.coco import COCO
+
+        return COCO(self.ann_file)
+
+    def __getstate__(self):
+        # never ship a loaded COCO object to workers (matters for the "spawn" start method)
+        state = self.__dict__.copy()
+        state.pop("coco", None)
+        return state
 
     def __len__(self):
         return len(self.image_ids)
 
+    def _load_image(self, path: str) -> tuple[torch.Tensor, int, int]:
+        """uint8 (3, H, W) image (resized if ``image_size`` is set) and its original width / height."""
+        with Image.open(path) as img:
+            orig_w, orig_h = img.size
+            if self.image_size is not None:
+                # JPEG only: let libjpeg decode at a reduced scale (1/2, 1/4, 1/8) that is still >= the target
+                # size in both dimensions. A no-op for images that are not much larger than the target.
+                img.draft("RGB", (self.image_size, self.image_size))
+            img = img.convert("RGB")
+            if self.image_size is not None and img.size != (self.image_size, self.image_size):
+                img = img.resize((self.image_size, self.image_size), Image.BILINEAR)
+            return TF.pil_to_tensor(img), orig_w, orig_h
+
+    def _normalize(self, img: torch.Tensor) -> torch.Tensor:
+        if img.dtype == torch.uint8:
+            img = TF.to_dtype(img, torch.float32, scale=True)
+        return (img - self._mean) / self._std
+
     def __getitem__(self, idx):
-        img_id = self.image_ids[idx]
-        img_info = self.coco.imgs[img_id]
+        img_id = int(self.image_ids[idx])
+        file_name = self._file_names[idx].decode("utf-8")
+        img, orig_w, orig_h = self._load_image(os.path.join(self.image_dir, file_name))
 
-        # Load image
-        img_path = os.path.join(self.image_dir, img_info["file_name"])
-
-        img = Image.open(img_path).convert("RGB")
-        orig_w, orig_h = img.size
-
-        # Resize to a fixed square when image_size is set; in DETR mode with
-        # image_size=None, keep the original size and leave annotations untouched.
-        if self.image_size is not None:
-            img = img.resize((self.image_size, self.image_size), Image.BILINEAR)
-
-        # Get annotations
-        ann_ids = self.coco.getAnnIds(imgIds=img_id)
-        anns = self.coco.loadAnns(ann_ids)
-
+        start, end = int(self._offsets[idx]), int(self._offsets[idx + 1])
         if self.mode == Mode.YOLO:
-            targets = self._format_yolo(anns, orig_w, orig_h)
+            targets = self._format_yolo(start, end, orig_w, orig_h)
         else:
-            targets = self._format_detr(anns, img_id, orig_w, orig_h)
+            targets = self._format_detr(start, end, img_id, orig_w, orig_h)
 
-        if self.yolo_transform is None:
-            img = self.transform(img)
-        else:
-            img, targets = self.yolo_transform(self.to_tensor(img), targets)
-            img = self.normalize(img)
+        if self.yolo_transform is not None:
+            if not self.return_uint8:
+                img = TF.to_dtype(img, torch.float32, scale=True)  # previous behavior: transform in [0, 1] float
+            img, targets = self.yolo_transform(img, targets)
+
+        if not self.return_uint8:
+            img = self._normalize(img)
         return img, targets, img_id
 
-    def _format_yolo(self, anns, orig_w, orig_h):
-        """Return YOLO-style normalized center-based boxes."""
+    def _format_yolo(self, start, end, orig_w, orig_h):
+        """Return YOLO-style normalized center-based boxes (n, 5): [x_center, y_center, w, h, class_id].
 
-        # Convert annotations to model format: [x_center, y_center, w, h, class_id]
-        # The targets are normalized to the resized image size so they stay aligned
-        # with the tensor fed to the detector.
-        targets = []
-        for ann in anns:
-            if ann["area"] < 1:  # Skip very small objects
-                continue
+        The image is resized to a square, so normalizing by the original size equals normalizing by the
+        resized one. Very small objects (area < 1) and unknown categories are skipped.
+        """
+        bbox = self._ann_bbox[start:end]
+        class_index = self._ann_category_index[start:end]
+        keep = (self._ann_area[start:end] >= 1) & (class_index >= 0)
+        if not keep.any():
+            return torch.zeros((0, 5))
+        x, y, w, h = bbox[keep].T
+        width, height = float(max(orig_w, 1)), float(max(orig_h, 1))
+        targets = np.stack(
+            [(x + w / 2) / width, (y + h / 2) / height, w / width, h / height, class_index[keep]], axis=1
+        ).astype(np.float32)
+        return torch.from_numpy(targets)
 
-            x, y, w, h = ann["bbox"]
-            x_center = (x + w / 2) / orig_w
-            y_center = (y + h / 2) / orig_h
-            w_norm = w / orig_w
-            h_norm = h / orig_h
-
-            # Scale coordinates to the resized square image used for training.
-            # The image is resized to (image_size, image_size), so boxes are first
-            # mapped into that resized coordinate system and then normalized by it.
-            scale_x = self.image_size / max(orig_w, 1)
-            scale_y = self.image_size / max(orig_h, 1)
-            x_center = ((x + w / 2) * scale_x) / self.image_size
-            y_center = ((y + h / 2) * scale_y) / self.image_size
-            w_norm = (w * scale_x) / self.image_size
-            h_norm = (h * scale_y) / self.image_size
-
-            class_id = self.category_id_to_index.get(ann["category_id"])
-            if class_id is None:
-                continue
-
-            targets.append([x_center, y_center, w_norm, h_norm, class_id])
-
-        targets = torch.tensor(targets, dtype=torch.float32) if targets else torch.zeros((0, 5))
-
-        return targets
-
-    def _format_detr(self, anns, img_id, orig_w, orig_h):
+    def _format_detr(self, start, end, img_id, orig_w, orig_h):
         """Return DETR-style absolute XYWH + metadata.
 
         If self.image_size is None, boxes/areas are left in the original image's
@@ -144,26 +265,21 @@ class COCOLikeDetectionDataset(Dataset):
         is set, boxes/areas are scaled to match the resized (image_size, image_size)
         image returned by __getitem__.
         """
-        boxes, labels, areas, iscrowd = [], [], [], []
-
         if self.image_size is not None:
             scale_x = self.image_size / max(orig_w, 1)
             scale_y = self.image_size / max(orig_h, 1)
         else:
             scale_x = scale_y = 1.0
 
-        for ann in anns:
-            x, y, w, h = ann["bbox"]
-            x, y, w, h = x * scale_x, y * scale_y, w * scale_x, h * scale_y
-            boxes.append([x, y, w, h])
-            labels.append(self.category_id_to_index[ann["category_id"]])
-            areas.append(ann["area"] * scale_x * scale_y)
-            iscrowd.append(ann.get("iscrowd", 0))
+        labels = self._ann_category_index[start:end].astype(np.int64)
+        if (labels < 0).any():
+            raise KeyError(f"Image {img_id} has annotations with a category id that is not in 'categories'")
+        boxes = self._ann_bbox[start:end] * np.array([scale_x, scale_y, scale_x, scale_y], dtype=np.float32)
 
         return {
-            "boxes": torch.tensor(boxes, dtype=torch.float32),
-            "labels": torch.tensor(labels, dtype=torch.int64),
+            "boxes": torch.from_numpy(boxes.astype(np.float32)).reshape(-1, 4),
+            "labels": torch.from_numpy(labels),
             "image_id": torch.tensor([img_id]),
-            "area": torch.tensor(areas, dtype=torch.float32),
-            "iscrowd": torch.tensor(iscrowd, dtype=torch.int64),
+            "area": torch.from_numpy((self._ann_area[start:end] * (scale_x * scale_y)).astype(np.float32)),
+            "iscrowd": torch.from_numpy(self._ann_iscrowd[start:end].astype(np.int64)),
         }

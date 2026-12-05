@@ -26,6 +26,8 @@ Why Teacher Models Help:
 import argparse
 import json
 import math
+import os
+import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum
@@ -35,11 +37,11 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset
-from components.utils.device import get_device, resolve_num_workers
+from components.dataset.coco_like_detection_dataset import IMAGENET_MEAN, IMAGENET_STD, COCOLikeDetectionDataset
+from components.utils.device import get_device
 from components.utils.logger import configure_logger, logger
 from components.vit.teacher_models import TeacherModel, create_teacher_model
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, default_collate
 from torchvision import tv_tensors
 from torchvision.ops import batched_nms, complete_box_iou_loss
 from torchvision.transforms import InterpolationMode, v2
@@ -682,16 +684,10 @@ def _build_dense_targets(predictions, targets, num_classes, device):
     contains their center and to anchor 0; if several boxes fall into one cell the last one defines
     the box target and all their classes are set.
     """
-    parts, batch_ids = [], []
-    for batch_index, batch_targets in enumerate(targets):
-        if batch_targets.numel() == 0:
-            continue
-        parts.append(batch_targets.reshape(-1, 5).float())
-        batch_ids.append(torch.full((parts[-1].shape[0],), batch_index, dtype=torch.long))
-    has_targets = bool(parts)
+    flat = _flatten_targets(targets, device)
+    has_targets = flat is not None
     if has_targets:
-        all_targets = torch.cat(parts).to(device)
-        all_batch_ids = torch.cat(batch_ids).to(device)
+        all_targets, all_batch_ids = flat
         num_targets = all_targets.shape[0]
         order = torch.arange(num_targets, device=device)
         area = all_targets[:, 2] * all_targets[:, 3]
@@ -817,7 +813,17 @@ def _paired_iou(boxes_a, boxes_b):
 
 
 def _flatten_targets(targets, device):
-    """(all_targets (N, 5), batch_ids (N,)) of a list of per-image (n_i, 5) tensors, or None if there are none."""
+    """(all_targets (N, 5), batch_ids (N,)) on ``device``, or None if there are no targets.
+
+    ``targets`` is either a list of per-image (n_i, 5) tensors or the pre-flattened (N, 6) tensor
+    ``[batch_index, x, y, w, h, class]`` produced by ``_collate_coco_detection`` (cheaper: one pinned,
+    non-blocking copy instead of a Python loop and a blocking copy per step).
+    """
+    if isinstance(targets, torch.Tensor):
+        if targets.numel() == 0:
+            return None
+        targets = targets.to(device, non_blocking=True).float()
+        return targets[:, 1:6], targets[:, 0].long()
     parts, batch_ids = [], []
     for batch_index, batch_targets in enumerate(targets):
         if batch_targets.numel() == 0:
@@ -938,6 +944,9 @@ def decode_predictions(
     Returns one ``(boxes xyxy normalized (n, 4), scores (n,), labels (n,))`` tuple per image, on the CPU.
     The score is objectness times the best class probability; NMS is applied per class.
     Set ``nms_on_cpu`` to use the CPU torchvision NMS kernel instead of the predictions' device.
+
+    The pre-NMS top-k selection runs batched on the device; the results of the whole batch are moved to the
+    CPU in one transfer at the end (instead of one blocking copy per image).
     """
     boxes, objectness, class_prob = [], [], []
     for prediction in predictions:
@@ -950,26 +959,33 @@ def decode_predictions(
     best_prob, best_label = torch.cat(class_prob, 1).max(-1)
     scores = torch.cat(objectness, 1) * best_prob
 
-    results = []
-    for image_index in range(boxes.shape[0]):
-        image_scores = scores[image_index]
-        keep = image_scores > conf_threshold
-        image_scores, image_boxes, image_labels = (
-            image_scores[keep],
-            boxes[image_index][keep],
-            best_label[image_index][keep],
-        )
-        if image_scores.numel() > pre_nms_top_k:
-            image_scores, top = image_scores.topk(pre_nms_top_k)
-            image_boxes, image_labels = image_boxes[top], image_labels[top]
-        if nms_on_cpu:
-            image_boxes, image_scores, image_labels = image_boxes.cpu(), image_scores.cpu(), image_labels.cpu()
+    top_k = min(pre_nms_top_k, scores.shape[1])
+    top_scores, top_index = scores.topk(top_k, dim=1)  # (B, k), sorted
+    top_boxes = boxes.gather(1, top_index.unsqueeze(-1).expand(-1, -1, 4))
+    top_labels = best_label.gather(1, top_index)
+    if nms_on_cpu:
+        top_scores, top_boxes, top_labels = top_scores.cpu(), top_boxes.cpu(), top_labels.cpu()
+
+    kept_boxes, kept_scores, kept_labels = [], [], []
+    for image_index in range(top_scores.shape[0]):
+        # per-image NMS keeps the CUDA NMS mask small (k x k bits); the threshold mask is applied here
+        keep = top_scores[image_index] > conf_threshold
+        image_boxes = top_boxes[image_index][keep]
+        image_scores = top_scores[image_index][keep]
+        image_labels = top_labels[image_index][keep]
         kept = batched_nms(image_boxes, image_scores, image_labels, iou_threshold)[:max_det]
-        results.append((image_boxes[kept].cpu(), image_scores[kept].cpu(), image_labels[kept].cpu()))
-    return results
+        kept_boxes.append(image_boxes[kept])
+        kept_scores.append(image_scores[kept])
+        kept_labels.append(image_labels[kept])
+
+    counts = [len(scores_i) for scores_i in kept_scores]
+    all_boxes = torch.cat(kept_boxes).cpu().split(counts)
+    all_scores = torch.cat(kept_scores).cpu().split(counts)
+    all_labels = torch.cat(kept_labels).cpu().split(counts)
+    return list(zip(all_boxes, all_scores, all_labels))
 
 
-def average_precision(detections, ground_truths, num_classes=80):  # noqa: C901
+def average_precision(detections, ground_truths, num_classes=80):
     """COCO-style AP (101-point interpolation) averaged over IoU 0.50:0.05:0.95, and AP50.
 
     Args:
@@ -979,60 +995,72 @@ def average_precision(detections, ground_truths, num_classes=80):  # noqa: C901
 
     Returns:
         dict with "ap50" and "ap" (mean over the classes that have ground truth)
+
+    Matching is greedy per class in descending score order, as before, but done once per image for all classes
+    (IoU of other classes is masked) and for all ten thresholds at once; detections without any same-class
+    ground truth above IoU 0.5 never enter the Python loop.
     """
     thresholds = np.arange(0.5, 0.951, 0.05)
+    num_thresholds = len(thresholds)
+    threshold_range = np.arange(num_thresholds)
     recall_grid = np.linspace(0.0, 1.0, 101)
-    det_np = [(b.numpy(), s.numpy(), lab.numpy()) for b, s, lab in detections]
-    gt_np = [(b.numpy(), lab.numpy()) for b, lab in ground_truths]
-    ap = np.zeros((num_classes, len(thresholds)))
-    has_gt = np.zeros(num_classes, dtype=bool)
+    num_gt = np.zeros(num_classes, dtype=np.int64)
+    all_scores, all_labels, all_tp = [], [], []
 
-    for c in range(num_classes):
-        num_gt, class_scores, class_tp = 0, [], []
-        for (det_boxes, det_scores, det_labels), (gt_boxes, gt_labels) in zip(det_np, gt_np):
-            gt_mask = gt_labels == c
-            num_gt += int(gt_mask.sum())
-            det_mask = det_labels == c
-            if not det_mask.any():
-                continue
-            order = np.argsort(-det_scores[det_mask], kind="stable")
-            boxes_c, scores_c = det_boxes[det_mask][order], det_scores[det_mask][order]
-            tp = np.zeros((len(scores_c), len(thresholds)), dtype=bool)
-            if gt_mask.any():
-                gt_c = gt_boxes[gt_mask]
-                lt = np.maximum(boxes_c[:, None, :2], gt_c[None, :, :2])
-                rb = np.minimum(boxes_c[:, None, 2:], gt_c[None, :, 2:])
-                inter = np.clip(rb - lt, 0, None).prod(-1)
-                area_d = np.clip(boxes_c[:, 2:] - boxes_c[:, :2], 0, None).prod(-1)
-                area_g = np.clip(gt_c[:, 2:] - gt_c[:, :2], 0, None).prod(-1)
-                ious = inter / np.maximum(area_d[:, None] + area_g[None, :] - inter, 1e-9)
-                for t_index, thr in enumerate(thresholds):
-                    matched = np.zeros(len(gt_c), dtype=bool)
-                    for i in np.flatnonzero(ious.max(1) >= thr):
-                        candidates = np.where(matched, -1.0, ious[i])
-                        j = candidates.argmax()
-                        if candidates[j] >= thr:
-                            matched[j] = True
-                            tp[i, t_index] = True
-            class_scores.append(scores_c)
-            class_tp.append(tp)
-        if num_gt == 0:
+    for (det_boxes, det_scores, det_labels), (gt_boxes, gt_labels) in zip(detections, ground_truths):
+        det_boxes, det_scores, det_labels = det_boxes.numpy(), det_scores.numpy(), det_labels.numpy()
+        gt_boxes, gt_labels = gt_boxes.numpy(), gt_labels.numpy()
+        gt_valid = (gt_labels >= 0) & (gt_labels < num_classes)
+        num_gt += np.bincount(gt_labels[gt_valid], minlength=num_classes)
+        if len(det_scores) == 0:
             continue
-        has_gt[c] = True
-        if not class_scores:
-            continue
-        order = np.argsort(-np.concatenate(class_scores), kind="stable")
-        tp = np.concatenate(class_tp, 0)[order]
-        cum_tp, cum_fp = np.cumsum(tp, 0), np.cumsum(~tp, 0)
-        recall = cum_tp / num_gt
-        precision = cum_tp / np.maximum(cum_tp + cum_fp, 1)
-        for t_index in range(len(thresholds)):
-            envelope = np.maximum.accumulate(precision[::-1, t_index])[::-1]
-            idx = np.searchsorted(recall[:, t_index], recall_grid, side="left")
-            ap[c, t_index] = np.where(idx < len(envelope), envelope[np.minimum(idx, len(envelope) - 1)], 0.0).mean()
+        order = np.argsort(-det_scores, kind="stable")
+        det_boxes, det_scores, det_labels = det_boxes[order], det_scores[order], det_labels[order]
+        tp = np.zeros((len(det_scores), num_thresholds), dtype=bool)
+        if len(gt_labels):
+            lt = np.maximum(det_boxes[:, None, :2], gt_boxes[None, :, :2])
+            rb = np.minimum(det_boxes[:, None, 2:], gt_boxes[None, :, 2:])
+            inter = np.clip(rb - lt, 0, None).prod(-1)
+            area_d = np.clip(det_boxes[:, 2:] - det_boxes[:, :2], 0, None).prod(-1)
+            area_g = np.clip(gt_boxes[:, 2:] - gt_boxes[:, :2], 0, None).prod(-1)
+            ious = inter / np.maximum(area_d[:, None] + area_g[None, :] - inter, 1e-9)
+            ious = np.where(det_labels[:, None] == gt_labels[None, :], ious, -1.0)
+            matched = np.zeros((num_thresholds, len(gt_labels)), dtype=bool)
+            for i in np.flatnonzero(ious.max(1) >= thresholds[0]):
+                candidates = np.where(matched, -1.0, ious[i][None, :])  # (T, m)
+                j = candidates.argmax(1)
+                hit = candidates[threshold_range, j] >= thresholds
+                matched[threshold_range[hit], j[hit]] = True
+                tp[i] = hit
+        all_scores.append(det_scores)
+        all_labels.append(det_labels)
+        all_tp.append(tp)
 
+    has_gt = num_gt > 0
     if not has_gt.any():
         return {"ap50": 0.0, "ap": 0.0}
+    ap = np.zeros((num_classes, num_thresholds))
+    if all_scores:
+        scores = np.concatenate(all_scores)
+        labels = np.concatenate(all_labels)
+        tps = np.concatenate(all_tp, 0)
+        # group by class once (stable: keeps the image order within a class, as before)
+        by_class = np.argsort(labels, kind="stable")
+        bounds = np.searchsorted(labels[by_class], np.arange(num_classes + 1))
+        for c in np.flatnonzero(has_gt):
+            index = by_class[bounds[c] : bounds[c + 1]]
+            if len(index) == 0:
+                continue
+            index = index[np.argsort(-scores[index], kind="stable")]
+            tp = tps[index]
+            cum_tp, cum_fp = np.cumsum(tp, 0), np.cumsum(~tp, 0)
+            recall = cum_tp / num_gt[c]
+            precision = cum_tp / np.maximum(cum_tp + cum_fp, 1)
+            for t_index in range(num_thresholds):
+                envelope = np.maximum.accumulate(precision[::-1, t_index])[::-1]
+                idx = np.searchsorted(recall[:, t_index], recall_grid, side="left")
+                ap[c, t_index] = np.where(idx < len(envelope), envelope[np.minimum(idx, len(envelope) - 1)], 0.0).mean()
+
     return {"ap50": float(ap[has_gt, 0].mean()), "ap": float(ap[has_gt].mean())}
 
 
@@ -1042,14 +1070,143 @@ def average_precision(detections, ground_truths, num_classes=80):  # noqa: C901
 
 
 def _collate_coco_detection(batch):
+    """Stack images and flatten the targets to one (N, 6) tensor ``[batch_index, x, y, w, h, class]``.
+
+    ``default_collate`` stacks the images directly into shared memory inside a worker (no extra copy when the
+    batch is handed to the main process); one flat target tensor is pinned and copied to the GPU in one go.
+    """
     images, targets, image_ids = zip(*batch)
-    return torch.stack(images, dim=0), list(targets), list(image_ids)
+    rows = []
+    for batch_index, image_targets in enumerate(targets):
+        image_targets = image_targets.reshape(-1, 5).float()
+        rows.append(torch.cat([image_targets.new_full((image_targets.shape[0], 1), batch_index), image_targets], 1))
+    return default_collate(list(images)), torch.cat(rows), list(image_ids)
+
+
+def _split_flat_targets(targets: torch.Tensor, batch_size: int) -> list[torch.Tensor]:
+    """Per-image (n_i, 5) tensors of a flat (N, 6) target tensor (rows are ordered by batch index)."""
+    counts = torch.bincount(targets[:, 0].long(), minlength=batch_size).tolist()
+    return list(targets[:, 1:].split(counts))
+
+
+def _effective_cpu_count() -> int:
+    """CPUs this process may actually use: affinity mask and cgroup CPU quota (containers / rented pods).
+
+    ``os.cpu_count()`` reports the host's cores (e.g. 64-256 on an EPYC node) even when the container is limited
+    to a few of them, which leads to far too many DataLoader workers and threads fighting for those few cores.
+    """
+    try:
+        count = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        count = os.cpu_count() or 1
+    quota = None
+    try:  # cgroup v2
+        value, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()[:2]
+        if value != "max":
+            quota = int(value) / int(period)
+    except (OSError, ValueError):
+        try:  # cgroup v1
+            value = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read_text())
+            period = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read_text())
+            if value > 0:
+                quota = value / period
+        except (OSError, ValueError):
+            pass
+    if quota is not None:
+        count = min(count, max(1, int(quota)))
+    return max(1, count)
+
+
+def _auto_num_workers(cpu_count: int, max_workers: int = 16) -> int:
+    """One worker per usable CPU, one CPU left for the main process (CUDA launches, pinning, logging)."""
+    return max(1, min(cpu_count - 1, max_workers)) if cpu_count > 1 else 0
+
+
+_RGB_TO_YIQ = torch.tensor([[0.299, 0.587, 0.114], [0.596, -0.274, -0.322], [0.211, -0.523, 0.312]])
+
+
+def _gpu_color_jitter(images, prob=0.5, brightness=0.2, contrast=0.2, saturation=0.2, hue=0.05):
+    """Per-image color jitter of a float [0, 1] batch (B, 3, H, W), applied to each image with ``prob``.
+
+    Same ranges as ``v2.ColorJitter(0.2, 0.2, 0.2, 0.05)`` (fixed order brightness, contrast, saturation, hue).
+    The hue shift is a rotation in YIQ space (one 3x3 matrix per image) instead of an RGB -> HSV round trip,
+    which costs ~30 ms per 640px image on a CPU core and nothing measurable on the GPU.
+    """
+    batch_size, device = images.shape[0], images.device
+    apply = torch.rand(batch_size, device=device) < prob
+
+    def factor(strength):
+        value = 1.0 + (torch.rand(batch_size, device=device) * 2 - 1) * strength
+        return torch.where(apply, value, torch.ones_like(value)).view(-1, 1, 1, 1)
+
+    gray_weights = _RGB_TO_YIQ[0].to(device).view(1, 3, 1, 1)
+    images = (images * factor(brightness)).clamp_(0, 1)
+    mean = (images * gray_weights).sum(1, keepdim=True).mean((2, 3), keepdim=True)
+    images = ((images - mean) * factor(contrast) + mean).clamp_(0, 1)
+    gray = (images * gray_weights).sum(1, keepdim=True)
+    images = ((images - gray) * factor(saturation) + gray).clamp_(0, 1)
+
+    angle = (torch.rand(batch_size, device=device) * 2 - 1) * hue * 2 * math.pi
+    angle = torch.where(apply, angle, torch.zeros_like(angle))
+    cos, sin = angle.cos(), angle.sin()
+    rotation = torch.zeros(batch_size, 3, 3, device=device)
+    rotation[:, 0, 0] = 1.0
+    # rotation sign chosen so that a positive ``angle`` moves colors like a positive torchvision hue shift
+    rotation[:, 1, 1], rotation[:, 1, 2] = cos, sin
+    rotation[:, 2, 1], rotation[:, 2, 2] = -sin, cos
+    to_yiq = _RGB_TO_YIQ.to(device)
+    matrix = torch.linalg.inv(to_yiq) @ rotation @ to_yiq  # (B, 3, 3)
+    images = torch.einsum("bij,bjhw->bihw", matrix, images)
+    return images.clamp_(0, 1)
+
+
+class _ImagePreprocessor:
+    """uint8 batch -> normalized float batch on the device, with the optional photometric augmentations.
+
+    Doing ``/255``, color jitter, noise and the ImageNet normalization on the GPU costs very little there and
+    saves the CPU workers most of their per-pixel float work; it also cuts the host -> device copy to a quarter.
+    Float batches (datasets that already normalize) are only moved to the device.
+    """
+
+    def __init__(self, device, channels_last: bool = False):
+        self.device = device
+        self.channels_last = channels_last
+        self.mean = torch.tensor(IMAGENET_MEAN, device=device).view(1, 3, 1, 1)
+        self.std = torch.tensor(IMAGENET_STD, device=device).view(1, 3, 1, 1)
+
+    def __call__(
+        self, images: torch.Tensor, augment: bool = False, noise_prob: float = 0.15, noise_std: float = 0.02
+    ) -> torch.Tensor:
+        images = images.to(self.device, non_blocking=True)
+        if self.channels_last:
+            images = images.contiguous(memory_format=torch.channels_last)
+        if images.dtype != torch.uint8:
+            return images
+        images = images.float().div_(255.0)
+        if augment:
+            images = _gpu_color_jitter(images)
+        if augment and noise_prob > 0:
+            apply = (torch.rand(images.shape[0], 1, 1, 1, device=images.device) < noise_prob).float()
+            images = images.add_(torch.randn_like(images) * (noise_std * apply)).clamp_(0.0, 1.0)
+        return images.sub_(self.mean).div_(self.std)
 
 
 class YOLOTrainingAugmentation:
-    """Apply image and box augmentations before ImageNet normalization."""
+    """Apply image and box augmentations before ImageNet normalization.
 
-    def __init__(self, image_size: int):
+    Works on uint8 or float [0, 1] images (the torchvision v2 transforms support both; uint8 is cheaper).
+    The Gaussian noise needs float pixels, so it is only applied to float images. ``photometric=False`` drops
+    the color jitter and the noise; the YOLO training loop then applies both on the GPU (``_ImagePreprocessor``),
+    because the hue jitter alone costs ~30 ms per 640px image on a CPU core.
+    """
+
+    def __init__(self, image_size: int, noise_prob: float = 0.15, photometric: bool = True):
+        self.noise_prob = noise_prob if photometric else 0.0
+        color = (
+            [v2.RandomApply([v2.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.05)], p=0.5)]
+            if photometric
+            else []
+        )
         self.transform = v2.Compose(
             [
                 v2.RandomApply([v2.RandomResizedCrop(image_size, scale=(0.8, 1.0), ratio=(0.9, 1.1))], p=0.5),
@@ -1065,7 +1222,7 @@ class YOLOTrainingAugmentation:
                     p=0.7,
                 ),
                 v2.RandomHorizontalFlip(p=0.5),
-                v2.RandomApply([v2.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.05)], p=0.5),
+                *color,
                 v2.SanitizeBoundingBoxes(),
             ]
         )
@@ -1075,7 +1232,7 @@ class YOLOTrainingAugmentation:
         scale = targets.new_tensor([width, height, width, height])
         boxes = tv_tensors.BoundingBoxes(targets[:, :4] * scale, format="CXCYWH", canvas_size=(height, width))
         image, target = self.transform(image, {"boxes": boxes, "labels": targets[:, 4]})
-        if torch.rand(()) < 0.15:
+        if image.is_floating_point() and self.noise_prob > 0 and torch.rand(()) < self.noise_prob:
             image = (image + torch.randn_like(image) * 0.02).clamp(0, 1)
         height, width = image.shape[-2:]
         scale = targets.new_tensor([width, height, width, height])
@@ -1123,8 +1280,9 @@ def _evaluate_validation_proxy(model, data_loader, device, distill_weight):
     total_targets = torch.zeros((), device=device)
 
     with torch.no_grad():
+        preprocess = _ImagePreprocessor(device)
         for images, targets, _ in data_loader:
-            images = images.to(device)
+            images = preprocess(images)
             predictions, distill_loss = model(images)
             detection_loss = compute_yolo_loss(predictions, targets, num_classes=model.num_classes, device=device)
             total_loss += (detection_loss + distill_weight * distill_loss).detach()
@@ -1214,6 +1372,7 @@ def _evaluate(
     compute_ap=True,
     with_teacher=True,
     nms_on_cpu=False,
+    preprocess=None,
 ):
     """Validation loss and (optionally) AP50 / AP of the model on a detection loader.
 
@@ -1226,9 +1385,11 @@ def _evaluate(
     total_detection = torch.zeros((), device=device)
     total_distill = torch.zeros((), device=device)
     detections, ground_truths = [], []
+    preprocess = preprocess if preprocess is not None else _ImagePreprocessor(device)
 
     for images, targets, _ in data_loader:
-        images = images.to(device)
+        batch_size = images.shape[0]
+        images = preprocess(images)
         with amp_context:
             predictions, distill_loss = model(images, with_teacher=with_teacher)
         predictions = [p.float() for p in predictions]
@@ -1239,7 +1400,8 @@ def _evaluate(
 
         if compute_ap:
             detections.extend(decode_predictions(predictions, num_classes=num_classes, nms_on_cpu=nms_on_cpu))
-            for image_targets in targets:
+            per_image = _split_flat_targets(targets, batch_size) if isinstance(targets, torch.Tensor) else targets
+            for image_targets in per_image:
                 image_targets = image_targets.reshape(-1, 5).float().cpu()
                 ground_truths.append((_xywh_to_xyxy(image_targets[:, :4]), image_targets[:, 4].long()))
 
@@ -1268,9 +1430,12 @@ def _student_gflops(arch: YOLOArchConfig, num_classes: int, image_size: int) -> 
     return counter.get_total_flops() / 1e9
 
 
-def _foreground_mask(targets, height, width, device):
-    """(B, 1, height, width) float mask, 1 inside any ground-truth box (targets: per image (n, 5) normalized xywh+class)."""
-    mask = torch.zeros(len(targets), 1, height, width, device=device)
+def _foreground_mask(targets, batch_size, height, width, device):
+    """(B, 1, height, width) float mask, 1 inside any ground-truth box.
+
+    ``targets``: per image (n, 5) normalized xywh+class tensors, or the flat (N, 6) collate output.
+    """
+    mask = torch.zeros(batch_size, 1, height, width, device=device)
     flat = _flatten_targets(targets, device)
     if flat is None:
         return mask
@@ -1358,39 +1523,35 @@ def _write_training_report(report_path: Path, report: dict) -> None:
 
 
 def _create_detection_loaders(data_root, config, num_workers, seed, augment=False):
-    resolved_num_workers = resolve_num_workers(num_workers)
+    """Train / val loaders that return uint8 images (normalized on the GPU) and flat (N, 6) targets."""
     train_dataset = COCOLikeDetectionDataset(
         data_root,
         split="train",
         image_size=config.image_size,
-        yolo_transform=YOLOTrainingAugmentation(config.image_size) if augment else None,
+        # geometric augmentation in the workers; color jitter and noise on the GPU (``_ImagePreprocessor``)
+        yolo_transform=YOLOTrainingAugmentation(config.image_size, photometric=False) if augment else None,
+        return_uint8=True,
     )
-    val_dataset = COCOLikeDetectionDataset(data_root, split="val", image_size=config.image_size)
-    train_loader_kwargs = {
+    val_dataset = COCOLikeDetectionDataset(data_root, split="val", image_size=config.image_size, return_uint8=True)
+    common = {
         "batch_size": config.batch_size,
-        "shuffle": False,
         "pin_memory": torch.cuda.is_available(),
         "collate_fn": _collate_coco_detection,
+        "num_workers": num_workers,
+    }
+    train_loader_kwargs = {
+        **common,
+        "shuffle": True,
+        # a constant batch shape: no extra cudnn benchmark run for the last batch, no tiny BatchNorm batch
+        "drop_last": True,
         "generator": torch.Generator().manual_seed(seed),
     }
-    val_loader_kwargs = {
-        "batch_size": config.batch_size,
-        "shuffle": False,
-        "pin_memory": torch.cuda.is_available(),
-        "collate_fn": _collate_coco_detection,
-    }
-
-    if resolved_num_workers > 0:
-        worker_options = {
-            "num_workers": resolved_num_workers,
-            "prefetch_factor": 2,
-            "persistent_workers": True,
-        }
-        train_loader_kwargs.update(worker_options)
-        val_loader_kwargs.update(worker_options)
-    else:
-        train_loader_kwargs["num_workers"] = 0
-        val_loader_kwargs["num_workers"] = 0
+    val_loader_kwargs = {**common, "shuffle": False}
+    if num_workers > 0:
+        # batches are uint8 (about 1.2 MB per 640px image), so a deeper prefetch queue is cheap and absorbs
+        # slow images / jitter of the shared CPU
+        train_loader_kwargs.update({"prefetch_factor": 4, "persistent_workers": True})
+        val_loader_kwargs.update({"prefetch_factor": 2, "persistent_workers": True})
 
     return DataLoader(train_dataset, **train_loader_kwargs), DataLoader(val_dataset, **val_loader_kwargs)
 
@@ -1458,6 +1619,7 @@ def train(  # noqa: C901
     ema_decay: float = 0.9999,
     grad_clip: float = 10.0,
     eval_ap: bool = True,
+    eval_ap_interval: int = 1,
     distill_batch_fraction: float | str = "auto",
     distill_loss_type: str = "cosine_mse",
     distill_schedule: str = "cosine",
@@ -1498,7 +1660,7 @@ def train(  # noqa: C901
             the validation set per epoch). False: validation loss = detection loss, no teacher forward.
         teacher_random_init: Control experiment, the teacher has the checkpoint's architecture but random weights
         max_steps: Maximum number of training steps (default: -1, meaning no limit)
-        num_workers: Number of DataLoader workers
+        num_workers: Number of DataLoader workers (None: one per CPU usable by this container, minus one, max 16)
         seed: Random seed for model init and data shuffling
         teacher_input_size: Resolution the teacher sees (default: the resolution it was trained at)
         teacher_input_norm: 'imagenet' normalizes [0, 1], 'none' leaves inputs unchanged,
@@ -1510,7 +1672,9 @@ def train(  # noqa: C901
         amp_dtype: "bfloat16" or "float16"
         ema_decay: Decay of the weight EMA used for validation and saved with every checkpoint (0 = no EMA)
         grad_clip: Max gradient norm (0 = no clipping)
-        eval_ap: Compute AP50 / AP on the validation set after every epoch (costs CPU time)
+        eval_ap: Compute AP50 / AP on the validation set (costs CPU time while the GPU waits)
+        eval_ap_interval: Compute AP only every N epochs (and always after the last one); the validation loss
+            is still computed every epoch
         nms_on_cpu: Run validation NMS on CPU instead of the prediction device
         augment: Apply random crop, affine, horizontal flip, color jitter and noise to training images and boxes
         report_path: JSON training report path (default: ``<save_dir>/training_report.json``)
@@ -1551,6 +1715,16 @@ def train(  # noqa: C901
 
     Path(save_dir).mkdir(parents=True, exist_ok=True)
 
+    # CPU budget: workers decode / augment, the main process mostly launches CUDA work. Without a limit PyTorch
+    # sizes its intra-op pool by the host's core count, which oversubscribes a container's CPU quota.
+    cpu_count = _effective_cpu_count()
+    num_workers = _auto_num_workers(cpu_count) if num_workers is None else max(0, int(num_workers))
+    torch.set_num_threads(max(1, min(8, cpu_count - num_workers)))
+    logger.info(
+        f"CPUs usable: {cpu_count} (os.cpu_count()={os.cpu_count()}), DataLoader workers: {num_workers}, "
+        f"main-process threads: {torch.get_num_threads()}"
+    )
+
     teacher_model = _load_teacher_model(
         teacher_model_name,
         teacher_checkpoint_path,
@@ -1579,6 +1753,8 @@ def train(  # noqa: C901
         else:
             amp_context = torch.autocast(device_type="cuda", dtype=torch.float16)
             scaler = torch.amp.GradScaler("cuda")
+
+    preprocess = _ImagePreprocessor(device, channels_last=on_cuda)
 
     optimizer = _build_optimizer(model, config)
     ema = ModelEMA(model, decay=ema_decay) if ema_decay > 0 else None
@@ -1640,6 +1816,8 @@ def train(  # noqa: C901
             "start_epoch": start_epoch,
             "requested_epochs": config.epochs,
             "max_steps_per_epoch": max_steps if max_steps > 0 else None,
+            "num_workers": num_workers,
+            "cpu_count": cpu_count,
             "total_samples_processed": 0,
         },
         "epochs": [],
@@ -1661,12 +1839,17 @@ def train(  # noqa: C901
         running_distill_loss = torch.zeros((), device=device)
         num_steps = 0
         num_samples = 0
+        # time the main process spends waiting for the next batch: high = input pipeline bound
+        epoch_start = time.perf_counter()
+        data_wait = 0.0
+        step_end = epoch_start
 
         for i_step, (images, targets, _) in enumerate(train_loader, start=1):
-            num_samples += images.shape[0]
-            images = images.to(device, non_blocking=True)
-            if on_cuda:
-                images = images.contiguous(memory_format=torch.channels_last)
+            data_wait += time.perf_counter() - step_end
+            batch_size = images.shape[0]
+            num_samples += batch_size
+            images = preprocess(images, augment=augment)
+            targets = targets.to(device, non_blocking=True)
             for group in optimizer.param_groups:
                 group["lr"] = learning_rate_at(epoch, i_step - 1)
             optimizer.zero_grad(set_to_none=True)
@@ -1679,7 +1862,7 @@ def train(  # noqa: C901
             use_teacher = teacher_model is not None and current_distill_weight > 1e-8
             fg_mask = None
             if use_teacher and distill_fg_floor < 1.0:
-                fg_mask = _foreground_mask(targets, images.shape[-2] // 16, images.shape[-1] // 16, device)
+                fg_mask = _foreground_mask(targets, batch_size, images.shape[-2] // 16, images.shape[-1] // 16, device)
             with amp_context:
                 predictions, distill_loss = model(images, with_teacher=use_teacher, fg_mask=fg_mask)
             # the loss is computed in float32
@@ -1713,8 +1896,12 @@ def train(  # noqa: C901
             if max_steps > 0 and i_step >= max_steps:
                 logger.info(f"Reached max_steps={max_steps} for epoch {epoch + 1}, stopping early.")
                 break
+            step_end = time.perf_counter()
 
-        train_loss = float(running_loss) / max(num_steps, 1)
+        train_loss = float(running_loss) / max(num_steps, 1)  # synchronizes, so the epoch time below is real
+        epoch_time = time.perf_counter() - epoch_start
+        throughput = num_samples / max(epoch_time, 1e-9)
+        wait_fraction = data_wait / max(epoch_time, 1e-9)
         train_detection_loss = float(running_detection_loss) / max(num_steps, 1)
         train_distill_loss = float(running_distill_loss) / max(num_steps, 1)
         report["metadata"]["total_samples_processed"] += num_samples
@@ -1725,6 +1912,8 @@ def train(  # noqa: C901
         val_distill_weight = _distill_weight_at(
             distill_weight, distill_schedule, (epoch + 1) / max(total_epochs, 1), distill_final_fraction
         )
+        run_ap = eval_ap and ((epoch + 1) % max(1, eval_ap_interval) == 0 or epoch + 1 == total_epochs)
+        eval_start = time.perf_counter()
         with ema.applied_to(model) if ema is not None else nullcontext():
             metrics = _evaluate(
                 model,
@@ -1734,10 +1923,12 @@ def train(  # noqa: C901
                 config.num_classes,
                 loss_type=loss_type,
                 amp_context=amp_context,
-                compute_ap=eval_ap,
+                compute_ap=run_ap,
                 with_teacher=eval_with_teacher,
                 nms_on_cpu=nms_on_cpu,
+                preprocess=preprocess,
             )
+        eval_time = time.perf_counter() - eval_start
         val_loss = metrics["loss"]
         ap_text = f" | AP50={metrics['ap50']:.4f} AP={metrics['ap']:.4f}" if "ap" in metrics else ""
 
@@ -1747,6 +1938,15 @@ def train(  # noqa: C901
             f"val_loss={val_loss:.4f} (det={metrics['detection_loss']:.4f}, dist={metrics['distill_loss']:.4f})"
             f"{ap_text}"
         )
+        logger.info(
+            f"  train {epoch_time:.0f}s, {throughput:.1f} img/s, waiting for data {wait_fraction:.0%} | "
+            f"validation {eval_time:.0f}s"
+        )
+        if wait_fraction > 0.3:
+            logger.info(
+                f"  The input pipeline limits training ({num_workers} workers): try more --num-workers if CPUs "
+                "are idle, or fewer / no --augment"
+            )
 
         epoch_number = epoch + 1
         if _should_save_checkpoint(epoch_number, total_epochs):
@@ -1784,6 +1984,12 @@ def train(  # noqa: C901
                 "epoch": epoch_number,
                 "steps": num_steps,
                 "samples": num_samples,
+                "timing": {
+                    "train_seconds": epoch_time,
+                    "images_per_second": throughput,
+                    "data_wait_fraction": wait_fraction,
+                    "validation_seconds": eval_time,
+                },
                 "train": {
                     "loss": train_loss,
                     "detection_loss": train_detection_loss,
@@ -1912,6 +2118,9 @@ def main():
     )
     parser.add_argument("--no-eval-ap", action="store_true", help="Skip the AP computation after each epoch")
     parser.add_argument(
+        "--eval-ap-interval", type=int, default=1, help="Compute AP every N epochs (and after the last epoch)"
+    )
+    parser.add_argument(
         "--augment",
         action="store_true",
         help="Apply random crop, affine, horizontal flip, color jitter and noise to training images",
@@ -1925,7 +2134,7 @@ def main():
         "--num-workers",
         type=int,
         default=None,
-        help="Number of DataLoader workers. Defaults to automatic CPU-count based selection.",
+        help="Number of DataLoader workers. Default: one per CPU usable by this container/cgroup, minus one (max 16).",
     )
 
     args = parser.parse_args()
@@ -1953,6 +2162,7 @@ def main():
         ema_decay=args.ema_decay,
         grad_clip=args.grad_clip,
         eval_ap=not args.no_eval_ap,
+        eval_ap_interval=args.eval_ap_interval,
         nms_on_cpu=args.nms_on_cpu,
         augment=args.augment,
         distill_batch_fraction=args.distill_batch_fraction,
