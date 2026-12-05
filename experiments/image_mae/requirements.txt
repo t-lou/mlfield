@@ -2,3 +2,6 @@ kaggle
 pillow
 pycocotools
 opencv-python
+numpy
+torch
+torchvision
