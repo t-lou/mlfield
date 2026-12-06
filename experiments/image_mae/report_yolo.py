@@ -11,6 +11,7 @@ from matplotlib import pyplot as plt
 
 _NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 _PLOT_MARKERS = ("o", "x", "+")
+_MAX_EXPERIMENTS_PER_PLOT = 8
 _EPOCH_PATTERN = re.compile(
     rf"Epoch\s+(?P<epoch>\d+)(?:/\d+)?\s+\|\s+"
     rf"train_loss=(?P<train_loss>{_NUMBER})\s+"
@@ -193,7 +194,7 @@ def _display_value(value):
 def _write_plot(experiments, output_path: Path, series, title, ylabel):
     figure, axis = plt.subplots(figsize=(11, 6))
     has_values = False
-    colors = plt.get_cmap("tab20", max(1, len(experiments)))
+    colors = plt.get_cmap("tab10")
     marker_index = 0
     for experiment_index, experiment in enumerate(experiments):
         epoch_numbers = sorted(experiment.epochs)
@@ -211,7 +212,6 @@ def _write_plot(experiments, output_path: Path, series, title, ylabel):
                 marker=_PLOT_MARKERS[marker_index % len(_PLOT_MARKERS)],
                 markersize=5,
                 label=f"{experiment.name} {label}",
-                alpha=0.7,
             )
             marker_index += 1
             has_values = True
@@ -226,6 +226,24 @@ def _write_plot(experiments, output_path: Path, series, title, ylabel):
     figure.tight_layout()
     figure.savefig(output_path, dpi=160)
     plt.close(figure)
+
+
+def _write_plot_groups(experiments, output_path: Path, series, title, ylabel):
+    groups = [
+        experiments[index : index + _MAX_EXPERIMENTS_PER_PLOT]
+        for index in range(0, len(experiments), _MAX_EXPERIMENTS_PER_PLOT)
+    ]
+    paths = []
+    for group_index, group in enumerate(groups):
+        if len(groups) == 1:
+            group_path = output_path
+        else:
+            first = group_index * _MAX_EXPERIMENTS_PER_PLOT + 1
+            last = first + len(group) - 1
+            group_path = output_path.with_name(f"{output_path.stem}_part_{first:02d}-{last:02d}{output_path.suffix}")
+        _write_plot(group, group_path, series, title, ylabel)
+        paths.append((group_path, group))
+    return paths
 
 
 def generate_report(folder: Path, output_path: Path | None = None) -> Path:
@@ -244,21 +262,21 @@ def generate_report(folder: Path, output_path: Path | None = None) -> Path:
     loss_plot = output_path.with_name(f"{output_path.stem}_loss.png")
     map_plot = output_path.with_name(f"{output_path.stem}_map.png")
     ap50_plot = output_path.with_name(f"{output_path.stem}_ap50.png")
-    _write_plot(
+    loss_plots = _write_plot_groups(
         experiments,
         loss_plot,
         (("train_loss", "train"), ("val_loss", "eval")),
         "Training and evaluation loss",
         "Loss",
     )
-    _write_plot(
+    map_plots = _write_plot_groups(
         experiments,
         map_plot,
         (("map", "mAP"),),
         "Validation mAP",
         "mAP",
     )
-    _write_plot(
+    ap50_plots = _write_plot_groups(
         experiments,
         ap50_plot,
         (("ap50", "AP50"),),
@@ -301,21 +319,20 @@ def generate_report(folder: Path, output_path: Path | None = None) -> Path:
             _format_count(len(experiment.epochs)),
         )
         lines.append(f"| {_display_value(experiment.name)} | " + " | ".join(values) + " |")
+    for heading, description, plot_groups in (
+        ("Loss by epoch", "Training and evaluation loss", loss_plots),
+        ("mAP by epoch", "Validation mAP", map_plots),
+        ("AP50 by epoch", "Validation AP50", ap50_plots),
+    ):
+        lines.extend(["", f"## {heading}", ""])
+        for group_path, group in plot_groups:
+            if len(plot_groups) > 1:
+                first = experiments.index(group[0]) + 1
+                last = first + len(group) - 1
+                lines.extend([f"Experiments {first}–{last}: {', '.join(item.name for item in group)}", ""])
+            lines.extend([f"![{description}]({group_path.name})", ""])
     lines.extend(
         [
-            "",
-            "## Loss by epoch",
-            "",
-            f"![Training and evaluation loss]({loss_plot.name})",
-            "",
-            "## mAP by epoch",
-            "",
-            f"![Validation mAP]({map_plot.name})",
-            "",
-            "## AP50 by epoch",
-            "",
-            f"![Validation AP50]({ap50_plot.name})",
-            "",
             "Metrics come from each experiment's JSON training report when available, with text logs filling gaps.",
             "",
         ]

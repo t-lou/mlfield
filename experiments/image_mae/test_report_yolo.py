@@ -135,3 +135,33 @@ def test_loss_plot_keeps_experiment_colors_and_distinguishes_train_eval(tmp_path
     assert [line.get_marker() for line in lines] == ["o", "x", "+", "o"]
     assert lines[0].get_linestyle() == "-"
     assert all(line.get_linestyle() == "-" for line in lines)
+
+
+def test_report_splits_large_experiment_sets_into_distinguishable_color_groups(tmp_path):
+    for index in range(9):
+        experiment_dir = tmp_path / f"run_{index:02d}"
+        experiment_dir.mkdir()
+        (experiment_dir / "training_report.json").write_text(
+            json.dumps(
+                {
+                    "metadata": {},
+                    "epochs": [
+                        {
+                            "epoch": 1,
+                            "train": {"loss": 1.0},
+                            "validation": {"loss": 0.9, "ap50": 0.4, "map": 0.2},
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    report_path = generate_report(tmp_path)
+    report = report_path.read_text(encoding="utf-8")
+
+    assert "Experiments 1–8:" in report
+    assert "Experiments 9–9:" in report
+    for metric in ("loss", "map", "ap50"):
+        assert (tmp_path / f"comparison_report_{metric}_part_01-08.png").is_file()
+        assert (tmp_path / f"comparison_report_{metric}_part_09-09.png").is_file()
