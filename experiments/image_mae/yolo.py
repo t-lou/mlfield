@@ -1835,6 +1835,7 @@ def train(  # noqa: C901
             "nms_on_cpu": nms_on_cpu,
             "ap_enabled": eval_ap and loss_type == "v2",
             "training_dataset_samples": len(train_loader.dataset),
+            "validation_dataset_samples": len(val_loader.dataset),
             "steps_per_epoch": steps_per_epoch,
             "samples_per_epoch": min(len(train_loader.dataset), steps_per_epoch * config.batch_size),
             "start_epoch": start_epoch,

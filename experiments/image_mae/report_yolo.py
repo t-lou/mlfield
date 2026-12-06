@@ -10,6 +10,7 @@ from pathlib import Path
 from matplotlib import pyplot as plt
 
 _NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+_PLOT_MARKERS = ("o", "x", "+")
 _EPOCH_PATTERN = re.compile(
     rf"Epoch\s+(?P<epoch>\d+)(?:/\d+)?\s+\|\s+"
     rf"train_loss=(?P<train_loss>{_NUMBER})\s+"
@@ -81,8 +82,19 @@ def _normalize_epoch_records(records):
             "val_distill_loss": _number(validation.get("distill_loss")),
             "ap50": _number(validation.get("ap50")),
             "map": _number(validation.get("map", validation.get("ap"))),
+            "samples": _number(record.get("samples")),
         }
     return epochs
+
+
+def _format_count(value):
+    if value is None:
+        return "—"
+    try:
+        count = float(value)
+    except (TypeError, ValueError):
+        return _display_value(value)
+    return f"{int(count):,}" if math.isfinite(count) else "—"
 
 
 def _read_json_report(directory: Path):
@@ -181,7 +193,9 @@ def _display_value(value):
 def _write_plot(experiments, output_path: Path, series, title, ylabel):
     figure, axis = plt.subplots(figsize=(11, 6))
     has_values = False
-    for experiment in experiments:
+    colors = plt.get_cmap("tab20", max(1, len(experiments)))
+    marker_index = 0
+    for experiment_index, experiment in enumerate(experiments):
         epoch_numbers = sorted(experiment.epochs)
         if not epoch_numbers:
             continue
@@ -192,10 +206,14 @@ def _write_plot(experiments, output_path: Path, series, title, ylabel):
             axis.plot(
                 epoch_numbers,
                 [float("nan") if value is None else value for value in values],
-                marker="o",
-                markersize=3,
+                color=colors(experiment_index),
+                linestyle="-",
+                marker=_PLOT_MARKERS[marker_index % len(_PLOT_MARKERS)],
+                markersize=5,
                 label=f"{experiment.name} {label}",
+                alpha=0.7,
             )
+            marker_index += 1
             has_values = True
     axis.set_title(title)
     axis.set_xlabel("Epoch")
@@ -224,19 +242,27 @@ def generate_report(folder: Path, output_path: Path | None = None) -> Path:
     output_path = output_path.expanduser().resolve() if output_path else folder / "comparison_report.md"
     output_path.parent.mkdir(parents=True, exist_ok=True)
     loss_plot = output_path.with_name(f"{output_path.stem}_loss.png")
-    precision_plot = output_path.with_name(f"{output_path.stem}_precision.png")
+    map_plot = output_path.with_name(f"{output_path.stem}_map.png")
+    ap50_plot = output_path.with_name(f"{output_path.stem}_ap50.png")
     _write_plot(
         experiments,
         loss_plot,
-        (("train_loss", "train"), ("val_loss", "validation")),
-        "Training and validation loss",
+        (("train_loss", "train"), ("val_loss", "eval")),
+        "Training and evaluation loss",
         "Loss",
     )
     _write_plot(
         experiments,
-        precision_plot,
-        (("ap50", "AP50"), ("map", "mAP")),
-        "Validation precision (average precision)",
+        map_plot,
+        (("map", "mAP"),),
+        "Validation mAP",
+        "mAP",
+    )
+    _write_plot(
+        experiments,
+        ap50_plot,
+        (("ap50", "AP50"),),
+        "Validation AP50",
         "Average precision",
     )
 
@@ -256,13 +282,39 @@ def generate_report(folder: Path, output_path: Path | None = None) -> Path:
     lines.extend(
         [
             "",
+            "## Data volume",
+            "",
+            "| Experiment | Training samples | Validation samples | Samples per epoch | Samples processed | Epochs recorded |",
+            "| --- | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for experiment in experiments:
+        metadata = experiment.metadata
+        samples_processed = metadata.get("total_samples_processed")
+        if samples_processed is None:
+            samples_processed = sum(epoch.get("samples") or 0 for epoch in experiment.epochs.values())
+        values = (
+            _format_count(metadata.get("training_dataset_samples")),
+            _format_count(metadata.get("validation_dataset_samples")),
+            _format_count(metadata.get("samples_per_epoch")),
+            _format_count(samples_processed),
+            _format_count(len(experiment.epochs)),
+        )
+        lines.append(f"| {_display_value(experiment.name)} | " + " | ".join(values) + " |")
+    lines.extend(
+        [
+            "",
             "## Loss by epoch",
             "",
-            f"![Training and validation loss]({loss_plot.name})",
+            f"![Training and evaluation loss]({loss_plot.name})",
             "",
-            "## Precision by epoch",
+            "## mAP by epoch",
             "",
-            f"![Validation AP50 and mAP]({precision_plot.name})",
+            f"![Validation mAP]({map_plot.name})",
+            "",
+            "## AP50 by epoch",
+            "",
+            f"![Validation AP50]({ap50_plot.name})",
             "",
             "Metrics come from each experiment's JSON training report when available, with text logs filling gaps.",
             "",
