@@ -1,0 +1,293 @@
+"""Collect YOLO experiment logs and generate a Markdown comparison report."""
+
+import argparse
+import json
+import math
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+from matplotlib import pyplot as plt
+
+_NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+_EPOCH_PATTERN = re.compile(
+    rf"Epoch\s+(?P<epoch>\d+)(?:/\d+)?\s+\|\s+"
+    rf"train_loss=(?P<train_loss>{_NUMBER})\s+"
+    rf"\(det=(?P<train_detection_loss>{_NUMBER}),\s*dist=(?P<train_distill_loss>{_NUMBER})\)\s+\|\s+"
+    rf"val_loss=(?P<val_loss>{_NUMBER})\s+"
+    rf"\(det=(?P<val_detection_loss>{_NUMBER}),\s*dist=(?P<val_distill_loss>{_NUMBER})\)"
+    rf"(?:\s+\|\s+AP50=(?P<ap50>{_NUMBER})\s+AP=(?P<map>{_NUMBER}))?"
+)
+
+_SETUP_FIELDS = (
+    ("Teacher", "teacher_name"),
+    ("Teacher checkpoint", "teacher_checkpoint_path"),
+    ("Teacher variant", "teacher_variant"),
+    ("Teacher input size", "teacher_input_size"),
+    ("Teacher normalization", "teacher_input_norm"),
+    ("YOLO variant", "variant"),
+    ("Epochs", "requested_epochs"),
+    ("Start epoch", "start_epoch"),
+    ("Batch size", "batch_size"),
+    ("Learning rate", "learning_rate"),
+    ("Loss", "loss_type"),
+    ("Distill weight", "distill_weight"),
+    ("Distill loss", "distill_loss_type"),
+    ("Distill schedule", "distill_schedule"),
+    ("Distill final fraction", "distill_final_fraction"),
+    ("Teacher batch fraction", "resolved_distill_batch_fraction"),
+    ("Foreground floor", "distill_fg_floor"),
+    ("Augmentation", "augmentation"),
+    ("Seed", "seed"),
+    ("AMP", "use_amp"),
+    ("AMP dtype", "amp_dtype"),
+    ("EMA decay", "ema_decay"),
+    ("Gradient clip", "grad_clip"),
+    ("Max steps / epoch", "max_steps_per_epoch"),
+    ("AP interval", "eval_ap_interval"),
+    ("Validation with teacher", "validation_with_teacher"),
+    ("Data root", "data_root"),
+)
+
+
+@dataclass
+class Experiment:
+    name: str
+    directory: Path
+    metadata: dict
+    epochs: dict[int, dict]
+
+
+def _number(value):
+    if value is None:
+        return None
+    return float(value)
+
+
+def _normalize_epoch_records(records):
+    epochs = {}
+    for record in records:
+        if not isinstance(record, dict) or "epoch" not in record:
+            raise ValueError("Each training report epoch entry must be an object with an 'epoch' field")
+        epoch_number = int(record["epoch"])
+        train = record.get("train") or {}
+        validation = record.get("validation") or {}
+        epochs[epoch_number] = {
+            "train_loss": _number(train.get("loss")),
+            "train_detection_loss": _number(train.get("detection_loss")),
+            "train_distill_loss": _number(train.get("distill_loss")),
+            "val_loss": _number(validation.get("loss")),
+            "val_detection_loss": _number(validation.get("detection_loss")),
+            "val_distill_loss": _number(validation.get("distill_loss")),
+            "ap50": _number(validation.get("ap50")),
+            "map": _number(validation.get("map", validation.get("ap"))),
+        }
+    return epochs
+
+
+def _read_json_report(directory: Path):
+    json_files = sorted(
+        directory.rglob("*.json"),
+        key=lambda path: (path.name != "training_report.json", str(path)),
+    )
+    for path in json_files:
+        try:
+            content = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            if path.name == "training_report.json":
+                raise ValueError(f"Could not read training report {path}: {error}") from error
+            continue
+        if not isinstance(content, dict) or not isinstance(content.get("epochs"), list):
+            continue
+        metadata = content.get("metadata")
+        return metadata if isinstance(metadata, dict) else {}, _normalize_epoch_records(content["epochs"])
+    return {}, {}
+
+
+def _read_text_logs(directory: Path):
+    metadata = {}
+    epochs = {}
+    for path in sorted((*directory.rglob("*.log"), *directory.rglob("*.txt"))):
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as error:
+            raise ValueError(f"Could not read log {path}: {error}") from error
+        for line in lines:
+            match = _EPOCH_PATTERN.search(line)
+            if match:
+                values = match.groupdict()
+                epoch_number = int(values.pop("epoch"))
+                parsed = {key: _number(value) for key, value in values.items()}
+                for key in ("ap50", "map"):
+                    parsed.setdefault(key, None)
+                epochs[epoch_number] = {**epochs.get(epoch_number, {}), **parsed}
+            config_match = re.search(r"Config: batch_size=(\d+), epochs=(\d+), lr=(" + _NUMBER + r")", line)
+            if config_match:
+                metadata.update(
+                    {
+                        "batch_size": int(config_match.group(1)),
+                        "requested_epochs": int(config_match.group(2)),
+                        "learning_rate": float(config_match.group(3)),
+                    }
+                )
+            train_match = re.search(r"Training YOLOv8-([A-Za-z0-9]+) with distillation:\s*(\S+)", line)
+            if train_match:
+                metadata.update({"variant": train_match.group(1), "teacher_name": train_match.group(2)})
+            loss_match = re.search(r"Device: .*?, loss: (\S+), amp: (\S+), ema: (\S+)", line)
+            if loss_match:
+                metadata.update(
+                    {
+                        "loss_type": loss_match.group(1),
+                        "use_amp": loss_match.group(2) == "True",
+                        "ema_decay": float(loss_match.group(3)),
+                    }
+                )
+            augmentation_match = re.search(r"Training augmentation: (enabled|disabled)", line)
+            if augmentation_match:
+                metadata["augmentation"] = augmentation_match.group(1) == "enabled"
+    return metadata, epochs
+
+
+def collect_experiment(directory: Path) -> Experiment:
+    report_metadata, report_epochs = _read_json_report(directory)
+    log_metadata, log_epochs = _read_text_logs(directory)
+    epochs = dict(log_epochs)
+    for epoch_number, report_epoch in report_epochs.items():
+        epochs[epoch_number] = {
+            **epochs.get(epoch_number, {}),
+            **{key: value for key, value in report_epoch.items() if value is not None},
+        }
+    metadata = {**log_metadata, **report_metadata}
+    teacher = metadata.get("teacher")
+    if isinstance(teacher, dict):
+        metadata.setdefault("teacher_name", teacher.get("type") or teacher.get("model_name"))
+        if metadata.get("teacher_checkpoint_path") is None:
+            metadata["teacher_checkpoint_path"] = teacher.get("checkpoint_path")
+    if metadata.get("teacher_name") is None:
+        metadata["teacher_name"] = "none"
+    return Experiment(directory.name, directory, metadata, epochs)
+
+
+def _display_value(value):
+    if value is None or value == "":
+        return "—"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, float):
+        return f"{value:g}" if math.isfinite(value) else "—"
+    return str(value).replace("|", r"\|").replace("\n", " ")
+
+
+def _write_plot(experiments, output_path: Path, series, title, ylabel):
+    figure, axis = plt.subplots(figsize=(11, 6))
+    has_values = False
+    for experiment in experiments:
+        epoch_numbers = sorted(experiment.epochs)
+        if not epoch_numbers:
+            continue
+        for key, label in series:
+            values = [experiment.epochs[epoch].get(key) for epoch in epoch_numbers]
+            if not any(value is not None for value in values):
+                continue
+            axis.plot(
+                epoch_numbers,
+                [float("nan") if value is None else value for value in values],
+                marker="o",
+                markersize=3,
+                label=f"{experiment.name} {label}",
+            )
+            has_values = True
+    axis.set_title(title)
+    axis.set_xlabel("Epoch")
+    axis.set_ylabel(ylabel)
+    axis.grid(True, alpha=0.3)
+    if has_values:
+        axis.legend(fontsize="small", ncol=2)
+    else:
+        axis.text(0.5, 0.5, "No matching metrics found in the experiment logs", ha="center", va="center")
+    figure.tight_layout()
+    figure.savefig(output_path, dpi=160)
+    plt.close(figure)
+
+
+def generate_report(folder: Path, output_path: Path | None = None) -> Path:
+    folder = folder.expanduser().resolve()
+    if not folder.is_dir():
+        raise ValueError(f"Experiment folder does not exist or is not a directory: {folder}")
+    experiment_dirs = sorted(path for path in folder.iterdir() if path.is_dir() and not path.name.startswith("."))
+    if not experiment_dirs and any(folder.glob("*.json")):
+        experiment_dirs = [folder]
+    if not experiment_dirs:
+        raise ValueError(f"No experiment subfolders found in {folder}")
+
+    experiments = [collect_experiment(path) for path in experiment_dirs]
+    output_path = output_path.expanduser().resolve() if output_path else folder / "comparison_report.md"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    loss_plot = output_path.with_name(f"{output_path.stem}_loss.png")
+    precision_plot = output_path.with_name(f"{output_path.stem}_precision.png")
+    _write_plot(
+        experiments,
+        loss_plot,
+        (("train_loss", "train"), ("val_loss", "validation")),
+        "Training and validation loss",
+        "Loss",
+    )
+    _write_plot(
+        experiments,
+        precision_plot,
+        (("ap50", "AP50"), ("map", "mAP")),
+        "Validation precision (average precision)",
+        "Average precision",
+    )
+
+    lines = [
+        "# YOLO experiment comparison",
+        "",
+        f"Experiments found in `{folder}`: {len(experiments)}.",
+        "",
+        "## Experiment setup",
+        "",
+        "| Experiment | " + " | ".join(label for label, _ in _SETUP_FIELDS) + " |",
+        "| --- | " + " | ".join("---" for _ in _SETUP_FIELDS) + " |",
+    ]
+    for experiment in experiments:
+        values = [_display_value(experiment.metadata.get(key)) for _, key in _SETUP_FIELDS]
+        lines.append(f"| {_display_value(experiment.name)} | " + " | ".join(values) + " |")
+    lines.extend(
+        [
+            "",
+            "## Loss by epoch",
+            "",
+            f"![Training and validation loss]({loss_plot.name})",
+            "",
+            "## Precision by epoch",
+            "",
+            f"![Validation AP50 and mAP]({precision_plot.name})",
+            "",
+            "Metrics come from each experiment's JSON training report when available, with text logs filling gaps.",
+            "",
+        ]
+    )
+    output_path.write_text("\n".join(lines), encoding="utf-8")
+    return output_path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("folder", type=Path, help="Folder containing one subfolder per YOLO experiment")
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        help="Markdown output path (default: <folder>/comparison_report.md)",
+    )
+    args = parser.parse_args()
+    try:
+        report_path = generate_report(args.folder, args.output)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    print(f"Wrote comparison report: {report_path}")
+
+
+if __name__ == "__main__":
+    main()
