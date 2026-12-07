@@ -165,3 +165,42 @@ def test_report_splits_large_experiment_sets_into_distinguishable_color_groups(t
     for metric in ("loss", "map", "ap50"):
         assert (tmp_path / f"comparison_report_{metric}_part_01-08.png").is_file()
         assert (tmp_path / f"comparison_report_{metric}_part_09-09.png").is_file()
+
+
+def test_yaml_groups_generate_separate_metric_comparisons_and_warn_for_ungrouped(tmp_path):
+    for name in ("exp1", "exp2", "exp3"):
+        experiment_dir = tmp_path / name
+        experiment_dir.mkdir()
+        (experiment_dir / "training_report.json").write_text(
+            json.dumps(
+                {
+                    "metadata": {},
+                    "epochs": [
+                        {
+                            "epoch": 1,
+                            "train": {"loss": 1.0},
+                            "validation": {"loss": 0.9, "ap50": 0.4, "map": 0.2},
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+    groups_path = tmp_path / "groups.yaml"
+    groups_path.write_text(
+        "- name: group1\n  experiments:\n    - exp1\n    - exp2\n",
+        encoding="utf-8",
+    )
+
+    import pytest
+
+    with pytest.warns(UserWarning, match="exp3"):
+        report_path = generate_report(tmp_path, groups_path=groups_path)
+
+    report = report_path.read_text(encoding="utf-8")
+    assert "### group1" in report
+    assert "![group1: Training and evaluation loss](comparison_report_group1_1_loss.png)" in report
+    assert "![group1: Validation mAP](comparison_report_group1_1_map.png)" in report
+    assert "![group1: Validation AP50](comparison_report_group1_1_ap50.png)" in report
+    assert (tmp_path / "comparison_report_group1_1_loss.png").is_file()
+    assert not (tmp_path / "comparison_report_loss.png").exists()

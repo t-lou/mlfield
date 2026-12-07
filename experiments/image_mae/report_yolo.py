@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import re
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -246,7 +247,105 @@ def _write_plot_groups(experiments, output_path: Path, series, title, ylabel):
     return paths
 
 
-def generate_report(folder: Path, output_path: Path | None = None) -> Path:
+def _read_groups(config_path: Path, experiments: list[Experiment]):
+    try:
+        import yaml
+    except ImportError as error:
+        raise ValueError("Reading a YAML groups file requires PyYAML; install it with `pip install pyyaml`") from error
+
+    try:
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as error:
+        raise ValueError(f"Could not read groups YAML {config_path}: {error}") from error
+    if not isinstance(config, list):
+        raise ValueError("Groups YAML must contain a list of groups")
+
+    experiment_names = {experiment.name for experiment in experiments}
+    assigned_names = set()
+    groups = []
+    for index, item in enumerate(config):
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"].strip():
+            raise ValueError(f"Group {index + 1} must have a non-empty name")
+        name, members = item["name"].strip(), item.get("experiments")
+        if not isinstance(members, list) or not all(isinstance(member, str) for member in members):
+            raise ValueError(f"Group {name!r} must have an experiments list of names")
+        duplicate_members = assigned_names.intersection(members) | {
+            member for member in members if members.count(member) > 1
+        }
+        if duplicate_members:
+            raise ValueError(f"Experiments cannot belong to multiple groups: {', '.join(sorted(duplicate_members))}")
+        assigned_names.update(members)
+        unknown_names = sorted(set(members) - experiment_names)
+        if unknown_names:
+            warnings.warn(
+                f"Group {name!r} references experiments not found: {', '.join(unknown_names)}",
+                stacklevel=2,
+            )
+        groups.append((name, [experiment for experiment in experiments if experiment.name in members]))
+
+    ungrouped_names = sorted(experiment_names - assigned_names)
+    if ungrouped_names:
+        warnings.warn(
+            f"Experiments not assigned to a group and omitted from grouped plots: {', '.join(ungrouped_names)}",
+            stacklevel=2,
+        )
+    return groups
+
+
+def _group_slug(name: str, index: int) -> str:
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_-")
+    return f"{slug or 'group'}_{index + 1}"
+
+
+def _append_plot_sections(lines, experiments, groups, output_path):
+    plot_definitions = (
+        (
+            "Loss by epoch",
+            "loss",
+            "Training and evaluation loss",
+            "Loss",
+            (("train_loss", "train"), ("val_loss", "eval")),
+        ),
+        ("mAP by epoch", "map", "Validation mAP", "mAP", (("map", "mAP"),)),
+        ("AP50 by epoch", "ap50", "Validation AP50", "Average precision", (("ap50", "AP50"),)),
+    )
+    for heading, metric, title, ylabel, series in plot_definitions:
+        lines.extend(["", f"## {heading}", ""])
+        if groups is None:
+            plot_path = output_path.with_name(f"{output_path.stem}_{metric}.png")
+            plot_groups = _write_plot_groups(experiments, plot_path, series, title, ylabel)
+            for group_path, chunk in plot_groups:
+                if len(plot_groups) > 1:
+                    first = experiments.index(chunk[0]) + 1
+                    last = first + len(chunk) - 1
+                    lines.extend([f"Experiments {first}–{last}: {', '.join(item.name for item in chunk)}", ""])
+                lines.extend([f"![{title}]({group_path.name})", ""])
+            continue
+
+        for group_index, (group_name, group_experiments) in enumerate(groups):
+            if not group_experiments:
+                continue
+            plot_path = output_path.with_name(f"{output_path.stem}_{_group_slug(group_name, group_index)}_{metric}.png")
+            plot_groups = _write_plot_groups(
+                group_experiments,
+                plot_path,
+                series,
+                f"{title} — {group_name}",
+                ylabel,
+            )
+            lines.extend([f"### {group_name}", ""])
+            for group_path, chunk in plot_groups:
+                if len(plot_groups) > 1:
+                    names = ", ".join(experiment.name for experiment in chunk)
+                    lines.extend([f"Experiments: {names}", ""])
+                lines.extend([f"![{group_name}: {title}]({group_path.name})", ""])
+
+
+def generate_report(
+    folder: Path,
+    output_path: Path | None = None,
+    groups_path: Path | None = None,
+) -> Path:
     folder = folder.expanduser().resolve()
     if not folder.is_dir():
         raise ValueError(f"Experiment folder does not exist or is not a directory: {folder}")
@@ -257,32 +356,9 @@ def generate_report(folder: Path, output_path: Path | None = None) -> Path:
         raise ValueError(f"No experiment subfolders found in {folder}")
 
     experiments = [collect_experiment(path) for path in experiment_dirs]
+    groups = _read_groups(groups_path, experiments) if groups_path else None
     output_path = output_path.expanduser().resolve() if output_path else folder / "comparison_report.md"
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    loss_plot = output_path.with_name(f"{output_path.stem}_loss.png")
-    map_plot = output_path.with_name(f"{output_path.stem}_map.png")
-    ap50_plot = output_path.with_name(f"{output_path.stem}_ap50.png")
-    loss_plots = _write_plot_groups(
-        experiments,
-        loss_plot,
-        (("train_loss", "train"), ("val_loss", "eval")),
-        "Training and evaluation loss",
-        "Loss",
-    )
-    map_plots = _write_plot_groups(
-        experiments,
-        map_plot,
-        (("map", "mAP"),),
-        "Validation mAP",
-        "mAP",
-    )
-    ap50_plots = _write_plot_groups(
-        experiments,
-        ap50_plot,
-        (("ap50", "AP50"),),
-        "Validation AP50",
-        "Average precision",
-    )
 
     lines = [
         "# YOLO experiment comparison",
@@ -319,18 +395,8 @@ def generate_report(folder: Path, output_path: Path | None = None) -> Path:
             _format_count(len(experiment.epochs)),
         )
         lines.append(f"| {_display_value(experiment.name)} | " + " | ".join(values) + " |")
-    for heading, description, plot_groups in (
-        ("Loss by epoch", "Training and evaluation loss", loss_plots),
-        ("mAP by epoch", "Validation mAP", map_plots),
-        ("AP50 by epoch", "Validation AP50", ap50_plots),
-    ):
-        lines.extend(["", f"## {heading}", ""])
-        for group_path, group in plot_groups:
-            if len(plot_groups) > 1:
-                first = experiments.index(group[0]) + 1
-                last = first + len(group) - 1
-                lines.extend([f"Experiments {first}–{last}: {', '.join(item.name for item in group)}", ""])
-            lines.extend([f"![{description}]({group_path.name})", ""])
+
+    _append_plot_sections(lines, experiments, groups, output_path)
     lines.extend(
         [
             "Metrics come from each experiment's JSON training report when available, with text logs filling gaps.",
@@ -350,9 +416,14 @@ def main():
         type=Path,
         help="Markdown output path (default: <folder>/comparison_report.md)",
     )
+    parser.add_argument(
+        "--groups",
+        type=Path,
+        help="Optional YAML file grouping experiment folder names for separate comparison plots",
+    )
     args = parser.parse_args()
     try:
-        report_path = generate_report(args.folder, args.output)
+        report_path = generate_report(args.folder, args.output, args.groups)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     print(f"Wrote comparison report: {report_path}")
