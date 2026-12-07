@@ -1,4 +1,56 @@
-"""Collect YOLO experiment logs and generate a Markdown comparison report."""
+"""Collect YOLO experiment logs and generate a Markdown comparison report.
+
+Each immediate child directory of the input folder is treated as an experiment.
+The reporter reads ``training_report.json`` when available and fills missing
+metrics or setup details from ``.log`` and ``.txt`` files. Missing metadata is
+displayed as unavailable; incomplete or still-growing training reports are
+supported.
+
+Usage
+-----
+
+Run without grouping to compare all experiments, split into charts of at most
+eight experiments each::
+
+    python -m experiments.image_mae.report_yolo /path/to/experiments
+
+The Markdown report and PNG charts are written to the experiment folder by
+default. Specify ``--output`` to choose a different Markdown path; its charts
+are written beside that report.
+
+Grouped comparisons
+-------------------
+
+Pass ``--groups`` with a YAML file to make separate train/evaluation loss, mAP,
+and AP50 plots for each named group::
+
+    python -m experiments.image_mae.report_yolo /path/to/experiments --groups groups.yaml
+
+The YAML document must be a list. Every group has a unique ``name`` and an
+``experiments`` list containing experiment directory names (not paths)::
+
+    - name: group1
+      experiments:
+        - exp1
+        - exp2
+    - name: group2
+      experiments:
+        - exp3
+        - exp4
+        - exp5
+
+An experiment can belong to only one group. Experiments in the input folder
+that are not listed in the YAML trigger a warning and are omitted from grouped
+plots. Names in the YAML that do not match an experiment directory also
+trigger a warning. Groups with no matching experiments do not get plots.
+
+Each group gets its own plots; groups larger than eight experiments are split
+into smaller charts. Without ``--groups``, all discovered experiments are
+compared using the default chart grouping.
+
+PyYAML and Matplotlib must be installed to use YAML grouping and generate
+charts, respectively.
+"""
 
 import argparse
 import json
@@ -248,6 +300,7 @@ def _write_plot_groups(experiments, output_path: Path, series, title, ylabel):
 
 
 def _read_groups(config_path: Path, experiments: list[Experiment]):
+    """Load named groups, warning about unknown and unassigned experiments."""
     try:
         import yaml
     except ImportError as error:
@@ -346,6 +399,21 @@ def generate_report(
     output_path: Path | None = None,
     groups_path: Path | None = None,
 ) -> Path:
+    """Generate a Markdown report and comparison plots for experiment folders.
+
+    Args:
+        folder: Directory containing one subdirectory per experiment. If there
+            are no subdirectories, a JSON report directly in this directory is
+            accepted as a single experiment.
+        output_path: Optional Markdown destination. Defaults to
+            ``<folder>/comparison_report.md``; plots are placed beside it.
+        groups_path: Optional YAML grouping file. When provided, only listed
+            experiments appear in comparison plots, with warnings for
+            unassigned or unknown experiment names.
+
+    Returns:
+        The resolved path to the generated Markdown report.
+    """
     folder = folder.expanduser().resolve()
     if not folder.is_dir():
         raise ValueError(f"Experiment folder does not exist or is not a directory: {folder}")
@@ -408,7 +476,7 @@ def generate_report(
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("folder", type=Path, help="Folder containing one subfolder per YOLO experiment")
     parser.add_argument(
         "-o",
