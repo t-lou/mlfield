@@ -17,5 +17,5 @@ def split_batch(rgb: torch.Tensor, gray_mode: str = "lab"):
     raise ValueError(f"Unknown gray_mode: {gray_mode}")
 
 
-def normalize_l(l: torch.Tensor) -> torch.Tensor:
-    return (l - L_CENTER) / L_SCALE
+def normalize_l(l_: torch.Tensor) -> torch.Tensor:
+    return (l_ - L_CENTER) / L_SCALE
