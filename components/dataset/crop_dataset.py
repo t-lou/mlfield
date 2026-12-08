@@ -11,11 +11,10 @@ import hashlib
 
 import numpy as np
 import torch
-from PIL import Image, ImageOps
-from torchvision.transforms import functional as TF
-
 from components.dataset.image_only_dataset import ImageOnlyDataset
 from components.utils.logger import logger
+from PIL import Image, ImageOps
+from torchvision.transforms import functional as TF
 
 
 class ResizeShorterSide:

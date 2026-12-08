@@ -1,0 +1,19 @@
+{
+  "teacher": "dino-v2",
+  "teacher_variant": "l",
+  "teacher_input_size": 224,
+  "student_variant": "S",
+  "student_patch_size": 14,
+  "image_size": 224,
+  "batch_size": 32,
+  "num_workers": 8,
+  "num_epochs": 100,
+  "lr": 0.0001,
+  "weight_decay": 0.04,
+  "warmup_epochs": 5,
+  "patch_weight": 1.0,
+  "global_weight": 0.5,
+  "amp": "bf16",
+  "output_dir": "experiments/unlabeled_distillation/runs",
+  "data_dirs": ["data"]
+}
