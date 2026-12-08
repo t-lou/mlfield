@@ -322,11 +322,11 @@ def _read_groups(config_path: Path, experiments: list[Experiment]):
         name, members = item["name"].strip(), item.get("experiments")
         if not isinstance(members, list) or not all(isinstance(member, str) for member in members):
             raise ValueError(f"Group {name!r} must have an experiments list of names")
-        duplicate_members = assigned_names.intersection(members) | {
-            member for member in members if members.count(member) > 1
-        }
-        if duplicate_members:
-            raise ValueError(f"Experiments cannot belong to multiple groups: {', '.join(sorted(duplicate_members))}")
+        # duplicate_members = assigned_names.intersection(members) | {
+        #     member for member in members if members.count(member) > 1
+        # }
+        # if duplicate_members:
+        #     raise ValueError(f"Experiments cannot belong to multiple groups: {', '.join(sorted(duplicate_members))}")
         assigned_names.update(members)
         unknown_names = sorted(set(members) - experiment_names)
         if unknown_names:
