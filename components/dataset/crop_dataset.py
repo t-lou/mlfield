@@ -8,6 +8,7 @@
 """
 
 import hashlib
+from contextlib import suppress
 
 import numpy as np
 import torch
@@ -29,10 +30,8 @@ class ResizeShorterSide:
         self.min_decode_size = size  # enables reduced-scale JPEG decoding
 
     def __call__(self, image: Image.Image) -> torch.Tensor:
-        try:
+        with suppress(Exception):
             image = ImageOps.exif_transpose(image)
-        except Exception:  # malformed EXIF: keep the stored orientation
-            pass
         w, h = image.size
         limit = int(min(w, h) * self.max_aspect)
         if max(w, h) > limit:

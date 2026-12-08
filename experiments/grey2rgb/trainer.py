@@ -14,6 +14,7 @@ from components.utils.logger import logger
 from components.utils.train_utils import (
     autocast,
     get_device,
+    resolve_amp,
     seed_everything,
     to_float,
     update_ema,
@@ -38,9 +39,7 @@ class Trainer:
         t = cfg.train
         seed_everything(t.seed, t.deterministic)
         self.device = get_device()
-        self.amp = t.amp
-        if self.device.type == "cuda" and self.amp == "bf16" and not torch.cuda.is_bf16_supported():
-            self.amp = "fp16"
+        self.amp = resolve_amp(self.device, t.amp)
 
         self.output_dir = Path(t.output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)

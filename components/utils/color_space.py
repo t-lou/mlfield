@@ -37,8 +37,8 @@ def rgb_to_lab(rgb: torch.Tensor) -> torch.Tensor:
 def lab_to_rgb(lab: torch.Tensor) -> torch.Tensor:
     """Inverse of ``rgb_to_lab``; out-of-gamut values are clipped to [0, 1]."""
     lab = lab.float()
-    l, a, b = lab.unbind(1)
-    fy = (l + 16) / 116
+    luminance, a, b = lab.unbind(1)
+    fy = (luminance + 16) / 116
     f = torch.stack((fy + a / 500, fy, fy - b / 200), dim=1)
     t = torch.where(f > _DELTA, f**3, 3 * _DELTA**2 * (f - 4 / 29))
     _, to_rgb, white = _constants(t.device, t.dtype)

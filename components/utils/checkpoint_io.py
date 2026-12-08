@@ -15,6 +15,5 @@ def save_checkpoint(path: Path, config: dict, **state):
     os.replace(tmp, path)
 
 
-def load_checkpoint(path: str | Path, mmap: bool = False) -> dict:
-    """``mmap=True`` only reads the tensors that are actually used (for inference)."""
-    return torch.load(path, map_location="cpu", weights_only=True, mmap=mmap)
+def load_checkpoint(path: str | Path) -> dict:
+    return torch.load(path, map_location="cpu", weights_only=True)
