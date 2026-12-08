@@ -4,6 +4,7 @@ import os
 import tarfile
 import threading
 import zipfile
+import zlib
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -27,6 +28,20 @@ def to_rgb(image: Image.Image) -> Image.Image:
         gray.info = image.info.copy()
         image = gray
     return image.convert("RGB")
+
+
+def _decode(source, transform: Callable | None):
+    """Open, convert to RGB and transform one image.
+
+    A transform with a ``min_decode_size`` attribute lets JPEGs be decoded at 1/2, 1/4
+    or 1/8 scale, as long as both sides stay at least that large.
+    """
+    with Image.open(source) as image:
+        size = getattr(transform, "min_decode_size", None)
+        if size:
+            image.draft(image.mode, (size, size))
+        data = to_rgb(image)
+    return transform(data) if transform else data
 
 
 class _ThreadedBatchMixin:
@@ -56,6 +71,22 @@ class _ThreadedBatchMixin:
             return [self._load_one(idx) for idx in indices]
         pool = self._get_pool()
         return list(pool.map(self._load_one, indices))
+
+    def _get_local(self) -> threading.local:
+        self._reset_after_fork()
+        if self._local is None:
+            self._local = threading.local()
+        return self._local
+
+    def _get_file(self, archive_idx: int):
+        """Per-thread handle to ``self._archives[archive_idx]``, so seek/read cannot race."""
+        local = self._get_local()
+        handles = getattr(local, "handles", None)
+        if handles is None:
+            handles = local.handles = {}
+        if archive_idx not in handles:
+            handles[archive_idx] = open(self._archives[archive_idx], "rb")  # noqa: SIM115
+        return handles[archive_idx]
 
     def __getstate__(self):
         state = self.__dict__.copy()
@@ -95,11 +126,7 @@ class ImageOnlyFolderDataset(_ThreadedBatchMixin, torch.utils.data.Dataset):
 
     def _load_one(self, idx: int):
         img_path = self.image_paths[idx]
-        with Image.open(img_path) as image:
-            data = to_rgb(image)
-        if self._transform:
-            data = self._transform(data)
-        return data
+        return _decode(img_path, self._transform)
 
     def __getitem__(self, idx):
         return self._load_one(idx)
@@ -108,8 +135,9 @@ class ImageOnlyFolderDataset(_ThreadedBatchMixin, torch.utils.data.Dataset):
 class ImageOnlyZipDataset(_ThreadedBatchMixin, torch.utils.data.Dataset):
     """Load RGB images from one or more ZIP archives.
 
-    Only stored and deflated entries are supported. Each worker thread opens
-    its own handle so concurrent reads do not share a mutable archive cursor.
+    Only stored and deflated, unencrypted entries are supported. The central directory
+    is read once; afterwards only a compact offset table is needed, so reader threads
+    and workers do not each hold a copy of it.
     """
 
     def __init__(
@@ -119,54 +147,58 @@ class ImageOnlyZipDataset(_ThreadedBatchMixin, torch.utils.data.Dataset):
         prefetch_threads: int = DEFAULT_PREFETCH_THREAD,
     ):
         self._transform = transform
-        self._zip_paths = zip_paths
+        self._zip_paths = self._archives = zip_paths
         self._prefetch_threads = prefetch_threads
         self._pool: ThreadPoolExecutor | None = None
         self._local: threading.local | None = None
 
-        self.index: list[tuple[int, str]] = []
+        self.names: list[str] = []
+        rows: list[tuple[int, int, int, int, int]] = []
         for zi, zp in enumerate(zip_paths):
             with zipfile.ZipFile(zp) as zf:
-                names: list[str] = []
+                count = 0
                 unsupported: set[int] = set()
                 for info in zf.infolist():
-                    if info.filename.lower().endswith(EXTS):
-                        names.append(info.filename)
-                        if info.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}:
-                            unsupported.add(info.compress_type)
+                    if not info.filename.lower().endswith(EXTS):
+                        continue
+                    if info.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}:
+                        unsupported.add(info.compress_type)
+                    if info.flag_bits & 0x1:
+                        raise ValueError(f"{zp} contains encrypted entries")
+                    self.names.append(info.filename)
+                    rows.append((zi, info.header_offset, info.compress_size, info.compress_type, info.CRC))
+                    count += 1
                 if unsupported:
                     raise ValueError(f"{zp} uses unsupported compression: {unsupported}")
-                self.index.extend((zi, n) for n in names)
-            logger.info(f"Indexed {len(names)} images from {zp}")
+            logger.info(f"Indexed {count} images from {zp}")
+        # columns: archive, local header offset, compressed size, compression, CRC32
+        self.index = np.array(rows, dtype=np.int64).reshape(-1, 5)
 
     def __len__(self):
         return len(self.index)
 
-    def _get_local(self) -> threading.local:
-        self._reset_after_fork()
-        if self._local is None:
-            self._local = threading.local()
-        return self._local
+    def keys(self) -> list[str]:
+        archives = [Path(p).name for p in self._zip_paths]
+        return [f"{archives[i]}:{name}" for i, name in zip(self.index[:, 0].tolist(), self.names)]
 
-    def _get_zip(self, zip_idx: int) -> zipfile.ZipFile:
-        local = self._get_local()
-        handles = getattr(local, "handles", None)
-        if handles is None:
-            handles = {}
-            local.handles = handles
-        if zip_idx not in handles:
-            handles[zip_idx] = zipfile.ZipFile(self._zip_paths[zip_idx])
-        return handles[zip_idx]
+    def _read(self, idx: int) -> bytes:
+        zip_idx, offset, size, compression, crc = self.index[idx].tolist()
+        f = self._get_file(zip_idx)
+        f.seek(offset)
+        header = f.read(30)
+        if header[:4] != b"PK\x03\x04":
+            raise zipfile.BadZipFile(f"Bad local header for {self.names[idx]}")
+        # skip the file name and extra field, whose lengths end the fixed header
+        f.seek(int.from_bytes(header[26:28], "little") + int.from_bytes(header[28:30], "little"), 1)
+        raw = f.read(size)
+        if compression == zipfile.ZIP_DEFLATED:
+            raw = zlib.decompress(raw, -15)
+        if zlib.crc32(raw) != crc:
+            raise zipfile.BadZipFile(f"CRC mismatch for {self.names[idx]}")
+        return raw
 
     def _load_one(self, idx: int):
-        zip_idx, name = self.index[idx]
-        zf = self._get_zip(zip_idx)
-        raw = zf.read(name)  # handles Stored or Deflate (any level) transparently
-        with Image.open(io.BytesIO(raw)) as image:
-            data = to_rgb(image)
-        if self._transform:
-            data = self._transform(data)
-        return data
+        return _decode(io.BytesIO(self._read(idx)), self._transform)
 
     def __getitem__(self, idx):
         return self._load_one(idx)
@@ -187,51 +219,35 @@ class ImageOnlyTarDataset(_ThreadedBatchMixin, torch.utils.data.Dataset):
         prefetch_threads: int = DEFAULT_PREFETCH_THREAD,
     ):
         self._transform = transform
-        self._tar_paths = tar_paths
+        self._tar_paths = self._archives = tar_paths
         self._prefetch_threads = prefetch_threads
         self._pool: ThreadPoolExecutor | None = None
         self._local: threading.local | None = None
 
-        self.index: list[tuple[int, int, int]] = []
+        rows: list[tuple[int, int, int]] = []
         for ti, tp in enumerate(tar_paths):
             with tarfile.open(tp, "r:") as tf:  # "r:" rejects compressed tars
                 count = 0
                 for member in tf:
+                    tf.members = []  # tarfile otherwise keeps every header in memory
                     if member.isfile() and member.name.lower().endswith(EXTS):
-                        self.index.append((ti, member.offset_data, member.size))
+                        rows.append((ti, member.offset_data, member.size))
                         count += 1
             logger.info(f"Indexed {count} images from {tp}")
+        self.index = np.array(rows, dtype=np.int64).reshape(-1, 3)  # archive, offset, size
 
     def __len__(self):
         return len(self.index)
 
-    def _get_local(self) -> threading.local:
-        self._reset_after_fork()
-        if self._local is None:
-            self._local = threading.local()
-        return self._local
-
-    def _get_file(self, tar_idx: int):
-        local = self._get_local()
-        handles = getattr(local, "handles", None)
-        if handles is None:
-            handles = {}
-            local.handles = handles
-        if tar_idx not in handles:
-            # Reuse a thread-local handle so seek/read pairs cannot race.
-            handles[tar_idx] = open(self._tar_paths[tar_idx], "rb")  # noqa: SIM115
-        return handles[tar_idx]
+    def keys(self) -> list[str]:
+        archives = [Path(p).name for p in self._tar_paths]
+        return [f"{archives[i]}:{offset}:{size}" for i, offset, size in self.index.tolist()]
 
     def _load_one(self, idx: int):
-        tar_idx, offset, size = self.index[idx]
-        f = self._get_file(tar_idx)  # per-thread handle: no seek/read race
+        tar_idx, offset, size = self.index[idx].tolist()
+        f = self._get_file(tar_idx)
         f.seek(offset)
-        raw = f.read(size)
-        with Image.open(io.BytesIO(raw)) as image:
-            data = to_rgb(image)
-        if self._transform:
-            data = self._transform(data)
-        return data
+        return _decode(io.BytesIO(f.read(size)), self._transform)
 
     def __getitem__(self, idx):
         return self._load_one(idx)

@@ -60,5 +60,4 @@ def weight_decay_groups(model: nn.Module, weight_decay: float) -> list[dict]:
 def update_ema(ema: nn.Module, model: nn.Module, step: int, max_decay: float):
     """The decay ramps up so early EMA weights are not dominated by the initialization."""
     decay = min(max_decay, (1 + step) / (10 + step))
-    for ema_p, p in zip(ema.parameters(), model.parameters()):
-        ema_p.lerp_(p, 1 - decay)
+    torch._foreach_lerp_(list(ema.parameters()), list(model.parameters()), 1 - decay)

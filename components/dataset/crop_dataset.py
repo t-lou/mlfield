@@ -8,13 +8,14 @@
 """
 
 import hashlib
-from pathlib import Path
 
+import numpy as np
 import torch
-from components.dataset.image_only_dataset import ImageOnlyDataset
-from components.utils.logger import logger
 from PIL import Image, ImageOps
 from torchvision.transforms import functional as TF
+
+from components.dataset.image_only_dataset import ImageOnlyDataset
+from components.utils.logger import logger
 
 
 class ResizeShorterSide:
@@ -26,6 +27,7 @@ class ResizeShorterSide:
     def __init__(self, size: int, max_aspect: float = 4.0):
         self.size = size
         self.max_aspect = max_aspect
+        self.min_decode_size = size  # enables reduced-scale JPEG decoding
 
     def __call__(self, image: Image.Image) -> torch.Tensor:
         try:
@@ -41,7 +43,7 @@ class ResizeShorterSide:
             w, h = cw, ch
         scale = self.size / min(w, h)
         new_size = (max(self.size, round(w * scale)), max(self.size, round(h * scale)))
-        return TF.pil_to_tensor(image.resize(new_size, Image.Resampling.BICUBIC))
+        return TF.pil_to_tensor(image.resize(new_size, Image.Resampling.BICUBIC, reducing_gap=3.0))
 
 
 def sample_keys(dataset: ImageOnlyDataset) -> list[str]:
@@ -51,10 +53,8 @@ def sample_keys(dataset: ImageOnlyDataset) -> list[str]:
         if hasattr(source, "image_paths"):  # folder: rglob order is filesystem dependent
             source.image_paths.sort()
             keys.extend(p.as_posix() for p in source.image_paths)
-        elif hasattr(source, "_zip_paths"):
-            keys.extend(f"{Path(source._zip_paths[i]).name}:{name}" for i, name in source.index)
         else:
-            keys.extend(f"{Path(source._tar_paths[i]).name}:{off}:{size}" for i, off, size in source.index)
+            keys.extend(source.keys())
     return keys
 
 
@@ -78,7 +78,7 @@ class CropDataset(torch.utils.data.Dataset):
         substitute: bool = True,
     ):
         self.base = base
-        self.indices = indices
+        self.indices = np.asarray(indices, dtype=np.int64)  # not copied into each worker
         self.size = size
         self.seed = seed
         self.hflip = hflip
@@ -90,7 +90,7 @@ class CropDataset(torch.utils.data.Dataset):
 
     def _load_safe(self, position: int) -> torch.Tensor | None:
         for offset in range(10 if self.substitute else 1):
-            index = self.indices[(position + offset) % len(self.indices)]
+            index = int(self.indices[(position + offset) % len(self.indices)])
             try:
                 return self.base[index]
             except Exception as error:  # corrupt or unreadable image
@@ -114,7 +114,7 @@ class CropDataset(torch.utils.data.Dataset):
     def __getitems__(self, keys: list):
         positions = [k[1] if isinstance(k, tuple) else k for k in keys]
         try:
-            images = self.base.__getitems__([self.indices[p] for p in positions])
+            images = self.base.__getitems__(self.indices[positions].tolist())
         except Exception:
             images = [self._load_safe(p) for p in positions]
         return [None if image is None else self._crop(image, key) for image, key in zip(images, keys)]
