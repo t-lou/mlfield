@@ -23,6 +23,15 @@ def get_device() -> torch.device:
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
+def resolve_amp(device: torch.device, amp: str) -> str:
+    """Fall back to what the device supports."""
+    if device.type != "cuda":
+        return "off" if amp == "fp16" else amp
+    if amp == "bf16" and not torch.cuda.is_bf16_supported():
+        return "fp16"
+    return amp
+
+
 def autocast(device: torch.device, amp: str):
     dtype = torch.float16 if amp == "fp16" else torch.bfloat16
     return torch.autocast(device.type, dtype=dtype, enabled=amp != "off")

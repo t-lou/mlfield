@@ -1,5 +1,6 @@
 import bisect
 import io
+import os
 import tarfile
 import threading
 import zipfile
@@ -7,6 +8,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import numpy as np
 import torch
 from components.utils.logger import logger
 from PIL import Image
@@ -15,6 +17,16 @@ from PIL import Image
 EXTS = (".jpg", ".jpeg", ".png")
 
 DEFAULT_PREFETCH_THREAD = 12
+
+
+def to_rgb(image: Image.Image) -> Image.Image:
+    """``convert("RGB")`` that also handles 16-bit grayscale, which PIL would clip to white."""
+    if image.mode.startswith("I"):
+        values = np.clip(np.asarray(image), 0, 65535).astype(np.uint16)
+        gray = Image.fromarray((values >> 8).astype(np.uint8))
+        gray.info = image.info.copy()
+        image = gray
+    return image.convert("RGB")
 
 
 class _ThreadedBatchMixin:
@@ -26,7 +38,15 @@ class _ThreadedBatchMixin:
 
     _prefetch_threads: int = DEFAULT_PREFETCH_THREAD
 
+    def _reset_after_fork(self):
+        """A forked process must not reuse the parent's pool threads or file offsets."""
+        if getattr(self, "_pid", None) != os.getpid():
+            self._pool = None
+            self._local = None
+            self._pid = os.getpid()
+
     def _get_pool(self) -> ThreadPoolExecutor:
+        self._reset_after_fork()
         if getattr(self, "_pool", None) is None:
             self._pool = ThreadPoolExecutor(max_workers=self._prefetch_threads)
         return self._pool
@@ -62,8 +82,9 @@ class ImageOnlyFolderDataset(_ThreadedBatchMixin, torch.utils.data.Dataset):
             paths_by_extension = {ext: [] for ext in EXTS}
             root_count = 0
             for path in Path(root_dir).rglob("*"):
-                if path.is_file() and path.suffix in paths_by_extension:
-                    paths_by_extension[path.suffix].append(path)
+                ext = path.suffix.lower()
+                if ext in paths_by_extension and path.is_file():
+                    paths_by_extension[ext].append(path)
                     root_count += 1
             for ext in EXTS:
                 self.image_paths.extend(paths_by_extension[ext])
@@ -75,7 +96,7 @@ class ImageOnlyFolderDataset(_ThreadedBatchMixin, torch.utils.data.Dataset):
     def _load_one(self, idx: int):
         img_path = self.image_paths[idx]
         with Image.open(img_path) as image:
-            data = image.convert("RGB")
+            data = to_rgb(image)
         if self._transform:
             data = self._transform(data)
         return data
@@ -122,6 +143,7 @@ class ImageOnlyZipDataset(_ThreadedBatchMixin, torch.utils.data.Dataset):
         return len(self.index)
 
     def _get_local(self) -> threading.local:
+        self._reset_after_fork()
         if self._local is None:
             self._local = threading.local()
         return self._local
@@ -141,7 +163,7 @@ class ImageOnlyZipDataset(_ThreadedBatchMixin, torch.utils.data.Dataset):
         zf = self._get_zip(zip_idx)
         raw = zf.read(name)  # handles Stored or Deflate (any level) transparently
         with Image.open(io.BytesIO(raw)) as image:
-            data = image.convert("RGB")
+            data = to_rgb(image)
         if self._transform:
             data = self._transform(data)
         return data
@@ -184,6 +206,7 @@ class ImageOnlyTarDataset(_ThreadedBatchMixin, torch.utils.data.Dataset):
         return len(self.index)
 
     def _get_local(self) -> threading.local:
+        self._reset_after_fork()
         if self._local is None:
             self._local = threading.local()
         return self._local
@@ -205,7 +228,7 @@ class ImageOnlyTarDataset(_ThreadedBatchMixin, torch.utils.data.Dataset):
         f.seek(offset)
         raw = f.read(size)
         with Image.open(io.BytesIO(raw)) as image:
-            data = image.convert("RGB")
+            data = to_rgb(image)
         if self._transform:
             data = self._transform(data)
         return data
@@ -233,9 +256,9 @@ class ImageOnlyDataset(torch.utils.data.Dataset):
             p = Path(path)
             if p.is_dir():
                 self.datasets.append(ImageOnlyFolderDataset([path], transform, prefetch_threads))
-            elif p.suffix == ".zip":
+            elif p.suffix.lower() == ".zip":
                 self.datasets.append(ImageOnlyZipDataset([path], transform, prefetch_threads))
-            elif p.suffix == ".tar":
+            elif p.suffix.lower() == ".tar":
                 self.datasets.append(ImageOnlyTarDataset([path], transform, prefetch_threads))
             else:
                 raise ValueError(f"Unsupported dataset path: {path}")

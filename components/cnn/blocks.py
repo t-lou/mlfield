@@ -5,7 +5,7 @@ from torch import nn
 
 
 def group_norm(channels: int) -> nn.GroupNorm:
-    groups = min(32, channels // 4)
+    groups = max(1, min(32, channels // 4))
     while channels % groups:
         groups -= 1
     return nn.GroupNorm(groups, channels)
