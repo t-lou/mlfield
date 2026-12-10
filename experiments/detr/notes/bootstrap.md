@@ -1,3 +1,67 @@
+## Baseline DETR runtime and correctness review
+
+Run from the project root:
+
+```bash
+python -m experiments.detr.detr --teacher none --variant s \
+  --data-root /path/to/coco --batch-size 2 --image-size 320 \
+  --gradient-checkpointing
+```
+
+Defaults remain 640px and no activation checkpointing. Input resolution must be
+a positive multiple of the 16px patch size. Lowering resolution changes the
+accuracy/computation tradeoff; checkpointing preserves the forward computation
+and stochastic RNG behavior but recomputes activations during backward.
+It covers the ViT backbone and each DETR encoder/decoder layer, and is bypassed
+in evaluation/no-grad mode. Model state-dict keys are unchanged.
+
+The baseline now:
+
+- Computes Hungarian costs without autograd; matching still requires SciPy and
+  a CPU transfer per nonempty image.
+- Uses linear-memory paired GIoU for matched boxes instead of constructing a
+  pairwise matrix and taking its diagonal. Loss values and gradients are preserved.
+- Shares query embedding storage across batch items instead of copying it.
+- Accumulates detached epoch statistics on device rather than synchronizing
+  several times per batch, and errors on empty training/validation loaders.
+- Saves/restores the cosine scheduler and writes checkpoints atomically.
+  `--epochs` means additional epochs; resume with the remaining count within the
+  saved schedule horizon. Old checkpoints without scheduler state warn and
+  continue from their restored LR using the requested end epoch as the horizon.
+  Resume strictly checks model weights instead of silently ignoring missing keys.
+
+A synthetic RTX A6000 measurement (small variant, batch 2, 320px, bf16,
+forward + Hungarian loss + backward, after warmup) observed:
+
+| Activation checkpointing | Peak allocated GPU memory | Mean step time |
+| --- | --- | --- |
+| Off | 79.6 MiB | 64.5 ms |
+| On | 62.8 MiB | 69.1 ms |
+
+These are illustrative model-only measurements, not COCO throughput or an
+optimizer/data-loader memory budget. At 640px there are 1,600 image tokens, versus
+400 at 320px; full self-attention arithmetic grows quadratically in token count.
+The backbone already uses fused scaled-dot-product attention where supported.
+Use a measured batch size rather than assuming the default batch of 32 fits.
+
+### Remaining study limitations (not changed by this review)
+
+- `val_match_rate_proxy` is the fraction of queries classified as foreground,
+  **not** matching accuracy, recall, precision, or AP. It can improve by producing
+  more false positives; use validation loss only as a training diagnostic until
+  proper detection evaluation is added.
+- Classification gives the no-object class equal weight. Canonical DETR
+  downweights it (commonly 0.1); changing this alters the baseline objective.
+- Box losses are averaged per image, not normalized by total target boxes as
+  in canonical DETR. Crowded images and sparse images have different weighting.
+- This simplified model uses positional information from the ViT backbone,
+  not canonical DETR's per-layer query/key positional injection or auxiliary
+  decoder losses. It is not a faithful reproduction of the reference DETR recipe.
+- No DINO loading or distillation changes were made here; the existing teacher
+  path needs a separate integration review before use.
+
+---
+
 Short answer: **yes, using DETR on that Kaggle COCO‑subset is totally workable**, and **yes, your ViT from DINO/JEPA can be reused — but only in specific ways**.
 Let me give you the full, practical breakdown so you can move forward without wasting time.
 

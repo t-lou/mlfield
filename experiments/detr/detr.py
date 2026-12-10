@@ -11,6 +11,7 @@ from components.utils.logger import configure_logger, logger
 from components.vit.teacher_models import create_teacher_model
 from components.vit.vit_encoder import VitEncoder
 from scipy.optimize import linear_sum_assignment
+from torch.utils.checkpoint import checkpoint
 from torch.utils.data import DataLoader
 
 
@@ -78,6 +79,7 @@ class DetrTrainConfig:
 class DetrEncoder(nn.Module):
     def __init__(self, embed_dim=384, num_layers=6, num_heads=6):
         super().__init__()
+        self.gradient_checkpointing = False
         self.layers = nn.ModuleList(
             [
                 nn.TransformerEncoderLayer(
@@ -94,13 +96,18 @@ class DetrEncoder(nn.Module):
 
     def forward(self, x):
         for layer in self.layers:
-            x = layer(x)
+            x = (
+                checkpoint(layer, x, use_reentrant=False)
+                if self.gradient_checkpointing and self.training and torch.is_grad_enabled()
+                else layer(x)
+            )
         return x
 
 
 class DetrDecoder(nn.Module):
     def __init__(self, embed_dim=384, num_queries=100, num_layers=6, num_heads=6):
         super().__init__()
+        self.gradient_checkpointing = False
         self.query_embed = nn.Embedding(num_queries, embed_dim)
 
         self.layers = nn.ModuleList(
@@ -119,11 +126,15 @@ class DetrDecoder(nn.Module):
 
     def forward(self, memory):
         B = memory.shape[0]
-        queries = self.query_embed.weight.unsqueeze(0).repeat(B, 1, 1)
+        queries = self.query_embed.weight.unsqueeze(0).expand(B, -1, -1)
 
         x = queries
         for layer in self.layers:
-            x = layer(x, memory)
+            x = (
+                checkpoint(layer, x, memory, use_reentrant=False)
+                if self.gradient_checkpointing and self.training and torch.is_grad_enabled()
+                else layer(x, memory)
+            )
         return x
 
 
@@ -199,8 +210,16 @@ def generalized_box_iou_loss(pred_boxes, tgt_boxes):
     """
     GIoU loss = 1 - GIoU
     """
-    giou = generalized_box_iou(box_cxcywh_to_xyxy(pred_boxes), box_cxcywh_to_xyxy(tgt_boxes))
-    return 1.0 - giou.diag().mean()
+    pred, target = box_cxcywh_to_xyxy(pred_boxes), box_cxcywh_to_xyxy(tgt_boxes)
+    intersection = (
+        (torch.minimum(pred[:, 2:], target[:, 2:]) - torch.maximum(pred[:, :2], target[:, :2])).clamp(min=0).prod(-1)
+    )
+    union = box_area(pred) + box_area(target) - intersection
+    enclosing = (
+        (torch.maximum(pred[:, 2:], target[:, 2:]) - torch.minimum(pred[:, :2], target[:, :2])).clamp(min=0).prod(-1)
+    )
+    giou = intersection / union.clamp(min=1e-6) - (enclosing - union) / enclosing.clamp(min=1e-6)
+    return 1.0 - giou.mean()
 
 
 class HungarianMatcher(nn.Module):
@@ -210,6 +229,7 @@ class HungarianMatcher(nn.Module):
         self.bbox_cost = bbox_cost
         self.giou_cost = giou_cost
 
+    @torch.no_grad()
     def forward(self, pred_logits, pred_boxes, targets):
         # Convert to CPU numpy for scipy
         bs, num_queries = pred_logits.shape[:2]
@@ -311,6 +331,7 @@ class DeTr(nn.Module):
         num_classes: int = 80,
         arch: DetrArchConfig = None,
         teacher_model: nn.Module | None = None,
+        gradient_checkpointing: bool = False,
     ):
         """Initialize flexible DETR model.
 
@@ -324,6 +345,7 @@ class DeTr(nn.Module):
             arch = DetrArchConfig(variant=DetrVariant.S)
         self.arch = arch
         self.num_classes = num_classes
+        self.gradient_checkpointing = gradient_checkpointing
 
         # Vision Transformer backbone (without CLS token for DETR)
         self.backbone = VitEncoder(
@@ -349,6 +371,8 @@ class DeTr(nn.Module):
             num_layers=arch.num_layers,
             num_heads=arch.num_heads,
         )
+        self.encoder.gradient_checkpointing = gradient_checkpointing
+        self.decoder.gradient_checkpointing = gradient_checkpointing
 
         # Prediction head: classifies and regresses bounding boxes
         self.head = DetrHead(
@@ -387,7 +411,11 @@ class DeTr(nn.Module):
             outputs: Detection predictions (class logits and bounding boxes)
             distill_loss: Distillation loss (0 if teacher not available)
         """
-        feats = self.backbone.forward_detr(imgs)  # (B, C, H, W)
+        feats = (
+            checkpoint(self.backbone.forward_detr, imgs, use_reentrant=False)
+            if self.gradient_checkpointing and self.training and torch.is_grad_enabled()
+            else self.backbone.forward_detr(imgs)
+        )  # (B, C, H, W)
         B, C, H, W = feats.shape
         feats_seq = feats.flatten(2).transpose(1, 2)  # (B, HW, C)
 
@@ -431,14 +459,11 @@ def _evaluate_validation_proxy(
     model, val_loader, criterion, device, distill_weight, image_size, amp_enabled, amp_dtype
 ):
     model.eval()
-    running_loss = 0.0
-    running_detection_loss = 0.0
-    running_distill_loss = 0.0
-    running_matched = 0
+    totals = torch.zeros(4, device=device)
     running_total_preds = 0
 
     for images, targets, _ in val_loader:
-        images = images.to(device)
+        images = images.to(device, non_blocking=True)
         targets = [
             {
                 "boxes": _abs_xywh_to_norm_cxcywh(t["boxes"].to(device), image_size),
@@ -454,16 +479,17 @@ def _evaluate_validation_proxy(
         detection_loss = criterion(predictions, targets)["loss"]
         loss = detection_loss + distill_weight * distill_loss
 
-        running_loss += float(loss.item())
-        running_detection_loss += float(detection_loss.item())
-        running_distill_loss += float(distill_loss.item())
+        totals[:3] += torch.stack((loss.detach(), detection_loss.detach(), distill_loss.detach()))
 
         pred_labels = predictions["pred_logits"].argmax(-1)
         num_classes = predictions["pred_logits"].shape[-1] - 1
-        running_matched += int((pred_labels != num_classes).sum().item())
+        totals[3] += (pred_labels != num_classes).sum()
         running_total_preds += pred_labels.numel()
 
-    n_batches = max(len(val_loader), 1)
+    if len(val_loader) == 0:
+        raise RuntimeError("Validation loader produced no batches")
+    running_loss, running_detection_loss, running_distill_loss, running_matched = totals.tolist()
+    n_batches = len(val_loader)
     val_loss = running_loss / n_batches
     val_detection_loss = running_detection_loss / n_batches
     val_distill_loss = running_distill_loss / n_batches
@@ -525,24 +551,37 @@ def _create_detection_loaders(data_root, batch_size, num_workers, seed, image_si
     return DataLoader(train_dataset, **train_loader_kwargs), DataLoader(val_dataset, **val_loader_kwargs)
 
 
-def _restore_training_state(model, optimizer, scaler, save_dir, start_epoch, device):
+def _restore_training_state(model, optimizer, scaler, save_dir, start_epoch, device, scheduler=None):
     if start_epoch <= 0:
         return
 
     checkpoint_path = Path(save_dir) / f"epoch_{start_epoch:03d}.pth"
-    assert checkpoint_path.exists(), f"Checkpoint for start_epoch={start_epoch} not found: {checkpoint_path}"
+    if not checkpoint_path.is_file():
+        raise FileNotFoundError(f"Checkpoint for start_epoch={start_epoch} not found: {checkpoint_path}")
     checkpoint = torch.load(str(checkpoint_path), map_location=device)
-    model.load_state_dict(checkpoint["model_state_dict"], strict=False)
+    model.load_state_dict(checkpoint["model_state_dict"], strict=True)
     if "optimizer_state_dict" in checkpoint:
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
     else:
         logger.warning("Checkpoint has no optimizer_state_dict - resuming with fresh optimizer state")
     if "scaler_state_dict" in checkpoint:
         scaler.load_state_dict(checkpoint["scaler_state_dict"])
+    if scheduler is not None:
+        if "scheduler_state_dict" in checkpoint:
+            scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
+            if start_epoch >= scheduler.T_max:
+                raise ValueError(
+                    f"Saved cosine schedule ended at epoch {scheduler.T_max}; "
+                    "resuming beyond its horizon requires a new training schedule"
+                )
+        else:
+            logger.warning("Checkpoint has no scheduler state; continuing cosine decay from the restored learning rate")
+            scheduler.last_epoch = start_epoch
+            scheduler._last_lr = [group["lr"] for group in optimizer.param_groups]
     logger.info(f"Resuming training from epoch {start_epoch} using checkpoint: {checkpoint_path}")
 
 
-def train(
+def train(  # noqa: C901
     data_root: str = "./data/kaggle/coco/coco2017/",
     variant: str = "s",
     teacher_model_name: str = "none",
@@ -557,6 +596,8 @@ def train(
     num_workers: int | None = None,
     seed: int = 42,
     use_amp: bool = True,
+    image_size: int = 640,
+    gradient_checkpointing: bool = False,
 ):
     """Train flexible DETR with optional knowledge distillation.
 
@@ -581,9 +622,13 @@ def train(
         seed: Random seed for model init and data shuffling
         use_amp: Enable automatic mixed precision. Only takes effect on CUDA; on
             CPU/MPS training runs in full precision regardless.
+        image_size: Square input resolution, divisible by the backbone patch size (16).
+        gradient_checkpointing: Recompute transformer activations in backward to reduce memory.
     """
 
     torch.manual_seed(seed)
+    if epochs < 1 or start_epoch < 0 or batch_size < 1:
+        raise ValueError("epochs and batch_size must be positive; start_epoch must be non-negative")
 
     # Map variant string to DetrVariant enum
     variant_map = {
@@ -596,7 +641,8 @@ def train(
         raise ValueError(f"Invalid variant '{variant}'. Choices: {list(variant_map.keys())}")
     detr_variant = variant_map[variant.lower()]
 
-    image_size = 640
+    if image_size < 16 or image_size % 16:
+        raise ValueError("image_size must be a positive multiple of 16")
     num_classes = 80
     weight_decay = 1e-4
     device = get_device()
@@ -621,6 +667,7 @@ def train(
         num_classes=num_classes,
         arch=arch,
         teacher_model=teacher_model,
+        gradient_checkpointing=gradient_checkpointing,
     ).to(device)
 
     matcher = HungarianMatcher()
@@ -634,24 +681,22 @@ def train(
         logger.info(f"Training DETR-{variant} with {teacher_model.model_name} teacher")
         logger.info("  Benefit: Faster convergence, better generalization")
 
-    _restore_training_state(model, optimizer, scaler, save_dir, start_epoch, device)
-
-    # last_epoch=-1 means "start of schedule"; on resume we advance it to start_epoch - 1
-    # so the cosine schedule continues from where it left off instead of restarting.
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=epochs, last_epoch=(start_epoch - 1 if start_epoch > 0 else -1)
-    )
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=start_epoch + epochs)
+    _restore_training_state(model, optimizer, scaler, save_dir, start_epoch, device, scheduler)
+    if start_epoch + epochs > scheduler.T_max:
+        raise ValueError(
+            f"Requested end epoch {start_epoch + epochs} exceeds the saved cosine horizon {scheduler.T_max}; "
+            "use the remaining epoch count rather than restarting the schedule"
+        )
 
     for epoch_rel in range(epochs):
         epoch = start_epoch + epoch_rel
 
         model.train()
-        running_loss = 0.0
-        running_detection_loss = 0.0
-        running_distill_loss = 0.0
+        totals = torch.zeros(3, device=device)
 
         for images, targets, _ in train_loader:
-            images = images.to(device)
+            images = images.to(device, non_blocking=True)
             targets = [
                 {
                     "boxes": _abs_xywh_to_norm_cxcywh(t["boxes"].to(device), image_size),
@@ -674,14 +719,12 @@ def train(
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
-            running_loss += float(loss.item())
-            running_detection_loss += float(detection_loss.item())
-            running_distill_loss += float(distill_loss.item())
+            totals += torch.stack((loss.detach(), detection_loss.detach(), distill_loss.detach()))
 
+        if len(train_loader) == 0:
+            raise RuntimeError("Training loader produced no batches")
         scheduler.step()
-        train_loss = running_loss / max(len(train_loader), 1)
-        train_detection_loss = running_detection_loss / max(len(train_loader), 1)
-        train_distill_loss = running_distill_loss / max(len(train_loader), 1)
+        train_loss, train_detection_loss, train_distill_loss = (totals / len(train_loader)).tolist()
         val_loss, val_match_rate, val_detection_loss, val_distill_loss = _evaluate_validation_proxy(
             model, val_loader, criterion, device, distill_weight, image_size, amp_enabled, amp_dtype
         )
@@ -694,17 +737,20 @@ def train(
         )
 
         checkpoint_path = Path(save_dir) / f"epoch_{epoch + 1:03d}.pth"
+        temporary_path = checkpoint_path.with_name(checkpoint_path.name + ".tmp")
         torch.save(
             {
                 "epoch": epoch + 1,
                 "model_state_dict": model.state_dict(),
                 "optimizer_state_dict": optimizer.state_dict(),
                 "scaler_state_dict": scaler.state_dict(),
+                "scheduler_state_dict": scheduler.state_dict(),
                 "train_loss": train_loss,
                 "val_loss": val_loss,
             },
-            checkpoint_path,
+            temporary_path,
         )
+        temporary_path.replace(checkpoint_path)
 
 
 def main():
@@ -741,6 +787,12 @@ def main():
     parser.add_argument("--epochs", type=int, default=100, help="Number of training epochs")
     parser.add_argument("--start-epoch", type=int, default=0, help="Starting epoch for training (useful for resuming)")
     parser.add_argument("--batch-size", type=int, default=32, help="Batch size (adjust for GPU memory)")
+    parser.add_argument("--image-size", type=int, default=640, help="Square input resolution, divisible by 16")
+    parser.add_argument(
+        "--gradient-checkpointing",
+        action="store_true",
+        help="Reduce activation memory by recomputing backbone/transformer layers during backward",
+    )
     parser.add_argument("--learning-rate", type=float, default=1e-3, help="Initial learning rate")
     parser.add_argument(
         "--save-dir", type=str, default="detr_checkpoints", help="Directory to save checkpoints and logs"
@@ -768,6 +820,8 @@ def main():
         save_dir=args.save_dir,
         distill_weight=args.distill_weight,
         num_workers=args.num_workers,
+        image_size=args.image_size,
+        gradient_checkpointing=args.gradient_checkpointing,
     )
 
 
