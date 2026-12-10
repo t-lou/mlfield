@@ -13,6 +13,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from components.dataset.image_only_dataset import ImageOnlyDataset
+from components.utils.device import get_device
 from components.vit.deit import deit_base, deit_small, deit_tiny
 from components.vit.teacher_models import IMAGENET_MEAN, IMAGENET_STD, create_teacher_model
 from torch.utils.data import DataLoader, DistributedSampler
@@ -76,13 +77,7 @@ def _init_distributed() -> tuple[bool, int, int, torch.device]:
         world_size = dist.get_world_size()
     else:
         rank, world_size = 0, 1
-    if torch.cuda.is_available():
-        device = torch.device("cuda", rank if distributed else 0)
-        torch.cuda.set_device(device)
-    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-        device = torch.device("mps")
-    else:
-        device = torch.device("cpu")
+    device = get_device()
     return distributed, rank, world_size, device
 
 
