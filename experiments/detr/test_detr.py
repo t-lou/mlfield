@@ -2,11 +2,15 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from components.vit.dino_defs import DINOConfig
+from components.vit.dino_model import DINOModel
 from experiments.detr.detr import (
     DeTr,
     HungarianMatcher,
     SetCriterion,
     _abs_xywh_to_norm_cxcywh,
+    _evaluate_validation_proxy,
+    _load_teacher_model,
     _restore_training_state,
     box_cxcywh_to_xyxy,
     generalized_box_iou,
@@ -125,3 +129,133 @@ def test_baseline_training_saves_scheduler_and_resumes_without_teacher(tmp_path)
     assert resumed["scheduler_state_dict"]["last_epoch"] == 2
     assert resumed["optimizer_state_dict"]["param_groups"][0]["lr"] == pytest.approx(0)
     assert not list(tmp_path.glob("*.tmp"))
+
+
+class _SpatialTeacher(torch.nn.Module):
+    feature_dim = 24
+    input_size = 48
+    model_name = "test-teacher"
+
+    def __init__(self):
+        super().__init__()
+        self.encoder = torch.nn.Conv2d(3, self.feature_dim, 1)
+        self.calls = 0
+
+    def extract_features(self, images):
+        self.calls += 1
+        assert not torch.is_grad_enabled()
+        return self.encoder(torch.nn.functional.adaptive_avg_pool2d(images, (3, 3))), self.feature_dim, 16
+
+
+@pytest.mark.parametrize("checkpointing", [False, True])
+def test_teacher_distillation_aligns_features_and_preserves_detection_outputs(checkpointing):
+    teacher = _SpatialTeacher()
+    model = DeTr(num_classes=2, teacher_model=teacher, gradient_checkpointing=checkpointing).train()
+    assert not teacher.training
+    assert not any(p.requires_grad for p in teacher.parameters())
+    assert not set(map(id, teacher.parameters())) & set(map(id, model.parameters()))
+    assert not any(key.startswith("teacher_model.") for key in model.state_dict())
+    images = torch.randn(2, 3, 32, 32)
+    out, loss = model(images)
+    assert loss.dtype == torch.float32 and torch.isfinite(loss) and loss > 0
+    loss.backward()
+    assert model.teacher_adapter.weight.grad.abs().sum() > 0
+    assert model.backbone.patch_embed.proj.weight.grad.abs().sum() > 0
+    assert all(p.grad is None for p in teacher.parameters())
+    model.eval()
+    out, _ = model(images)
+    calls = teacher.calls
+    skipped, zero_loss = model(images, with_teacher=False)
+    assert teacher.calls == calls and zero_loss == 0
+    for key in out:
+        torch.testing.assert_close(skipped[key], out[key])
+    detector = DeTr(num_classes=2).eval()
+    detector.load_state_dict({k: v for k, v in model.state_dict().items() if not k.startswith("teacher_adapter.")})
+    detected, _ = detector(images)
+    for key in detected:
+        torch.testing.assert_close(detected[key], out[key])
+
+
+@pytest.mark.parametrize(
+    ("name", "norm"), [("dino", "denormalize"), ("dino-v1", "none"), ("dino-v2", "none"), ("mae", "none")]
+)
+def test_teacher_factory_uses_dataset_normalization_and_explicit_options(name, norm):
+    with patch("experiments.detr.detr.create_teacher_model", return_value=_SpatialTeacher()) as factory:
+        teacher = _load_teacher_model(name, "weights.pth", "small", "cpu", input_size=32, random_init=True)
+    assert teacher is not None
+    assert factory.call_args.kwargs == {
+        "teacher_name": name,
+        "checkpoint_path": "weights.pth",
+        "variant": "small",
+        "input_norm": norm,
+        "input_size": 32,
+        "random_init": True,
+    }
+    with (
+        patch("experiments.detr.detr.create_teacher_model", return_value=None),
+        pytest.raises(RuntimeError, match="Could not create"),
+    ):
+        _load_teacher_model(name, None, "auto", "cpu")
+
+
+def test_detr_with_inhouse_dino_checkpoint_and_teacher_free_validation(tmp_path):
+    config = DINOConfig(
+        embed_dim=192, depth=1, num_heads=3, teacher_base_res=32, out_dim=4, hidden_dim=8, bottleneck_dim=4
+    )
+    checkpoint_path = tmp_path / "teacher.pth"
+    torch.save({"teacher": DINOModel(config).state_dict()}, checkpoint_path)
+    teacher = _load_teacher_model("dino", str(checkpoint_path), "auto", "cpu")
+    model = DeTr(num_classes=2, teacher_model=teacher).train()
+    images = torch.randn(1, 3, 32, 32)
+    _, loss = model(images)
+    loss.backward()
+    assert torch.isfinite(loss) and model.teacher_adapter.weight.grad is not None
+    targets = [{"boxes": torch.tensor([[8.0, 8, 8, 8]]), "labels": torch.tensor([0])}]
+    with patch.object(teacher, "extract_features", side_effect=AssertionError("Teacher must be skipped")):
+        result = _evaluate_validation_proxy(
+            model,
+            [(images, targets, [0])],
+            SetCriterion(2, HungarianMatcher()),
+            torch.device("cpu"),
+            0.1,
+            32,
+            False,
+            torch.float16,
+            eval_with_teacher=False,
+        )
+    assert result[3] == 0
+    assert model.training and not teacher.encoder.training
+
+
+def test_teacher_training_saves_only_detector_weights_and_resumes(tmp_path):
+    images = torch.randn(1, 3, 32, 32)
+    targets = [{"boxes": torch.tensor([[8.0, 8, 8, 8]]), "labels": torch.tensor([0])}]
+    loader = [(images, targets, [0])]
+    with (
+        patch("experiments.detr.detr.get_device", return_value=torch.device("cpu")),
+        patch("experiments.detr.detr._create_detection_loaders", return_value=(loader, loader)),
+        patch("experiments.detr.detr.create_teacher_model", side_effect=lambda **kwargs: _SpatialTeacher()),
+    ):
+        train(
+            epochs=2,
+            batch_size=1,
+            image_size=32,
+            save_dir=str(tmp_path),
+            use_amp=False,
+            teacher_model_name="dino-v2",
+            teacher_input_size=28,
+        )
+        state = torch.load(tmp_path / "epoch_001.pth", weights_only=True)
+        assert "teacher_adapter.weight" in state["model_state_dict"]
+        assert not any(k.startswith("teacher_model.") for k in state["model_state_dict"])
+        assert state["teacher_name"] == "dino-v2" and state["teacher_input_norm"] == "none"
+        train(
+            epochs=1,
+            start_epoch=1,
+            batch_size=1,
+            image_size=32,
+            save_dir=str(tmp_path),
+            use_amp=False,
+            teacher_model_name="dino-v2",
+            teacher_input_size=28,
+        )

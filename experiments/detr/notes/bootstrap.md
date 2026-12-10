@@ -57,8 +57,70 @@ Use a measured batch size rather than assuming the default batch of 32 fits.
 - This simplified model uses positional information from the ViT backbone,
   not canonical DETR's per-layer query/key positional injection or auxiliary
   decoder losses. It is not a faithful reproduction of the reference DETR recipe.
-- No DINO loading or distillation changes were made here; the existing teacher
-  path needs a separate integration review before use.
+
+## Optional teacher distillation
+
+From the project root:
+
+```bash
+# In-house DINO EMA teacher, architecture inferred from the checkpoint.
+python -m experiments.detr.detr --teacher dino \
+  --teacher-checkpoint /path/to/epoch_099.pth --batch-size 2
+
+# Official DINOv1 ViT-S/16.
+python -m experiments.detr.detr --teacher dino-v1 --teacher-variant small \
+  --batch-size 2
+
+# Official DINOv2 ViT-S/14; a smaller teacher input reduces its runtime cost.
+python -m experiments.detr.detr --teacher dino-v2 --teacher-variant small \
+  --teacher-input-size 224 --batch-size 2 --gradient-checkpointing
+```
+
+`--teacher none` remains the default and preserves baseline behavior. MAE and
+I-JEPA also use the shared teacher interface. Teachers supervise **backbone patch
+features**, not detection queries/logits, and do not replace the DETR backbone.
+A trainable 1x1 student adapter maps DETR channels into the teacher's feature
+dimension. Frozen teacher features are bilinearly resampled to the student's
+native patch grid and layer-normalized per spatial token (no affine parameters).
+The loss is MSE between adapter output and these targets; total training loss is
+detection loss plus `--distill-weight` (default 0.1) times this MSE. Different
+teacher dimensions and patch sizes are supported. This does not guarantee an AP
+improvement; compare identical runs against the no-teacher baseline.
+
+Official `--teacher-variant` options are `small`/`base` for v1, plus
+`large`/`giant` for v2. `auto` selects small for official models and infers
+architecture for in-house checkpoints. Default teacher input sizes are the
+in-house checkpoint's base resolution, 224 for v1, and 518 for v2.
+`--teacher-input-size` overrides the resolution; official v1/v2 require multiples
+of 16/14 respectively. Teachers are frozen, remain in eval mode even during
+detector training, and move with the detector's device.
+
+The detection dataset already supplies ImageNet-normalized images. Default
+teacher preprocessing reverses normalization for in-house DINO (trained on
+`[0,1]` RGB), and passes tensors unchanged for official DINO, MAE and I-JEPA.
+`--teacher-input-norm none|imagenet|denormalize` overrides this: unchanged,
+apply ImageNet normalization, or undo ImageNet normalization, respectively.
+
+Official models download and execute the trusted upstream Torch Hub repositories
+`facebookresearch/dino:main` and `facebookresearch/dinov2:main`, then load their
+published pretrained weights. `--teacher-checkpoint` can instead supply strictly
+matching **raw official backbone weights**. In-house DINO accepts its session
+checkpoint; missing/incompatible weights raise an error, with no silent fallback.
+`--teacher-random-init` explicitly enables a random-teacher control.
+
+By default validation also computes the teacher MSE. `--no-eval-teacher`
+skips this work: validation loss then contains only the detection loss and the
+reported distillation loss is zero. For model inference, call
+`model(images, with_teacher=False)`.
+
+Teacher weights are excluded from detector checkpoints and optimizer parameters;
+only the student adapter is saved. Resume a distilled run with the same teacher
+source, weights, preprocessing and architecture. Teacher settings and distillation
+weight are saved as metadata but do not automatically reconstruct the teacher.
+To load a distilled detector into `DeTr(..., teacher_model=None)` for inference,
+omit only the `teacher_adapter.*` entries and load the remaining state strictly;
+the adapter does not affect detection predictions. Old baseline checkpoints
+remain unchanged; old broken teacher checkpoints are not migrated.
 
 ---
 

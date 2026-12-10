@@ -5,10 +5,11 @@ from pathlib import Path
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset, Mode
 from components.utils.device import get_device, resolve_num_workers
 from components.utils.logger import configure_logger, logger
-from components.vit.teacher_models import create_teacher_model
+from components.vit.teacher_models import TeacherModel, create_teacher_model
 from components.vit.vit_encoder import VitEncoder
 from scipy.optimize import linear_sum_assignment
 from torch.utils.checkpoint import checkpoint
@@ -330,7 +331,7 @@ class DeTr(nn.Module):
         self,
         num_classes: int = 80,
         arch: DetrArchConfig = None,
-        teacher_model: nn.Module | None = None,
+        teacher_model: TeacherModel | None = None,
         gradient_checkpointing: bool = False,
     ):
         """Initialize flexible DETR model.
@@ -380,14 +381,16 @@ class DeTr(nn.Module):
             embed_dim=arch.embed_dim,
         )
 
-        self.teacher_model = teacher_model
-        if self.teacher_model is not None:
-            self.teacher_model.eval()
-            for p in self.teacher_model.parameters():
+        # Keep the frozen teacher out of detector checkpoints and optimizer parameters.
+        object.__setattr__(self, "teacher_model", teacher_model)
+        if teacher_model is not None:
+            teacher_model.eval()
+            for p in teacher_model.parameters():
                 p.requires_grad = False
+            self.teacher_adapter = nn.Conv2d(arch.embed_dim, teacher_model.feature_dim, kernel_size=1)
 
     @classmethod
-    def from_variant(cls, variant: DetrVariant, num_classes: int = 80, teacher_model: nn.Module | None = None):
+    def from_variant(cls, variant: DetrVariant, num_classes: int = 80, teacher_model: TeacherModel | None = None):
         """Create DETR model from a predefined variant.
 
         Args:
@@ -401,11 +404,24 @@ class DeTr(nn.Module):
         arch = DetrArchConfig(variant=variant)
         return cls(num_classes=num_classes, arch=arch, teacher_model=teacher_model)
 
-    def forward(self, imgs):
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if self.teacher_model is not None:
+            self.teacher_model.eval()
+        return self
+
+    def _apply(self, fn, recurse=True):
+        super()._apply(fn, recurse=recurse)
+        if self.teacher_model is not None:
+            self.teacher_model.to(next(self.backbone.parameters()).device)
+        return self
+
+    def forward(self, imgs, with_teacher: bool = True):
         """Forward pass with optional teacher distillation.
 
         Args:
             imgs: Input images (B, 3, H, W)
+            with_teacher: False skips distillation, e.g. for teacher-free inference.
 
         Returns:
             outputs: Detection predictions (class logits and bounding boxes)
@@ -424,10 +440,19 @@ class DeTr(nn.Module):
         out = self.head(hs)
 
         distill_loss = feats.new_zeros(())
-        if self.teacher_model is not None:
+        if self.teacher_model is not None and with_teacher:
             with torch.no_grad():
-                teacher_feats = self.teacher_model.forward_detr(imgs)
-            distill_loss = nn.functional.mse_loss(feats, teacher_feats)
+                teacher_feats, _, _ = self.teacher_model.extract_features(imgs)
+                if teacher_feats.ndim != 4 or teacher_feats.shape[:2] != (B, self.teacher_model.feature_dim):
+                    raise ValueError("Teacher must return spatial features shaped (batch, feature_dim, height, width)")
+                teacher_feats = teacher_feats.float()
+                if teacher_feats.shape[-2:] != (H, W):
+                    teacher_feats = F.interpolate(teacher_feats, size=(H, W), mode="bilinear", align_corners=False)
+                teacher_target = F.layer_norm(teacher_feats.permute(0, 2, 3, 1), (teacher_feats.shape[1],)).permute(
+                    0, 3, 1, 2
+                )
+            student_features = self.teacher_adapter(feats).float()
+            distill_loss = F.mse_loss(student_features, teacher_target)
 
         return out, distill_loss
 
@@ -456,7 +481,15 @@ def _abs_xywh_to_norm_cxcywh(boxes: torch.Tensor, image_size: int) -> torch.Tens
 
 @torch.no_grad()
 def _evaluate_validation_proxy(
-    model, val_loader, criterion, device, distill_weight, image_size, amp_enabled, amp_dtype
+    model,
+    val_loader,
+    criterion,
+    device,
+    distill_weight,
+    image_size,
+    amp_enabled,
+    amp_dtype,
+    eval_with_teacher=True,
 ):
     model.eval()
     totals = torch.zeros(4, device=device)
@@ -473,7 +506,7 @@ def _evaluate_validation_proxy(
         ]
 
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
-            predictions, distill_loss = model(images)
+            predictions, distill_loss = model(images, with_teacher=eval_with_teacher)
         predictions = {k: v.float() for k, v in predictions.items()}
         distill_loss = distill_loss.float()
         detection_loss = criterion(predictions, targets)["loss"]
@@ -499,19 +532,21 @@ def _evaluate_validation_proxy(
     return val_loss, val_match_rate, val_detection_loss, val_distill_loss
 
 
-def _load_teacher_model(teacher_model_name, teacher_checkpoint_path, teacher_variant, device):
+def _load_teacher_model(teacher_model_name, teacher_checkpoint_path, teacher_variant, device, **teacher_kwargs):
     if teacher_model_name.lower() == "none":
         return None
 
     logger.info(f"Creating {teacher_model_name} teacher model...")
+    if teacher_kwargs.get("input_norm") is None:
+        teacher_kwargs["input_norm"] = "denormalize" if teacher_model_name.lower() == "dino" else "none"
     teacher_model = create_teacher_model(
         teacher_name=teacher_model_name,
         checkpoint_path=teacher_checkpoint_path,
         variant=teacher_variant,
+        **teacher_kwargs,
     )
     if teacher_model is None:
-        logger.warning(f"Failed to load {teacher_model_name} teacher, training without distillation")
-        return None
+        raise RuntimeError(f"Could not create the {teacher_model_name} teacher")
 
     teacher_model = teacher_model.to(device)
     logger.info(f"✓ {teacher_model.model_name} teacher loaded")
@@ -586,7 +621,7 @@ def train(  # noqa: C901
     variant: str = "s",
     teacher_model_name: str = "none",
     teacher_checkpoint_path: str | None = None,
-    teacher_variant: str = "base",
+    teacher_variant: str = "auto",
     epochs: int = 100,
     start_epoch: int = 0,
     batch_size: int = 32,
@@ -598,6 +633,10 @@ def train(  # noqa: C901
     use_amp: bool = True,
     image_size: int = 640,
     gradient_checkpointing: bool = False,
+    teacher_input_size: int | None = None,
+    teacher_input_norm: str | None = None,
+    teacher_random_init: bool = False,
+    eval_with_teacher: bool = True,
 ):
     """Train flexible DETR with optional knowledge distillation.
 
@@ -609,9 +648,9 @@ def train(  # noqa: C901
     Args:
         data_root: Root directory for COCO dataset
         variant: DETR variant to train ('s', 'm', 'l', 'xl')
-        teacher_model_name: Teacher model to use ('none', 'mae', 'dino', 'ijepa')
+        teacher_model_name: 'none', 'mae', 'dino' (in-house), 'dino-v1'/'dino-v2' (official), or 'ijepa'
         teacher_checkpoint_path: Path to teacher checkpoint (if None, uses default)
-        teacher_variant: Variant of teacher model to use (e.g., 'imagenet', 'small', 'base')
+        teacher_variant: In-house 'auto' infers architecture; official 'auto' selects small.
         epochs: Number of training epochs
         start_epoch: Starting epoch for training (useful for resuming)
         batch_size: Batch size (32-64 for 30GB GPU, 4-8 for 4GB testing)
@@ -624,11 +663,21 @@ def train(  # noqa: C901
             CPU/MPS training runs in full precision regardless.
         image_size: Square input resolution, divisible by the backbone patch size (16).
         gradient_checkpointing: Recompute transformer activations in backward to reduce memory.
+        teacher_input_size: Override teacher resolution (default: its training resolution).
+        teacher_input_norm: 'none' passes dataset-normalized inputs unchanged, 'denormalize'
+            restores [0, 1], 'imagenet' normalizes [0, 1]. Default restores [0, 1] for in-house DINO,
+            and passes ImageNet-normalized inputs unchanged for other teachers.
+        teacher_random_init: Explicit random-teacher control experiment.
+        eval_with_teacher: Compute distillation loss during validation (False skips the teacher).
     """
 
     torch.manual_seed(seed)
     if epochs < 1 or start_epoch < 0 or batch_size < 1:
         raise ValueError("epochs and batch_size must be positive; start_epoch must be non-negative")
+    if not 0 <= distill_weight < float("inf"):
+        raise ValueError("distill_weight must be finite and non-negative")
+    if teacher_input_size is not None and teacher_input_size < 1:
+        raise ValueError("teacher_input_size must be positive")
 
     # Map variant string to DetrVariant enum
     variant_map = {
@@ -658,7 +707,16 @@ def train(  # noqa: C901
 
     Path(save_dir).mkdir(parents=True, exist_ok=True)
 
-    teacher_model = _load_teacher_model(teacher_model_name, teacher_checkpoint_path, teacher_variant, device)
+    teacher_model = _load_teacher_model(
+        teacher_model_name,
+        teacher_checkpoint_path,
+        teacher_variant,
+        device,
+        input_size=teacher_input_size,
+        input_norm=teacher_input_norm,
+        random_init=teacher_random_init,
+        use_amp=use_amp,
+    )
     train_loader, val_loader = _create_detection_loaders(data_root, batch_size, num_workers, seed, image_size)
 
     # Create model with flexible architecture
@@ -679,7 +737,7 @@ def train(  # noqa: C901
         logger.info(f"Training DETR-{variant} (no teacher) - baseline")
     else:
         logger.info(f"Training DETR-{variant} with {teacher_model.model_name} teacher")
-        logger.info("  Benefit: Faster convergence, better generalization")
+        logger.info("  Distillation enabled; compare against the no-teacher baseline to measure its benefit")
 
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=start_epoch + epochs)
     _restore_training_state(model, optimizer, scaler, save_dir, start_epoch, device, scheduler)
@@ -726,7 +784,15 @@ def train(  # noqa: C901
         scheduler.step()
         train_loss, train_detection_loss, train_distill_loss = (totals / len(train_loader)).tolist()
         val_loss, val_match_rate, val_detection_loss, val_distill_loss = _evaluate_validation_proxy(
-            model, val_loader, criterion, device, distill_weight, image_size, amp_enabled, amp_dtype
+            model,
+            val_loader,
+            criterion,
+            device,
+            distill_weight,
+            image_size,
+            amp_enabled,
+            amp_dtype,
+            eval_with_teacher=eval_with_teacher,
         )
 
         logger.info(
@@ -747,6 +813,14 @@ def train(  # noqa: C901
                 "scheduler_state_dict": scheduler.state_dict(),
                 "train_loss": train_loss,
                 "val_loss": val_loss,
+                "teacher_name": teacher_model_name,
+                "teacher_variant": teacher_variant,
+                "teacher_checkpoint": teacher_checkpoint_path,
+                "teacher_input_size": teacher_model.input_size if teacher_model is not None else None,
+                "teacher_input_norm": teacher_input_norm
+                or ("denormalize" if teacher_model_name.lower() == "dino" else "none"),
+                "teacher_random_init": teacher_random_init,
+                "distill_weight": distill_weight,
             },
             temporary_path,
         )
@@ -769,21 +843,29 @@ def main():
         "--teacher",
         type=str,
         default="none",
-        choices=["none", "mae", "dino", "ijepa"],
-        help="Teacher model for knowledge distillation (default: none for baseline training)",
+        choices=["none", "mae", "dino", "dino-v1", "dino-v2", "ijepa"],
+        help="Teacher: dino = in-house checkpoint; dino-v1/dino-v2 = official pretrained backbone",
     )
     parser.add_argument(
         "--teacher-checkpoint",
         type=str,
         default=None,
-        help="Path to teacher checkpoint (auto-detect if not specified)",
+        help="In-house checkpoint (auto-detected if omitted), or official raw weights (download if omitted)",
     )
     parser.add_argument(
         "--teacher-variant",
         type=str,
-        default="base",
-        help="Variant of teacher model (e.g., 'imagenet', 'small', 'base')",
+        default="auto",
+        help="In-house: auto infers architecture. Official: small (default), base; v2 also large, giant",
     )
+    parser.add_argument("--teacher-input-size", type=int, help="Override teacher training resolution")
+    parser.add_argument(
+        "--teacher-input-norm",
+        choices=("none", "imagenet", "denormalize"),
+        help="Default: undo dataset normalization for in-house DINO; leave it unchanged for other teachers",
+    )
+    parser.add_argument("--teacher-random-init", action="store_true", help="Use random teacher weights as a control")
+    parser.add_argument("--no-eval-teacher", action="store_true", help="Skip teacher computation during validation")
     parser.add_argument("--epochs", type=int, default=100, help="Number of training epochs")
     parser.add_argument("--start-epoch", type=int, default=0, help="Starting epoch for training (useful for resuming)")
     parser.add_argument("--batch-size", type=int, default=32, help="Batch size (adjust for GPU memory)")
@@ -822,6 +904,10 @@ def main():
         num_workers=args.num_workers,
         image_size=args.image_size,
         gradient_checkpointing=args.gradient_checkpointing,
+        teacher_input_size=args.teacher_input_size,
+        teacher_input_norm=args.teacher_input_norm,
+        teacher_random_init=args.teacher_random_init,
+        eval_with_teacher=not args.no_eval_teacher,
     )
 
 
