@@ -143,7 +143,12 @@ def _apply_op(name: str, level: float, image: torch.Tensor, boxes, fill: float):
 
     if name == "Identity":
         return image, boxes
-    # ---- geometric (maximum ranges as in torchvision's RandAugment)
+    if name in _GEOMETRIC_OPS:
+        return _apply_geometric_op(name, level, image, boxes, fill, height, width, sign)
+    return _apply_photometric_op(name, level, image, boxes, sign)
+
+
+def _apply_geometric_op(name: str, level: float, image: torch.Tensor, boxes, fill, height, width, sign):
     if name == "ShearX":
         return _affine(image, boxes, fill, shear=(math.degrees(math.atan(sign * 0.3 * level)), 0.0), center=[0, 0])
     if name == "ShearY":
@@ -154,7 +159,10 @@ def _apply_op(name: str, level: float, image: torch.Tensor, boxes, fill: float):
         return _affine(image, boxes, fill, translate=(0, sign * level * 0.45 * height))
     if name == "Rotate":
         return _affine(image, boxes, fill, angle=sign * 30.0 * level)
-    # ---- photometric
+    raise ValueError(f"Unknown geometric op {name!r}, choices: {_GEOMETRIC_OPS}")
+
+
+def _apply_photometric_op(name: str, level: float, image: torch.Tensor, boxes, sign):
     if name == "Brightness":
         return TF.adjust_brightness(image, 1.0 + sign * 0.9 * level), boxes
     if name == "Color":
@@ -499,10 +507,7 @@ class MixUp(_BatchMixBase):
         perm = torch.randperm(images.shape[0], device=images.device)
         # in-place on one float copy (a uint8 batch of 32x640^2 would otherwise need three float temporaries)
         mixed = images.float().mul_(lam).add_(images[perm], alpha=1.0 - lam)
-        if images.dtype == torch.uint8:
-            mixed = mixed.round_().clamp_(0, 255).to(torch.uint8)
-        else:
-            mixed = mixed.to(images.dtype)
+        mixed = mixed.round_().clamp_(0, 255).to(torch.uint8) if images.dtype == torch.uint8 else mixed.to(images.dtype)
 
         if self.task == "classification":
             soft = self._soft(targets)

@@ -7,7 +7,16 @@ import pytest
 import torch
 
 from components.augmentation import cnn_augmentations as A
-from components.augmentation.cnn_augmentations import *
+from components.augmentation.cnn_augmentations import (
+    AugMix,
+    BatchMix,
+    BatchMixCollate,
+    CutMix,
+    MixUp,
+    RandAugment,
+    RandomErasing,
+    SampleCompose,
+)
 
 
 def img(h=160, w=200, seed=0):

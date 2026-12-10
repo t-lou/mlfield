@@ -516,12 +516,15 @@ class YOLOv8(nn.Module):
             student_features = self.backbone.teacher_adapter(p4[:num_images]).float()
 
             # Per-token loss maps (B, H, W)
-            loss_map = 0.0
-            if self.distill_loss_type in ("mse", "cosine_mse"):
-                loss_map = loss_map + (student_features - teacher_target).pow(2).mean(dim=1)
-            if self.distill_loss_type in ("cosine", "cosine_mse"):
-                loss_map = loss_map + 1.0 - F.cosine_similarity(student_features, teacher_target, dim=1, eps=1e-6)
-            if not isinstance(loss_map, torch.Tensor):
+            if self.distill_loss_type == "mse":
+                loss_map = (student_features - teacher_target).pow(2).mean(dim=1)
+            elif self.distill_loss_type == "cosine":
+                loss_map = 1.0 - F.cosine_similarity(student_features, teacher_target, dim=1, eps=1e-6)
+            elif self.distill_loss_type == "cosine_mse":
+                mse_loss = (student_features - teacher_target).pow(2).mean(dim=1)
+                cosine_loss = 1.0 - F.cosine_similarity(student_features, teacher_target, dim=1, eps=1e-6)
+                loss_map = mse_loss + cosine_loss
+            else:
                 raise ValueError(
                     f"distill_loss_type must be 'mse', 'cosine' or 'cosine_mse', got {self.distill_loss_type!r}"
                 )

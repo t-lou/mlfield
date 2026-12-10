@@ -71,6 +71,18 @@ def test_official_teacher_features_are_frozen_spatial_tokens(name, patch, expect
     torch.testing.assert_close(backbone.last_input, image)
 
 
+@pytest.mark.parametrize("loss_type", ["mse", "cosine", "cosine_mse"])
+def test_yolo_distillation_loss_modes_return_finite_losses(loss_type):
+    with patch_hub(_OfficialBackbone()):
+        teacher = create_teacher_model("dino-v1", input_size=32)
+    model = YOLOv8(num_classes=1, teacher_model=teacher)
+    model.distill_loss_type = loss_type
+
+    _, distill_loss = model(torch.randn(2, 3, 32, 32))
+
+    assert torch.isfinite(distill_loss)
+
+
 def patch_hub(backbone):
     return patch("torch.hub.load", return_value=backbone)
 
