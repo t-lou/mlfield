@@ -400,3 +400,136 @@ Rank	Experiment
 The surprising thing I've seen repeatedly is that#1 and #2 often give larger gains than #3-#5 combined for datasets below ~1M images.
 
 Your observation that "improving augmentation seems more helpful" is actually quite aligned with the recent literature. Many representation-transfer methods improve representation quality, but small CNN bottlenecks are often optimization, regularization, and data-efficiency bottlenecks rather than lack-of-semantic-supervision bottlenecks.
+
+
+Actually, this is the first thing I'd try before any DINO→CNN feature distillation.
+
+Your idea:
+
+labelled data
+    ↓
+strong detector (DETR / DINO-DETR / RT-DETR / GroundingDINO)
+    ↓
+pseudo-label unlabeled images
+    ↓
+train small CNN detector on
+(labelled + pseudo-labelled)
+
+
+is not only reasonable, it's arguably the dominant recipe that has actually worked in object detection.
+
+The reason is simple:
+
+distillation transfers representations indirectly
+pseudo-labeling transfers supervision directly
+
+Small CNNs usually benefit more from:
+
+more training targets
+
+
+than from
+
+better hidden features
+
+Research that supports this
+1. Unbiased Teacher (ICLR 2021)
+
+One of the classic semi-supervised object detection papers.
+
+The key idea is:
+
+teacher detector generates pseudo boxes on unlabeled images
+student learns from them
+teacher is EMA of student
+
+The paper reports substantial improvements over supervised baselines, especially in low-label regimes. It specifically states improvements of around 10 mAP over supervised baselines when only tiny fractions of COCO labels are available.
+
+Conceptually:
+
+teacher detector
+    ↓
+pseudo-labels
+    ↓
+student detector
+
+2. Soft Teacher (ICCV 2021)
+
+This became one of the most influential follow-ups.
+
+Instead of treating pseudo labels as hard truth:
+
+confidence scores are used as weights
+unreliable boxes are filtered
+
+The paper reports improvements across 1%, 5%, 10%, and full-data COCO settings, and even improves detectors trained on the full labeled COCO set by leveraging additional unlabeled images.
+
+This is very close to your proposed workflow.
+
+3. Unbiased Teacher v2 (ECCV 2022)
+
+Extends the approach to:
+
+anchor-free detectors
+stronger box regression handling
+uncertainty-aware pseudo-label selection
+
+The paper explicitly focuses on improving pseudo-label quality for object detection and reports favorable improvements across VOC and COCO benchmarks.
+
+Why this may work better for your case
+
+Suppose you have:
+
+10k labeled images
+100k unlabeled images
+
+
+Option A:
+
+DINO feature distillation
+
+
+The CNN still sees:
+
+10k supervision targets
+
+
+Option B:
+
+strong detector
+→ pseudo-label 100k images
+
+
+Now the CNN effectively sees:
+
+110k supervision targets
+
+
+even if some are noisy.
+
+For small CNNs, increasing effective dataset size often dominates representation transfer.
+
+My practical recommendation
+
+If I had to spend one month of research time, I'd rank:
+
+Train the strongest detector you can afford
+
+GroundingDINO
+RT-DETR
+DINO-DETR
+modern YOLO
+
+Generate pseudo labels on unlabeled data
+
+Keep only high-confidence boxes
+
+precision matters more than recall
+
+Train your small CNN detector from scratch on mixed data
+
+Optional: iterate once more with the improved CNN as teacher
+
+This is much lower risk than trying to force a CNN to imitate DINO features.
+
+In fact, given your earlier observation that feature distillation gave little improvement, I'd say pseudo-labeling is probably the highest-probability path to "less labeled data required" among all the ideas we've discussed. The object detection literature has a much stronger track record for semi-supervised pseudo-labeling than for ViT→CNN feature transfer.
