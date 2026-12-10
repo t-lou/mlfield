@@ -11,8 +11,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 import torch
+from components.cnn.yolo import YOLOArchConfig, YOLOv8, YOLOVariant, _reshape_yolo_prediction, decode_predictions
 from components.utils.logger import configure_logger, logger
-from experiments.image_mae.yolo import YOLOArchConfig, YOLOv8, YOLOVariant, _reshape_yolo_prediction, decode_predictions
 from PIL import Image
 
 

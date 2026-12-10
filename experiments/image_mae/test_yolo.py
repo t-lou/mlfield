@@ -6,6 +6,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import torch
+from components.cnn.yolo import YOLOv8 as SharedYOLOv8
 from components.vit.dino_defs import DINOConfig
 from components.vit.dino_model import DINOModel
 from components.vit.teacher_models import IMAGENET_MEAN, IMAGENET_STD, create_teacher_model
@@ -26,6 +27,12 @@ from experiments.image_mae.yolo import (
 from experiments.image_mae.yolo_inference import YOLOInference, inference_and_draw
 from PIL import Image
 from torchvision.transforms import v2
+
+
+def test_training_and_inference_use_shared_cnn_detector():
+    assert YOLOv8 is SharedYOLOv8
+    inference = YOLOInference(device="cpu", num_classes=3)
+    assert type(inference.model) is SharedYOLOv8
 
 
 class _OfficialBackbone(torch.nn.Module):
