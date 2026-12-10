@@ -73,8 +73,7 @@ Teacher extraction returns spatial feature maps. The teacher remains frozen and 
 Set the standard PyTorch distributed environment variables and launch with `torchrun`:
 
 ```bash
-/Users/tlou/.venv314/bin/python -m torch.distributed.run --nproc_per_node=4 \
-  -m experiments.unlabeled_distillation.distill \
+python -m experiments.unlabeled_distillation.distill \
   --config experiments/unlabeled_distillation/config.example.json \
   --data /path/to/images
 ```
