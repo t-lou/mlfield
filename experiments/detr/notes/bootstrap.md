@@ -124,6 +124,66 @@ remain unchanged; old broken teacher checkpoints are not migrated.
 
 ---
 
+## Separate DETR with frozen DINO as its backbone
+
+`detr_dino.py` is a separate experiment. It directly imports the existing DETR
+encoder, decoder, head, loss, dataset loaders, validation and resume helpers from
+`detr.py`, without reorganizing those components or changing that implementation.
+
+```bash
+# Official DINOv2 is the frozen feature extractor, not a distillation teacher.
+python -m experiments.detr.detr_dino --backbone dino-v2 \
+  --backbone-variant small --backbone-input-size 224 \
+  --variant s --batch-size 2 --gradient-checkpointing \
+  --data-root /path/to/coco --save-dir detr_dino_checkpoints
+
+# Official DINOv1 ViT-S/16.
+python -m experiments.detr.detr_dino --backbone dino-v1 \
+  --backbone-variant small --batch-size 2
+
+# In-house DINO EMA backbone.
+python -m experiments.detr.detr_dino --backbone dino \
+  --backbone-checkpoint /path/to/epoch_099.pth --batch-size 2
+```
+
+Frozen DINO **replaces** the ViT backbone of the original detector. A trainable
+1x1 projection converts its patch features into the selected DETR embedding
+dimension, followed by the existing trainable encoder/decoder/head. Only detection
+loss is optimized, with no teacher matching or distillation loss. DINO stays in
+eval/no-grad mode; its parameters are excluded from the optimizer. Activation
+checkpointing applies only to trainable DETR layers.
+
+`--variant` controls the DETR layers independently of `--backbone-variant`.
+The latter accepts small/base for official v1 and small/base/large/giant for v2;
+auto selects small for official models or infers in-house architecture.
+Official loading uses the existing Torch Hub component. An optional
+`--backbone-checkpoint` supplies raw official weights or an in-house session
+checkpoint. Default normalization restores `[0,1]` inputs for in-house DINO and
+preserves the dataset's ImageNet-normalized inputs for official DINO.
+
+`--image-size` (default 640) controls dataset resizing and target normalization.
+`--backbone-input-size` independently controls DINO's resize: defaults are 224
+for v1, 518 for v2, or the in-house checkpoint resolution. Official resolutions
+must be divisible by 16/14 respectively. DETR processes DINO's **native patch
+grid**: at 224px this is 14x14 for v1 or 16x16 for v2. Features are not enlarged
+back to the dataset's resolution. Smaller backbone inputs reduce computation
+but may remove small-object detail.
+
+Unlike distillation, frozen DINO is **required at inference**. The shared model
+output contract is `(prediction_dict, zero_distillation_loss)`; accepting
+`with_teacher=False` for validation compatibility does not skip the backbone.
+Reconstruct `FrozenDinoDetr` with the same DINO weights/settings, load
+`checkpoint["model_state_dict"]` strictly, then call `model.eval()` and
+`model(images)` under no-grad. The checkpoint contains projection/DETR weights
+and frozen-source metadata, not a copy of DINO weights. Keep the source weights
+available and unchanged. Resume verifies source and preprocessing metadata;
+`--epochs` is the remaining/additional count within the saved cosine horizon.
+
+The original baseline's loss and foreground-rate proxy limitations still apply;
+this experiment is not a canonical DETR reproduction or an AP evaluation.
+
+---
+
 Short answer: **yes, using DETR on that Kaggle COCO‑subset is totally workable**, and **yes, your ViT from DINO/JEPA can be reused — but only in specific ways**.
 Let me give you the full, practical breakdown so you can move forward without wasting time.
 

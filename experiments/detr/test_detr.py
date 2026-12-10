@@ -17,6 +17,8 @@ from experiments.detr.detr import (
     generalized_box_iou_loss,
     train,
 )
+from experiments.detr.detr_dino import FrozenDinoDetr
+from experiments.detr.detr_dino import main as frozen_dino_main
 
 
 def test_paired_giou_preserves_loss_and_gradients_without_pairwise_matrix():
@@ -210,6 +212,11 @@ def test_detr_with_inhouse_dino_checkpoint_and_teacher_free_validation(tmp_path)
     _, loss = model(images)
     loss.backward()
     assert torch.isfinite(loss) and model.teacher_adapter.weight.grad is not None
+    frozen = FrozenDinoDetr(teacher, num_classes=2)
+    predictions, _ = frozen(images)
+    predictions["pred_logits"].square().mean().backward()
+    assert frozen.input_projection.weight.grad is not None
+    assert all(parameter.grad is None for parameter in teacher.parameters())
     targets = [{"boxes": torch.tensor([[8.0, 8, 8, 8]]), "labels": torch.tensor([0])}]
     with patch.object(teacher, "extract_features", side_effect=AssertionError("Teacher must be skipped")):
         result = _evaluate_validation_proxy(
@@ -259,3 +266,78 @@ def test_teacher_training_saves_only_detector_weights_and_resumes(tmp_path):
             teacher_model_name="dino-v2",
             teacher_input_size=28,
         )
+
+
+@pytest.mark.parametrize("checkpointing", [False, True])
+def test_frozen_dino_replaces_backbone_and_trains_only_detector(checkpointing):
+    backbone = _SpatialTeacher()
+    before = {key: value.clone() for key, value in backbone.state_dict().items()}
+    model = FrozenDinoDetr(backbone, num_classes=2, gradient_checkpointing=checkpointing).train()
+    assert not backbone.training
+    assert all(not parameter.requires_grad for parameter in backbone.parameters())
+    assert not set(map(id, backbone.parameters())) & set(map(id, model.parameters()))
+    assert not any(key.startswith("backbone.") for key in model.state_dict())
+    images = torch.randn(2, 3, 32, 32)
+    out, loss = model(images)
+    assert loss == 0 and backbone.calls == 1
+    assert out["pred_logits"].shape == (2, 50, 3)
+    assert out["pred_boxes"].shape == (2, 50, 4)
+    targets = [{"boxes": torch.tensor([[0.5, 0.5, 0.2, 0.2]]), "labels": torch.tensor([0])}] * 2
+    detection_loss = SetCriterion(2, HungarianMatcher())(out, targets)["loss"]
+    detection_loss.backward()
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    optimizer.step()
+    assert model.input_projection.weight.grad.abs().sum() > 0
+    assert model.encoder.layers[0].linear1.weight.grad.abs().sum() > 0
+    assert model.decoder.query_embed.weight.grad.abs().sum() > 0
+    assert model.head.class_head.weight.grad.abs().sum() > 0
+    for key, value in backbone.state_dict().items():
+        torch.testing.assert_close(value, before[key])
+    assert all(parameter.grad is None for parameter in backbone.parameters())
+    model.eval()
+    _, zero = model(images, with_teacher=False)
+    assert zero == 0 and backbone.calls == 2  # DINO is still required at inference.
+    reloaded = FrozenDinoDetr(backbone, num_classes=2).eval()
+    reloaded.load_state_dict(model.state_dict(), strict=True)
+    with torch.no_grad():
+        expected, _ = model(images)
+        actual, _ = reloaded(images)
+    for key in expected:
+        torch.testing.assert_close(expected[key], actual[key])
+
+
+def test_frozen_dino_script_saves_and_resumes_detector_without_refactoring(tmp_path, monkeypatch):
+    images = torch.randn(1, 3, 32, 32)
+    targets = [{"boxes": torch.tensor([[8.0, 8, 8, 8]]), "labels": torch.tensor([0])}]
+    loader = [(images, targets, [0])]
+    common = [
+        "detr_dino",
+        "--save-dir",
+        str(tmp_path),
+        "--image-size",
+        "32",
+        "--backbone",
+        "dino-v2",
+        "--backbone-input-size",
+        "28",
+        "--disable-amp",
+    ]
+    with (
+        patch("experiments.detr.detr_dino.get_device", return_value=torch.device("cpu")),
+        patch("experiments.detr.detr_dino._create_detection_loaders", return_value=(loader, loader)),
+        patch("experiments.detr.detr_dino._load_teacher_model", side_effect=lambda *args, **kwargs: _SpatialTeacher()),
+    ):
+        monkeypatch.setattr("sys.argv", common + ["--epochs", "2"])
+        frozen_dino_main()
+        saved = torch.load(tmp_path / "epoch_001.pth", weights_only=True)
+        assert "input_projection.weight" in saved["model_state_dict"]
+        assert not any(key.startswith("backbone.") for key in saved["model_state_dict"])
+        assert saved["frozen_dino_settings"]["backbone"] == "dino-v2"
+        monkeypatch.setattr("sys.argv", common + ["--epochs", "1", "--start-epoch", "1"])
+        frozen_dino_main()
+        monkeypatch.setattr("sys.argv", common + ["--epochs", "1", "--start-epoch", "1", "--backbone", "dino-v1"])
+        with pytest.raises(ValueError, match="same frozen DINO source"):
+            frozen_dino_main()
+    resumed = torch.load(tmp_path / "epoch_002.pth", weights_only=True)
+    assert resumed["scheduler_state_dict"]["last_epoch"] == 2
+    assert not list(tmp_path.glob("*.tmp"))
