@@ -1,6 +1,6 @@
 """DETR with a frozen DINO backbone, rather than a separate distillation teacher.
 
-Run from the project root; see notes/bootstrap.md for examples.
+Run from the project root and use ``--help`` to see the available options.
 """
 
 from __future__ import annotations
@@ -12,13 +12,9 @@ import torch
 import torch.nn as nn
 from components.utils.device import get_device
 from components.utils.logger import configure_logger, logger
+from components.vit.detr import DetrArchConfig, DetrDecoder, DetrEncoder, DetrHead, DetrVariant
 from components.vit.teacher_models import TeacherModel
 from experiments.detr.detr import (
-    DetrArchConfig,
-    DetrDecoder,
-    DetrEncoder,
-    DetrHead,
-    DetrVariant,
     HungarianMatcher,
     SetCriterion,
     _abs_xywh_to_norm_cxcywh,

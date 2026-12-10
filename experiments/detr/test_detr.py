@@ -2,10 +2,16 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from components.vit.detr import DetrDecoder as SharedDetrDecoder
+from components.vit.detr import DetrEncoder as SharedDetrEncoder
+from components.vit.detr import DetrHead as SharedDetrHead
 from components.vit.dino_defs import DINOConfig
 from components.vit.dino_model import DINOModel
 from experiments.detr.detr import (
     DeTr,
+    DetrDecoder,
+    DetrEncoder,
+    DetrHead,
     HungarianMatcher,
     SetCriterion,
     _abs_xywh_to_norm_cxcywh,
@@ -19,6 +25,16 @@ from experiments.detr.detr import (
 )
 from experiments.detr.detr_dino import FrozenDinoDetr
 from experiments.detr.detr_dino import main as frozen_dino_main
+
+
+def test_detr_architecture_components_are_shared_with_frozen_dino_experiment():
+    assert DetrEncoder is SharedDetrEncoder
+    assert DetrDecoder is SharedDetrDecoder
+    assert DetrHead is SharedDetrHead
+    model = FrozenDinoDetr(_SpatialTeacher(), num_classes=2)
+    assert type(model.encoder) is SharedDetrEncoder
+    assert type(model.decoder) is SharedDetrDecoder
+    assert type(model.head) is SharedDetrHead
 
 
 def test_paired_giou_preserves_loss_and_gradients_without_pairwise_matrix():
