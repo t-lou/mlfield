@@ -1,8 +1,23 @@
 import torch
+from components.cnn.yolo import ConvBlock as SharedConvBlock
 from experiments.unlabeled_distillation.distill_yolo import (
+    ConvBlock,
     YOLOLikeBackbone,
     YOLORepresentationLoss,
+    _load_student_state_dict,
 )
+
+
+def test_yolo_distillation_reuses_shared_conv_block_and_loads_old_checkpoint_keys():
+    assert ConvBlock is SharedConvBlock
+    model = YOLOLikeBackbone("N", teacher_dim=32)
+    original_state = model.state_dict()
+    old_state = {key.replace(".bn.", ".norm."): value.clone() for key, value in original_state.items()}
+
+    reloaded = YOLOLikeBackbone("N", teacher_dim=32)
+    _load_student_state_dict(reloaded, old_state)
+    for key, value in original_state.items():
+        torch.testing.assert_close(reloaded.state_dict()[key], value)
 
 
 def test_yolo_like_backbone_outputs_p3_p4_p5():

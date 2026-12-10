@@ -11,13 +11,11 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+from components.cnn.yolo import ConvBlock
 from components.dataset.image_only_dataset import ImageOnlyDataset
-from components.vit.teacher_models import create_teacher_model
+from components.vit.teacher_models import IMAGENET_MEAN, IMAGENET_STD, create_teacher_model
 from torch.utils.data import DataLoader, DistributedSampler
 from torchvision import transforms
-
-IMAGENET_MEAN = (0.485, 0.456, 0.406)
-IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
 @dataclass
@@ -50,24 +48,6 @@ class YOLODistillationConfig:
             raise ValueError("amp must be 'bf16', 'fp16', or 'off'")
         if self.weights is None:
             self.weights = {"p3": 0.5, "p4": 1.0, "p5": 0.5, "global": 0.5}
-
-
-class ConvBlock(nn.Module):
-    def __init__(self, in_channels: int, out_channels: int, stride: int = 1):
-        super().__init__()
-        self.conv = nn.Conv2d(
-            in_channels,
-            out_channels,
-            kernel_size=3,
-            stride=stride,
-            padding=1,
-            bias=False,
-        )
-        self.norm = nn.BatchNorm2d(out_channels)
-        self.act = nn.SiLU(inplace=True)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.act(self.norm(self.conv(x)))
 
 
 class ResidualBlock(nn.Module):
@@ -123,6 +103,17 @@ class YOLOLikeBackbone(nn.Module):
         p4 = self.stage4(p3)
         p5 = self.stage5(p4)
         return p3, p4, p5
+
+
+def _load_student_state_dict(student: nn.Module, state_dict: dict[str, torch.Tensor]) -> None:
+    """Load checkpoints saved before the shared ConvBlock used the ``bn`` attribute name."""
+    migrated = {}
+    for key, value in state_dict.items():
+        migrated_key = key.replace(".norm.", ".bn.")
+        if migrated_key in migrated:
+            raise ValueError(f"Checkpoint contains duplicate student weights for {migrated_key}")
+        migrated[migrated_key] = value
+    student.load_state_dict(migrated)
 
 
 class YOLORepresentationLoss(nn.Module):
@@ -256,7 +247,7 @@ def train(cfg: YOLODistillationConfig):  # noqa: C901
     start_epoch = 0
     if cfg.resume:
         ckpt = torch.load(cfg.resume, map_location=device, weights_only=False)
-        student.load_state_dict(ckpt["student"])
+        _load_student_state_dict(student, ckpt["student"])
         optimizer.load_state_dict(ckpt["optimizer"])
         if scaler is not None and ckpt.get("scaler"):
             scaler.load_state_dict(ckpt["scaler"])
