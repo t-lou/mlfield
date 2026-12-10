@@ -2,9 +2,19 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from components.vit.detr import (
+    DeTr as SharedDeTr,
+)
 from components.vit.detr import DetrDecoder as SharedDetrDecoder
 from components.vit.detr import DetrEncoder as SharedDetrEncoder
 from components.vit.detr import DetrHead as SharedDetrHead
+from components.vit.detr import (
+    HungarianMatcher,
+    SetCriterion,
+    box_cxcywh_to_xyxy,
+    generalized_box_iou,
+    generalized_box_iou_loss,
+)
 from components.vit.dino_defs import DINOConfig
 from components.vit.dino_model import DINOModel
 from experiments.detr.detr import (
@@ -12,15 +22,10 @@ from experiments.detr.detr import (
     DetrDecoder,
     DetrEncoder,
     DetrHead,
-    HungarianMatcher,
-    SetCriterion,
     _abs_xywh_to_norm_cxcywh,
     _evaluate_validation_proxy,
     _load_teacher_model,
     _restore_training_state,
-    box_cxcywh_to_xyxy,
-    generalized_box_iou,
-    generalized_box_iou_loss,
     train,
 )
 from experiments.detr.detr_dino import FrozenDinoDetr
@@ -28,6 +33,7 @@ from experiments.detr.detr_dino import main as frozen_dino_main
 
 
 def test_detr_architecture_components_are_shared_with_frozen_dino_experiment():
+    assert DeTr is SharedDeTr
     assert DetrEncoder is SharedDetrEncoder
     assert DetrDecoder is SharedDetrDecoder
     assert DetrHead is SharedDetrHead
@@ -44,7 +50,7 @@ def test_paired_giou_preserves_loss_and_gradients_without_pairwise_matrix():
     target[0] = 0
     expected = 1 - generalized_box_iou(box_cxcywh_to_xyxy(pred), box_cxcywh_to_xyxy(target)).diag().mean()
     expected_gradient = torch.autograd.grad(expected, pred)[0]
-    with patch("experiments.detr.detr.generalized_box_iou", side_effect=AssertionError("pairwise allocation")):
+    with patch("components.vit.detr.generalized_box_iou", side_effect=AssertionError("pairwise allocation")):
         actual = generalized_box_iou_loss(pred, target)
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(torch.autograd.grad(actual, pred)[0], expected_gradient)
@@ -61,7 +67,7 @@ def test_matching_disables_autograd_but_detection_loss_backpropagates():
         assert not torch.is_grad_enabled()
         return original_cdist(*args, **kwargs)
 
-    with patch("experiments.detr.detr.torch.cdist", side_effect=cdist):
+    with patch("components.vit.detr.torch.cdist", side_effect=cdist):
         indices = matcher(logits, boxes, targets)
     assert indices[0][0].tolist() == [0, 1]
     assert indices[0][1].tolist() == [1, 0]

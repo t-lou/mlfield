@@ -12,11 +12,17 @@ import torch
 import torch.nn as nn
 from components.utils.device import get_device
 from components.utils.logger import configure_logger, logger
-from components.vit.detr import DetrArchConfig, DetrDecoder, DetrEncoder, DetrHead, DetrVariant
-from components.vit.teacher_models import TeacherModel
-from experiments.detr.detr import (
+from components.vit.detr import (
+    DetrArchConfig,
+    DetrDecoder,
+    DetrEncoder,
+    DetrHead,
+    DetrVariant,
     HungarianMatcher,
     SetCriterion,
+)
+from components.vit.teacher_models import TeacherModel
+from experiments.detr.detr import (
     _abs_xywh_to_norm_cxcywh,
     _create_detection_loaders,
     _evaluate_validation_proxy,
