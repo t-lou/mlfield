@@ -66,7 +66,7 @@ class DeTrAdapter(DETRAdapter):
     def forward(self, images: Tensor, masks: Tensor | None = None) -> DETROutput:
         d = self.detr
         if masks is not None and not self._warned_mask and masks.any():
-            warnings.warn("DeTr ignores padding masks; padded regions are processed as image content.")
+            warnings.warn("DeTr ignores padding masks; padded regions are processed as image content.", stacklevel=2)
             self._warned_mask = True
         if d.gradient_checkpointing and d.training and torch.is_grad_enabled():
             feats = checkpoint(d.backbone.forward_detr, images, use_reentrant=False)

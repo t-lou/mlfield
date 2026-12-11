@@ -23,8 +23,8 @@ class PseudoLabels:
 
     def to_targets(self, src_metas: list[ViewMeta], dst_metas: list[ViewMeta]) -> list[Target]:
         return [
-            {"boxes": transfer_boxes(b, s, d), "labels": l}
-            for b, l, s, d in zip(self.boxes, self.labels, src_metas, dst_metas)
+            {"boxes": transfer_boxes(boxes, src, dst), "labels": labels}
+            for boxes, labels, src, dst in zip(self.boxes, self.labels, src_metas, dst_metas)
         ]
 
     @property

@@ -18,12 +18,15 @@ IMAGENET_STD = (0.229, 0.224, 0.225)
 def color_jitter(img: Tensor, b: float = 0.4, c: float = 0.4, s: float = 0.4, p: float = 0.8) -> Tensor:
     if random.random() > p:
         return img
-    r = lambda: random.random() * 2 - 1
-    img = img * (1 + r() * b)
+
+    def random_factor() -> float:
+        return random.random() * 2 - 1
+
+    img = img * (1 + random_factor() * b)
     m = img.mean()
-    img = (img - m) * (1 + r() * c) + m
+    img = (img - m) * (1 + random_factor() * c) + m
     g = img.mean(0, keepdim=True)
-    img = (img - g) * (1 + r() * s) + g
+    img = (img - g) * (1 + random_factor() * s) + g
     return img.clamp(0, 1)
 
 

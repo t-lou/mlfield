@@ -51,6 +51,9 @@ class SemiDETRTrainer:
         prog = (it - c.warmup_iters) / max(c.total_iters - c.warmup_iters, 1)
         return c.lr * (0.5 * (1 + math.cos(math.pi * prog)) * 0.99 + 0.01)
 
+    def _autocast(self):
+        return torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.cfg.amp)
+
     # ------------------------------------------------------------------ checkpoints
     def save(self, name: str | None = None) -> str:
         path = os.path.join(self.cfg.output_dir, name or f"iter_{self.it:07d}.pt")
@@ -72,6 +75,34 @@ class SemiDETRTrainer:
         self.model.teacher_ready = ck["teacher_ready"]
         self.it = ck["it"]
 
+    def _train_step(self, lab, unl, stage) -> tuple[dict[str, torch.Tensor], dict[str, float], torch.Tensor]:
+        m = self.model
+        self.opt.zero_grad(set_to_none=True)
+        if self.cfg.split_backward:
+            with self._autocast():
+                losses = m.supervised_losses(lab)
+            loss = sum(losses.values())
+            loss.backward()
+            loss = loss.detach()
+            stats = {}
+            if unl is not None:
+                with self._autocast():
+                    u_losses, stats = m.unsupervised_losses(unl, stage)
+                u_loss = sum(u_losses.values())
+                u_loss.backward()
+                losses.update(u_losses)
+                loss = loss + u_loss.detach()
+        else:
+            with self._autocast():
+                losses, stats = m(lab, unl, stage)
+            loss = sum(losses.values())
+            loss.backward()
+        torch.nn.utils.clip_grad_norm_(m.student.parameters(), self.cfg.grad_clip)
+        self.opt.step()
+        if stage != Stage.BURN_IN:
+            m.update_teacher()
+        return losses, stats, loss
+
     # ------------------------------------------------------------------ loop
     def train(self) -> None:
         cfg, m = self.cfg, self.model
@@ -88,32 +119,7 @@ class SemiDETRTrainer:
             lab = next(self.lab_it).to(self.device)
             unl = next(self.unl_it).to(self.device) if stage != Stage.BURN_IN else None
 
-            ac = lambda: torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=cfg.amp)
-            self.opt.zero_grad(set_to_none=True)
-            if cfg.split_backward:
-                # backward per loss group so the supervised graph is freed before the unlabeled forward
-                with ac():
-                    losses = m.supervised_losses(lab)
-                loss = sum(losses.values())
-                loss.backward()
-                loss = loss.detach()
-                stats = {}
-                if unl is not None:
-                    with ac():
-                        u_losses, stats = m.unsupervised_losses(unl, stage)
-                    u_loss = sum(u_losses.values())
-                    u_loss.backward()
-                    losses.update(u_losses)
-                    loss = loss + u_loss.detach()
-            else:
-                with ac():
-                    losses, stats = m(lab, unl, stage)
-                loss = sum(losses.values())
-                loss.backward()
-            torch.nn.utils.clip_grad_norm_(m.student.parameters(), cfg.grad_clip)
-            self.opt.step()
-            if stage != Stage.BURN_IN:
-                m.update_teacher()
+            losses, stats, loss = self._train_step(lab, unl, stage)
 
             # accumulate on device; only sync at log time
             for k, v in losses.items():

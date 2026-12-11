@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 
 from torch import Tensor, nn
 
@@ -37,6 +37,10 @@ class SemiDETRConfig:
 
     # --- data / loading ---
     num_classes: int = 80
+    data_root: str = "./data/kaggle/coco/coco2017"
+    labeled_split: str = "train"
+    unlabeled_root: str = "./data/unlabeled"
+    image_size: int = 640
     batch_labeled: int = 4
     batch_unlabeled: int = 4
     num_workers: int = 8
@@ -86,7 +90,7 @@ class SemiDETRConfig:
     resume: str | None = None
 
 
-class Stage(str, Enum):
+class Stage(StrEnum):
     BURN_IN = "burn_in"  # supervised only, no teacher
     SEMI_O2M = "semi_o2m"  # + unlabeled: one-to-many assignment on pseudo labels
     SEMI_HYBRID = "semi_hybrid"  # + unlabeled: one-to-one and one-to-many together
