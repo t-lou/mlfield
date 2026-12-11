@@ -12,7 +12,7 @@ import torch
 from components.semi_detr.matching import stage_for_iter
 from components.semi_detr.semi_detr import SemiDETR
 from components.semi_detr.semi_detr_data import InfiniteIterator, build_loader, collate_labeled, collate_unlabeled
-from components.semi_detr.semi_detr_defs import SemiDETRConfig, Stage
+from components.semi_detr.semi_detr_defs import DETRAdapter, SemiDETRConfig, Stage
 from torch.utils.data import Dataset
 
 
@@ -22,16 +22,22 @@ class SemiDETRTrainer:
         model: SemiDETR,
         cfg: SemiDETRConfig,
         labeled_ds: Dataset,  # LabeledDataset
-        unlabeled_ds: Dataset,  # UnlabeledDataset
+        unlabeled_ds: Dataset | None,  # UnlabeledDataset, or None for supervised-only training
         device: str | torch.device | None = None,
-        evaluator: Callable[[torch.nn.Module], dict] | None = None,  # evaluator(model_for_eval) -> metrics
+        evaluator: Callable[[DETRAdapter], dict[str, float]] | None = None,
     ):
         self.cfg = cfg
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.model = model.to(self.device)
         self.evaluator = evaluator
+        if evaluator is not None and cfg.eval_interval <= 0:
+            raise ValueError("eval_interval must be positive")
         self.lab_it = InfiniteIterator(build_loader(labeled_ds, cfg.batch_labeled, cfg, collate_labeled))
-        self.unl_it = InfiniteIterator(build_loader(unlabeled_ds, cfg.batch_unlabeled, cfg, collate_unlabeled))
+        self.unl_it = (
+            InfiniteIterator(build_loader(unlabeled_ds, cfg.batch_unlabeled, cfg, collate_unlabeled))
+            if unlabeled_ds is not None
+            else None
+        )
         if self.device.type == "cuda":
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
@@ -42,6 +48,8 @@ class SemiDETRTrainer:
         os.makedirs(cfg.output_dir, exist_ok=True)
         if cfg.resume:
             self.load(cfg.resume)
+            if self.unl_it is None and self.model.teacher_ready:
+                raise ValueError("Cannot resume a semi-supervised checkpoint in supervised-only mode")
 
     # ------------------------------------------------------------------ schedule
     def _lr(self, it: int) -> float:
@@ -75,7 +83,9 @@ class SemiDETRTrainer:
         self.model.teacher_ready = ck["teacher_ready"]
         self.it = ck["it"]
 
-    def _train_step(self, lab, unl, stage) -> tuple[dict[str, torch.Tensor], dict[str, float], torch.Tensor]:
+    def _train_step(
+        self, lab, unl, stage
+    ) -> tuple[dict[str, torch.Tensor], dict[str, float | torch.Tensor], torch.Tensor]:
         m = self.model
         self.opt.zero_grad(set_to_none=True)
         if self.cfg.split_backward:
@@ -103,21 +113,49 @@ class SemiDETRTrainer:
             m.update_teacher()
         return losses, stats, loss
 
+    @staticmethod
+    def _format_log(acc: dict[str, torch.Tensor | float], n: int, semi_n: int) -> str:
+        msg = " ".join(
+            f"{k}={float(v) / (semi_n if k == 'pseudo_per_img' else n):.4f}"
+            for k, v in acc.items()
+            if k not in ("pseudo_count", "pseudo_confidence_sum")
+        )
+        if semi_n:
+            count = int(acc["pseudo_count"])
+            confidence = f"{float(acc['pseudo_confidence_sum']) / count:.4f}" if count else "n/a"
+            msg += f" pseudo_count={count} pseudo_confidence={confidence}"
+        return msg
+
+    def _evaluate(self) -> None:
+        if self.evaluator is None:
+            return
+        teacher_ready = self.model.teacher_ready
+        net = self.model.teacher if teacher_ready else self.model.student
+        was_training = net.training
+        net.eval()
+        try:
+            with torch.inference_mode():
+                metrics = self.evaluator(net)
+        finally:
+            net.train(was_training)
+        values = " ".join(f"{name}={value:.4f}" for name, value in metrics.items())
+        print(f"[eval @ {self.it} model={'teacher' if teacher_ready else 'student'}] {values}", flush=True)
+
     # ------------------------------------------------------------------ loop
     def train(self) -> None:
         cfg, m = self.cfg, self.model
         m.train()
         acc: dict[str, torch.Tensor | float] = defaultdict(float)
-        n, t0 = 0, time.time()
+        n, semi_n, t0 = 0, 0, time.time()
         while self.it < cfg.total_iters:
-            stage = stage_for_iter(self.it, cfg)
+            stage = stage_for_iter(self.it, cfg) if self.unl_it is not None else Stage.BURN_IN
             if stage != Stage.BURN_IN and not m.teacher_ready:
                 m.init_teacher()
             for g in self.opt.param_groups:
                 g["lr"] = self._lr(self.it)
 
             lab = next(self.lab_it).to(self.device)
-            unl = next(self.unl_it).to(self.device) if stage != Stage.BURN_IN else None
+            unl = next(self.unl_it).to(self.device) if self.unl_it is not None and stage != Stage.BURN_IN else None
 
             losses, stats, loss = self._train_step(lab, unl, stage)
 
@@ -127,21 +165,22 @@ class SemiDETRTrainer:
             acc["loss"] = acc["loss"] + loss.detach()
             for k, v in stats.items():
                 acc[k] = acc[k] + v
+            if unl is not None:
+                semi_n += 1
             n += 1
             self.it += 1
 
-            if self.it % cfg.log_interval == 0:
-                msg = " ".join(f"{k}={float(v) / n:.4f}" for k, v in acc.items())
+            if self.it % cfg.log_interval == 0 or self.it == cfg.total_iters:
+                msg = self._format_log(acc, n, semi_n)
                 print(
                     f"[{self.it}/{cfg.total_iters}] {stage.value} lr={self._lr(self.it):.2e} "
                     f"{n / (time.time() - t0):.2f}it/s {msg}",
                     flush=True,
                 )
                 acc.clear()
-                n, t0 = 0, time.time()
+                n, semi_n, t0 = 0, 0, time.time()
             if self.it % cfg.ckpt_interval == 0:
                 self.save()
-            if self.evaluator and self.it % cfg.eval_interval == 0:
-                net = m.teacher if m.teacher_ready else m.student
-                print(f"[eval @ {self.it}]", self.evaluator(net), flush=True)
+            if self.evaluator and (self.it % cfg.eval_interval == 0 or self.it == cfg.total_iters):
+                self._evaluate()
         self.save("final.pt")

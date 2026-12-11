@@ -1,5 +1,21 @@
-"""Train using COCO-format labeled data and an unlabeled folder of images.
+"""Train using COCO-format data and, optionally, a separate unlabeled image folder.
 
+Without --unlabeled-root, --labeled-ratio 1.0 uses all images for supervised-only
+training. A ratio strictly between 0 and 1 (default 0.1) splits the COCO train split once using
+--split-seed (default 42); the labeled count is rounded down. Keep the annotation
+file and split options unchanged when resuming or comparing runs. For a supervised
+baseline on the same subset, set --burn-in-iters equal to --total-iters.
+With --unlabeled-root, use the whole labeled split and the external folder.
+After burn-in, logs include pseudo-labels per image, their count, and their mean
+teacher confidence (n/a when none pass the threshold). Confidence is not accuracy.
+Evaluate COCO bounding-box mAP on val2017 every --eval-interval iterations and
+at the end; --eval-batch-size controls validation memory. The student is evaluated
+until the EMA teacher is initialized, then the teacher is evaluated.
+Evaluation requires pycocotools and annotations/instances_val2017.json.
+
+python experiments/semi_detr/train.py --data-root ./data/coco --labeled-ratio 1.0
+python experiments/semi_detr/train.py --data-root ./data/coco --labeled-ratio 0.1
+python experiments/semi_detr/train.py --data-root ./data/coco --labeled-ratio 0.1 --burn-in-iters 120000 --total-iters 120000
 python experiments/semi_detr/train.py --data-root ./data/coco --unlabeled-root ./data/unlabeled
 """
 
@@ -21,8 +37,9 @@ from components.semi_detr.semi_detr import SemiDETR
 from components.semi_detr.semi_detr_data import LabeledDataset, UnlabeledDataset
 from components.semi_detr.semi_detr_defs import SemiDETRConfig
 from components.semi_detr.semi_detr_transform import SemiTransform
+from experiments.semi_detr.evaluation import COCOEvaluator
 from experiments.semi_detr.semi_detr_trainer import SemiDETRTrainer
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Subset
 from torchvision.transforms import Compose, Resize, ToTensor
 
 
@@ -66,6 +83,8 @@ def build_labeled_base(cfg: SemiDETRConfig) -> Dataset:
 
 
 def build_unlabeled_base(cfg: SemiDETRConfig) -> Dataset:
+    if not cfg.unlabeled_root:
+        raise ValueError("unlabeled_root must be set for an external unlabeled dataset")
     image_transform = Compose([Resize((cfg.image_size, cfg.image_size)), ToTensor()])
     dataset = ImageOnlyFolderDataset([cfg.unlabeled_root], transform=image_transform)
     if len(dataset) == 0:
@@ -73,15 +92,61 @@ def build_unlabeled_base(cfg: SemiDETRConfig) -> Dataset:
     return dataset
 
 
+class _COCOImageOnlyBase(Dataset):
+    def __init__(self, dataset: COCOLikeDetectionDataset):
+        self.dataset = dataset
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, index):
+        image, _, _ = self.dataset.load_image(index)
+        return image.to(dtype=torch.float32).div_(255)
+
+
+def build_datasets(cfg: SemiDETRConfig) -> tuple[Dataset, Dataset | None]:
+    labeled = _COCOLabeledBase(cfg)
+    if cfg.unlabeled_root:
+        return labeled, build_unlabeled_base(cfg)
+    if not 0 < cfg.labeled_ratio <= 1:
+        raise ValueError("labeled_ratio must be greater than 0 and at most 1")
+    if cfg.labeled_ratio == 1:
+        return labeled, None
+    labeled_count = int(len(labeled) * cfg.labeled_ratio)
+    if labeled_count == 0 or labeled_count == len(labeled):
+        raise ValueError("labeled_ratio must produce non-empty labeled and unlabeled subsets")
+    indices = torch.randperm(len(labeled), generator=torch.Generator().manual_seed(cfg.split_seed)).tolist()
+    return (
+        Subset(labeled, indices[:labeled_count]),
+        Subset(_COCOImageOnlyBase(labeled.dataset), indices[labeled_count:]),
+    )
+
+
+def build_evaluator(cfg: SemiDETRConfig, labeled_base: Dataset) -> COCOEvaluator:
+    base = labeled_base.dataset if isinstance(labeled_base, Subset) else labeled_base
+    if not isinstance(base, _COCOLabeledBase):
+        raise TypeError("Expected a COCO labeled dataset to construct the evaluator")
+    return COCOEvaluator(cfg, base.dataset.category_ids)
+
+
 def parse_args() -> SemiDETRConfig:
-    p = argparse.ArgumentParser(description="Train Semi-DETR using COCO labeled data and an unlabeled image folder.")
+    p = argparse.ArgumentParser(description="Train Semi-DETR using COCO data and optional external unlabeled images.")
+    help_text = {
+        "unlabeled_root": "External unlabeled image folder; omit to split the labeled COCO split.",
+        "labeled_ratio": "Fraction labeled without an external folder; 1.0 is supervised-only (default: 0.1).",
+        "split_seed": "Seed for the fixed COCO split (default: 42).",
+        "burn_in_iters": "Supervised-only iterations before semi-supervised training (default: 30000).",
+        "total_iters": "Total training iterations (default: 120000).",
+        "eval_interval": "Evaluate on COCO val2017 every N iterations and at the end (default: 5000).",
+        "eval_batch_size": "Validation batch size (default: 8).",
+    }
     for f in fields(SemiDETRConfig):
         flag = "--" + f.name.replace("_", "-")
         if f.type == "bool":
             p.add_argument(flag, type=_parse_bool, default=f.default)
         else:
             t = {"int": int, "float": float, "str": str}.get(str(f.type).split(" | ")[0], str)
-            p.add_argument(flag, type=t, default=f.default)
+            p.add_argument(flag, type=t, default=f.default, help=help_text.get(f.name))
     return SemiDETRConfig(**vars(p.parse_args()))
 
 
@@ -98,12 +163,23 @@ def main() -> None:
     if cfg.image_size < 1:
         raise ValueError("image_size must be positive")
     tf = SemiTransform()
+    labeled_base, unlabeled_base = build_datasets(cfg)
+    print(
+        f"Dataset: labeled={len(labeled_base)} unlabeled={len(unlabeled_base) if unlabeled_base is not None else 0} "
+        + (
+            f"external_unlabeled={cfg.unlabeled_root}"
+            if cfg.unlabeled_root
+            else f"labeled_ratio={cfg.labeled_ratio} split_seed={cfg.split_seed}"
+        ),
+        flush=True,
+    )
     model = SemiDETR(build_detr(cfg), cfg)
     trainer = SemiDETRTrainer(
         model,
         cfg,
-        LabeledDataset(build_labeled_base(cfg), tf),
-        UnlabeledDataset(build_unlabeled_base(cfg), tf, two_strong_views=cfg.cqc_enabled),
+        LabeledDataset(labeled_base, tf),
+        UnlabeledDataset(unlabeled_base, tf, two_strong_views=cfg.cqc_enabled) if unlabeled_base is not None else None,
+        evaluator=build_evaluator(cfg, labeled_base),
     )
     trainer.train()
 

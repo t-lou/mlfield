@@ -9,22 +9,28 @@ import json
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+import pytest
 import torch
+from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset
 from components.semi_detr.consistency import cqc_loss
+from components.semi_detr.detr_adapter import DeTrAdapter
 from components.semi_detr.losses import OneToManyLoss
 from components.semi_detr.matching import one_to_many_assign
 from components.semi_detr.pseudo_labels import gmm_low_cost_mask
 from components.semi_detr.semi_detr import SemiDETR
-from components.semi_detr.semi_detr_data import LabeledDataset, UnlabeledDataset
-from components.semi_detr.semi_detr_defs import DETROutput, SemiDETRConfig
+from components.semi_detr.semi_detr_data import LabeledDataset, UnlabeledDataset, build_loader, collate_unlabeled
+from components.semi_detr.semi_detr_defs import DETROutput, SemiDETRConfig, Stage
 from components.semi_detr.semi_detr_transform import SemiTransform
+from components.vit.detr import DeTr
+from experiments.semi_detr.evaluation import COCOEvaluator
 from experiments.semi_detr.semi_detr_trainer import SemiDETRTrainer
 from experiments.semi_detr.smoke_test import C, DummyDETR, FakeBase
-from experiments.semi_detr.train import build_labeled_base, build_unlabeled_base, parse_args
+from experiments.semi_detr.train import build_datasets, build_labeled_base, build_unlabeled_base, main, parse_args
 from PIL import Image
 
 
@@ -137,10 +143,30 @@ def test_plm_trainer_resume_and_cli():
     with patch.object(
         sys,
         "argv",
-        ["train.py", "--detr-variant", "M", "--amp", "false", "--score-thr", "0.5", "--resume", "a.pt"],
+        [
+            "train.py",
+            "--detr-variant",
+            "M",
+            "--amp",
+            "false",
+            "--score-thr",
+            "0.5",
+            "--resume",
+            "a.pt",
+            "--labeled-ratio",
+            "0.2",
+            "--split-seed",
+            "123",
+            "--burn-in-iters",
+            "7",
+            "--total-iters",
+            "7",
+        ],
     ):
         args = parse_args()
     assert args.detr_variant == "M" and args.amp is False and args.score_thr == 0.5 and args.resume == "a.pt"
+    assert args.labeled_ratio == 0.2 and args.split_seed == 123 and args.unlabeled_root is None
+    assert args.burn_in_iters == args.total_iters == 7
 
 
 def test_dataset_builders():
@@ -167,9 +193,309 @@ def test_dataset_builders():
         unlabeled_image = build_unlabeled_base(cfg)[0]
         assert unlabeled_image.shape == (3, 32, 32)
         assert 0 <= unlabeled_image.min() <= unlabeled_image.max() <= 1
+        external_labeled, external_unlabeled = build_datasets(cfg)
+        assert len(external_labeled) == 1 and len(external_unlabeled) == 1
+        torch.testing.assert_close(external_labeled[0][1]["boxes"], target["boxes"])
+        torch.testing.assert_close(external_unlabeled[0], unlabeled_image)
+        cfg.labeled_ratio = 1.0
+        _, external_unlabeled = build_datasets(cfg)
+        assert external_unlabeled is not None and len(external_unlabeled) == 1
+
+
+def test_coco_split_is_disjoint_reproducible_and_image_only(tmp_path):
+    (tmp_path / "train2017").mkdir()
+    (tmp_path / "annotations").mkdir()
+    images = []
+    for i in range(10):
+        name = f"{i}.png"
+        Image.new("RGB", (16, 16), color=(i * 20, 0, 0)).save(tmp_path / "train2017" / name)
+        images.append({"id": i, "file_name": name})
+    annotations = {
+        "images": images,
+        "categories": [{"id": 7, "name": "object"}],
+        "annotations": [{"image_id": i, "category_id": 7, "bbox": [1, 2, 4, 6], "area": 24} for i in range(10)],
+    }
+    (tmp_path / "annotations" / "instances_train2017.json").write_text(json.dumps(annotations), encoding="utf-8")
+    cfg = SemiDETRConfig(data_root=str(tmp_path), image_size=32, labeled_ratio=0.3, split_seed=12)
+    labeled, unlabeled = build_datasets(cfg)
+    again_labeled, again_unlabeled = build_datasets(cfg)
+    assert len(labeled) == 3 and len(unlabeled) == 7
+    assert labeled.indices == again_labeled.indices and unlabeled.indices == again_unlabeled.indices
+    assert set(labeled.indices).isdisjoint(unlabeled.indices)
+    assert set(labeled.indices) | set(unlabeled.indices) == set(range(10))
+    cfg.split_seed = 13
+    other_labeled, _ = build_datasets(cfg)
+    assert labeled.indices != other_labeled.indices
+    assert labeled[0][1]["labels"].tolist() == [0]
+    with patch.object(COCOLikeDetectionDataset, "_format_detr", side_effect=AssertionError("read annotations")):
+        image = unlabeled[0]
+    assert image.shape == (3, 32, 32) and image.dtype == torch.float32
+    assert 0 <= image.min() <= image.max() <= 1
+
+    cfg.labeled_ratio = 1.0
+    all_labeled, no_unlabeled = build_datasets(cfg)
+    assert len(all_labeled) == 10 and no_unlabeled is None
+
+    for ratio in (0, -0.1, 1.1, 0.01):
+        cfg.labeled_ratio = ratio
+        with pytest.raises(ValueError, match="labeled_ratio"):
+            build_datasets(cfg)
+
+
+def test_pseudo_labels_contribute_to_student_losses_and_confidence():
+    torch.manual_seed(4)
+    cfg = SemiDETRConfig(num_classes=C, score_thr=0.0, cqc_enabled=False)
+    model = SemiDETR(DummyDETR(), cfg)
+    model.init_teacher()
+    transform = SemiTransform(flip_p=0)
+    unlabeled = collate_unlabeled([UnlabeledDataset(FakeBase(False), transform, False)[i] for i in range(2)])
+    with torch.no_grad():
+        expected = model.teacher.class_probs(model.teacher(unlabeled.weak.images, unlabeled.weak.masks)).max(-1).values
+
+    losses, stats = model.unsupervised_losses(unlabeled, Stage.SEMI_HYBRID)
+    assert stats["pseudo_count"] == expected.numel()
+    torch.testing.assert_close(stats["pseudo_confidence_sum"], expected.sum())
+    assert stats["pseudo_per_img"] == expected.shape[1]
+    assert losses["unsup_loss_o2m_l1"] > 0 and losses["unsup_o2o_loss_o2o_l1"] > 0
+    sum(losses.values()).backward()
+    assert model.student.box.weight.grad.abs().sum() > 0
+    assert all(p.grad is None for p in model.teacher.parameters())
+
+    model.pl_gen.score_thr = 1.0
+    empty_losses, empty_stats = model.unsupervised_losses(unlabeled, Stage.SEMI_HYBRID)
+    assert empty_stats["pseudo_count"] == 0
+    assert empty_stats["pseudo_confidence_sum"] == 0
+    assert empty_losses["unsup_loss_o2m_l1"] == 0 and empty_losses["unsup_o2o_loss_o2o_l1"] == 0
+
+
+def test_small_dataset_rejects_batch_larger_than_dataset():
+    with pytest.raises(ValueError, match="fewer than batch size"):
+        build_loader(FakeBase(True), 17, SemiDETRConfig(num_workers=0), collate_unlabeled)
+
+
+@pytest.mark.parametrize("split_backward", [True, False])
+def test_main_supervised_only_without_unlabeled_data(tmp_path, capsys, split_backward):
+    cfg = SemiDETRConfig(
+        num_classes=C,
+        labeled_ratio=1.0,
+        batch_labeled=2,
+        num_workers=0,
+        pin_memory=False,
+        amp=False,
+        split_backward=split_backward,
+        burn_in_iters=0,
+        total_iters=2,
+        log_interval=1,
+        output_dir=str(tmp_path),
+    )
+    student = DummyDETR()
+    before = student.cls.weight.detach().clone()
+    with (
+        patch("experiments.semi_detr.train.parse_args", return_value=cfg),
+        patch("experiments.semi_detr.train.build_datasets", return_value=(FakeBase(True), None)),
+        patch("experiments.semi_detr.train.build_detr", return_value=student),
+        patch("experiments.semi_detr.train.build_evaluator", return_value=lambda _: {"map": 0.5}),
+        patch("torch.cuda.is_available", return_value=False),
+    ):
+        main()
+    output = capsys.readouterr().out
+    assert "unlabeled=0" in output and "burn_in" in output
+    assert "semi_o2m" not in output and "pseudo_" not in output
+    assert "[eval @ 2 model=student] map=0.5000" in output
+    assert not torch.equal(student.cls.weight, before)
+    checkpoint = torch.load(tmp_path / "final.pt", map_location="cpu")
+    assert checkpoint["it"] == 2 and not checkpoint["teacher_ready"]
+    cfg.resume = str(tmp_path / "final.pt")
+    cfg.total_iters = 3
+    resumed = SemiDETRTrainer(
+        SemiDETR(DummyDETR(), cfg), cfg, LabeledDataset(FakeBase(True), SemiTransform()), None, device="cpu"
+    )
+    resumed.train()
+    assert resumed.it == 3 and not resumed.model.teacher_ready
+
+    checkpoint["teacher_ready"] = True
+    semi_checkpoint = tmp_path / "semi.pt"
+    torch.save(checkpoint, semi_checkpoint)
+    cfg.resume = str(semi_checkpoint)
+    with pytest.raises(ValueError, match="semi-supervised checkpoint"):
+        SemiDETRTrainer(
+            SemiDETR(DummyDETR(), cfg), cfg, LabeledDataset(FakeBase(True), SemiTransform()), None, device="cpu"
+        )
+
+
+def test_real_detr_adapter_trains_all_stages(tmp_path, capsys):
+    arch = SimpleNamespace(vit_base_res=32, vit_patch_size=16, embed_dim=32, num_layers=1, num_heads=4, num_queries=4)
+    cfg = SemiDETRConfig(
+        num_classes=C,
+        batch_labeled=2,
+        batch_unlabeled=2,
+        num_workers=0,
+        amp=False,
+        burn_in_iters=1,
+        hybrid_switch_iter=1,
+        total_iters=3,
+        log_interval=1,
+        output_dir=str(tmp_path),
+        score_thr=0.0,
+    )
+    transform = SemiTransform()
+    model = SemiDETR(DeTrAdapter(DeTr(num_classes=C, arch=arch)), cfg)
+    trainer = SemiDETRTrainer(
+        model,
+        cfg,
+        LabeledDataset(FakeBase(True), transform),
+        UnlabeledDataset(FakeBase(False), transform),
+        device="cpu",
+    )
+    trainer.train()
+    output = capsys.readouterr().out
+    assert "burn_in" in output and "semi_o2m" in output and "semi_hybrid" in output
+    assert "pseudo_confidence=" in output and (tmp_path / "final.pt").exists()
+    assert all(torch.isfinite(p).all() for p in model.student.parameters())
+
+
+def test_evaluation_interval_model_selection_and_mode(tmp_path, capsys):
+    cfg = SemiDETRConfig(
+        num_classes=C,
+        batch_labeled=2,
+        batch_unlabeled=2,
+        num_workers=0,
+        pin_memory=False,
+        amp=False,
+        burn_in_iters=2,
+        total_iters=5,
+        eval_interval=2,
+        log_interval=10,
+        output_dir=str(tmp_path),
+        score_thr=1.0,
+        cqc_enabled=False,
+    )
+    model = SemiDETR(DummyDETR(), cfg)
+    calls = []
+
+    def evaluate(net):
+        assert not net.training and not torch.is_grad_enabled()
+        calls.append(net)
+        return {"map": 0.5}
+
+    tf = SemiTransform()
+    trainer = SemiDETRTrainer(
+        model,
+        cfg,
+        LabeledDataset(FakeBase(True), tf),
+        UnlabeledDataset(FakeBase(False), tf, False),
+        device="cpu",
+        evaluator=evaluate,
+    )
+    trainer.train()
+    assert calls == [model.student, model.teacher, model.teacher]
+    assert model.student.training and not model.teacher.training
+    output = capsys.readouterr().out
+    assert "[eval @ 2 model=student]" in output
+    assert "[eval @ 4 model=teacher]" in output and "[eval @ 5 model=teacher]" in output
+
+
+def test_coco_evaluation_uses_category_ids_and_original_image_sizes(tmp_path, capsys):
+    (tmp_path / "val2017").mkdir()
+    (tmp_path / "annotations").mkdir()
+    images = []
+    annotations = []
+    for image_id, (width, height, color, category) in enumerate([(40, 20, 0, 7), (20, 40, 255, 42)], start=1):
+        file_name = f"{image_id}.png"
+        Image.new("RGB", (width, height), color=(color, color, color)).save(tmp_path / "val2017" / file_name)
+        images.append({"id": image_id, "file_name": file_name, "width": width, "height": height})
+        annotations.append(
+            {
+                "id": image_id,
+                "image_id": image_id,
+                "category_id": category,
+                "bbox": [width * 0.25, height * 0.2, width * 0.5, height * 0.4],
+                "area": width * height * 0.2,
+                "iscrowd": 0,
+            }
+        )
+    data = {"images": images, "categories": [{"id": 7}, {"id": 42}], "annotations": annotations}
+    (tmp_path / "annotations" / "instances_val2017.json").write_text(json.dumps(data), encoding="utf-8")
+    cfg = SemiDETRConfig(
+        data_root=str(tmp_path),
+        num_classes=2,
+        image_size=32,
+        eval_batch_size=1,
+        num_workers=0,
+        pin_memory=False,
+        amp=False,
+    )
+    evaluator = COCOEvaluator(cfg, [7, 42])
+
+    class FixedDetector(torch.nn.Module):
+        def __init__(self, shift=0.0, empty=False):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(()))
+            self.shift, self.empty = shift, empty
+
+        def forward(self, images):
+            bright = images[:, 0, 0, 0] > 0
+            logits = torch.stack((~bright, bright, torch.zeros_like(bright)), dim=-1).float() * 10
+            boxes = images.new_tensor([0.5 + self.shift, 0.4, 0.5, 0.4]).expand(len(images), 1, 4)
+            return DETROutput(logits[:, None][:, : 0 if self.empty else 1], boxes[:, : 0 if self.empty else 1])
+
+        def class_probs(self, output):
+            return output.pred_logits.softmax(-1)[..., :-1]
+
+    assert evaluator(FixedDetector())["map"] == pytest.approx(1.0)
+    assert evaluator(FixedDetector(shift=0.3))["map50"] == 0
+    assert evaluator(FixedDetector(empty=True))["map"] == 0
+    with pytest.raises(ValueError, match="category IDs"):
+        COCOEvaluator(cfg, [7, 43])
+
+    (tmp_path / "train2017").mkdir()
+    for image in images:
+        with Image.open(tmp_path / "val2017" / image["file_name"]) as val_image:
+            val_image.save(tmp_path / "train2017" / image["file_name"])
+    (tmp_path / "annotations" / "instances_train2017.json").write_text(json.dumps(data), encoding="utf-8")
+    cfg.labeled_ratio = 1.0
+    cfg.batch_labeled = 2
+    cfg.total_iters = 1
+    cfg.eval_interval = 1
+    cfg.output_dir = str(tmp_path / "run")
+    arch = SimpleNamespace(vit_base_res=32, vit_patch_size=16, embed_dim=32, num_layers=1, num_heads=4, num_queries=4)
+    with (
+        patch("experiments.semi_detr.train.parse_args", return_value=cfg),
+        patch("experiments.semi_detr.train.build_detr", return_value=DeTrAdapter(DeTr(num_classes=2, arch=arch))),
+        patch("torch.cuda.is_available", return_value=False),
+    ):
+        main()
+    assert "[eval @ 1 model=student] map=" in capsys.readouterr().out
+    assert (tmp_path / "run" / "final.pt").exists()
+
+
+@pytest.mark.parametrize("threshold,confidence", [(0.0, "pseudo_confidence=0."), (1.0, "pseudo_confidence=n/a")])
+def test_confidence_logged_on_final_iteration(tmp_path, capsys, threshold, confidence):
+    cfg = SemiDETRConfig(
+        num_classes=C,
+        batch_labeled=2,
+        batch_unlabeled=2,
+        num_workers=0,
+        amp=False,
+        burn_in_iters=0,
+        total_iters=1,
+        log_interval=10,
+        output_dir=str(tmp_path),
+        score_thr=threshold,
+        cqc_enabled=False,
+    )
+    transform = SemiTransform()
+    trainer = SemiDETRTrainer(
+        SemiDETR(DummyDETR(), cfg),
+        cfg,
+        LabeledDataset(FakeBase(True), transform),
+        UnlabeledDataset(FakeBase(False), transform, False),
+        device="cpu",
+    )
+    trainer.train()
+    output = capsys.readouterr().out
+    assert "pseudo_per_img=" in output and "pseudo_count=" in output and confidence in output
 
 
 if __name__ == "__main__":
-    import pytest
-
     raise SystemExit(pytest.main([__file__]))

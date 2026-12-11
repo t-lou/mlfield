@@ -219,10 +219,14 @@ class COCOLikeDetectionDataset(Dataset):
             img = TF.to_dtype(img, torch.float32, scale=True)
         return (img - self._mean) / self._std
 
+    def load_image(self, idx: int) -> tuple[torch.Tensor, int, int]:
+        """Load an image without reading its annotations, returning uint8 pixels and original size."""
+        file_name = self._file_names[idx].decode("utf-8")
+        return self._load_image(os.path.join(self.image_dir, file_name))
+
     def __getitem__(self, idx):
         img_id = int(self.image_ids[idx])
-        file_name = self._file_names[idx].decode("utf-8")
-        img, orig_w, orig_h = self._load_image(os.path.join(self.image_dir, file_name))
+        img, orig_w, orig_h = self.load_image(idx)
 
         start, end = int(self._offsets[idx]), int(self._offsets[idx + 1])
         if self.mode == Mode.YOLO:

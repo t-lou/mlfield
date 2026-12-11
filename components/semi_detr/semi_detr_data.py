@@ -73,6 +73,8 @@ def collate_unlabeled(batch) -> UnlabeledBatch:
 
 
 def build_loader(ds: Dataset, batch_size: int, cfg: SemiDETRConfig, collate_fn) -> DataLoader:
+    if len(ds) < batch_size:
+        raise ValueError(f"Dataset has {len(ds)} images, fewer than batch size {batch_size} with drop_last=True")
     nw = cfg.num_workers
     return DataLoader(
         ds,

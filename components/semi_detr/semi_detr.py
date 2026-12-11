@@ -109,11 +109,15 @@ class SemiDETR(nn.Module):
             )
 
         losses = {k: cfg.unsup_weight * v for k, v in losses.items()}
-        return losses, {"pseudo_per_img": pl.mean_per_image}
+        return losses, {
+            "pseudo_per_img": pl.mean_per_image,
+            "pseudo_count": sum(len(scores) for scores in pl.scores),
+            "pseudo_confidence_sum": sum(scores.sum() for scores in pl.scores),
+        }
 
     def forward(self, lab: LabeledBatch, unl: UnlabeledBatch | None, stage: Stage):
         losses = self.supervised_losses(lab)
-        stats: dict[str, float] = {}
+        stats: dict[str, float | Tensor] = {}
         if stage != Stage.BURN_IN:
             assert unl is not None and self.teacher_ready
             u_losses, stats = self.unsupervised_losses(unl, stage)

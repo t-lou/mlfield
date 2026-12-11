@@ -39,10 +39,12 @@ class SemiDETRConfig:
     num_classes: int = 80
     data_root: str = "./data/kaggle/coco/coco2017"
     labeled_split: str = "train"
-    unlabeled_root: str = "./data/unlabeled"
+    unlabeled_root: str | None = None
+    labeled_ratio: float = 0.1  # fraction labeled without unlabeled_root; 1.0 selects supervised-only training
+    split_seed: int = 42
     image_size: int = 640
-    batch_labeled: int = 4
-    batch_unlabeled: int = 4
+    batch_labeled: int = 128
+    batch_unlabeled: int = 128
     num_workers: int = 8
     prefetch_factor: int = 4
     pin_memory: bool = True
@@ -86,6 +88,7 @@ class SemiDETRConfig:
     log_interval: int = 50
     ckpt_interval: int = 5_000
     eval_interval: int = 5_000
+    eval_batch_size: int = 8
     output_dir: str = "runs/semi_detr"
     resume: str | None = None
 
