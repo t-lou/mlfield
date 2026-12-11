@@ -20,15 +20,13 @@ from components.vit.detr import (
     DetrVariant,
     HungarianMatcher,
     SetCriterion,
-)
-from components.vit.teacher_models import TeacherModel
-from experiments.detr.detr import (
     _abs_xywh_to_norm_cxcywh,
     _create_detection_loaders,
     _evaluate_validation_proxy,
     _load_teacher_model,
     _restore_training_state,
 )
+from components.vit.teacher_models import TeacherModel
 
 
 class FrozenDinoDetr(nn.Module):

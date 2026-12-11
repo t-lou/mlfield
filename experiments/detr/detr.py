@@ -2,201 +2,34 @@ import argparse
 from pathlib import Path
 
 import torch
-from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset, Mode
-from components.utils.device import get_device, resolve_num_workers
+from components.utils.device import get_device
 from components.utils.logger import configure_logger, logger
 from components.vit.detr import (
     DeTr,
     DetrArchConfig,
-    DetrDecoder,
-    DetrEncoder,
-    DetrHead,
-    DetrTrainConfig,
     DetrVariant,
     HungarianMatcher,
     SetCriterion,
-    box_area,
-    box_cxcywh_to_xyxy,
-    generalized_box_iou,
-    generalized_box_iou_loss,
+    _abs_xywh_to_norm_cxcywh,
+    _create_detection_loaders,
+    _evaluate_validation_proxy,
+    _restore_training_state,
+)
+from components.vit.detr import (
+    _load_teacher_model as _component_load_teacher_model,
 )
 from components.vit.teacher_models import create_teacher_model
-from torch.utils.data import DataLoader
-
-__all__ = [
-    "DeTr",
-    "DetrArchConfig",
-    "DetrDecoder",
-    "DetrEncoder",
-    "DetrHead",
-    "DetrTrainConfig",
-    "DetrVariant",
-    "HungarianMatcher",
-    "SetCriterion",
-    "box_area",
-    "box_cxcywh_to_xyxy",
-    "generalized_box_iou",
-    "generalized_box_iou_loss",
-]
-
-
-def _collate_coco_detection(batch):
-    images, targets, image_ids = zip(*batch)
-    return torch.stack(images, dim=0), list(targets), list(image_ids)
-
-
-def _abs_xywh_to_norm_cxcywh(boxes: torch.Tensor, image_size: int) -> torch.Tensor:
-    """Convert absolute pixel (x, y, w, h) boxes (top-left) to normalized (cx, cy, w, h) in [0, 1].
-
-    COCOLikeDetectionDataset's DETR mode returns absolute pixel-space boxes scaled to
-    image_size (when image_size is set); DetrHead predicts normalized center-based boxes,
-    so targets need this conversion before matching/loss. reshape(-1, 4) also normalizes
-    the shape of an empty (0,) boxes tensor (no annotations) to (0, 4).
-    """
-    boxes = boxes.reshape(-1, 4)
-    x, y, w, h = boxes.unbind(-1)
-    cx = (x + w / 2) / image_size
-    cy = (y + h / 2) / image_size
-    w_n = w / image_size
-    h_n = h / image_size
-    return torch.stack([cx, cy, w_n, h_n], dim=-1)
-
-
-@torch.no_grad()
-def _evaluate_validation_proxy(
-    model,
-    val_loader,
-    criterion,
-    device,
-    distill_weight,
-    image_size,
-    amp_enabled,
-    amp_dtype,
-    eval_with_teacher=True,
-):
-    model.eval()
-    totals = torch.zeros(4, device=device)
-    running_total_preds = 0
-
-    for images, targets, _ in val_loader:
-        images = images.to(device, non_blocking=True)
-        targets = [
-            {
-                "boxes": _abs_xywh_to_norm_cxcywh(t["boxes"].to(device), image_size),
-                "labels": t["labels"].to(device),
-            }
-            for t in targets
-        ]
-
-        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
-            predictions, distill_loss = model(images, with_teacher=eval_with_teacher)
-        predictions = {k: v.float() for k, v in predictions.items()}
-        distill_loss = distill_loss.float()
-        detection_loss = criterion(predictions, targets)["loss"]
-        loss = detection_loss + distill_weight * distill_loss
-
-        totals[:3] += torch.stack((loss.detach(), detection_loss.detach(), distill_loss.detach()))
-
-        pred_labels = predictions["pred_logits"].argmax(-1)
-        num_classes = predictions["pred_logits"].shape[-1] - 1
-        totals[3] += (pred_labels != num_classes).sum()
-        running_total_preds += pred_labels.numel()
-
-    if len(val_loader) == 0:
-        raise RuntimeError("Validation loader produced no batches")
-    running_loss, running_detection_loss, running_distill_loss, running_matched = totals.tolist()
-    n_batches = len(val_loader)
-    val_loss = running_loss / n_batches
-    val_detection_loss = running_detection_loss / n_batches
-    val_distill_loss = running_distill_loss / n_batches
-    val_match_rate = running_matched / max(running_total_preds, 1)
-
-    model.train()
-    return val_loss, val_match_rate, val_detection_loss, val_distill_loss
 
 
 def _load_teacher_model(teacher_model_name, teacher_checkpoint_path, teacher_variant, device, **teacher_kwargs):
-    if teacher_model_name.lower() == "none":
-        return None
-
-    logger.info(f"Creating {teacher_model_name} teacher model...")
-    if teacher_kwargs.get("input_norm") is None:
-        teacher_kwargs["input_norm"] = "denormalize" if teacher_model_name.lower() == "dino" else "none"
-    teacher_model = create_teacher_model(
-        teacher_name=teacher_model_name,
-        checkpoint_path=teacher_checkpoint_path,
-        variant=teacher_variant,
+    return _component_load_teacher_model(
+        teacher_model_name,
+        teacher_checkpoint_path,
+        teacher_variant,
+        device,
+        _teacher_factory=create_teacher_model,
         **teacher_kwargs,
     )
-    if teacher_model is None:
-        raise RuntimeError(f"Could not create the {teacher_model_name} teacher")
-
-    teacher_model = teacher_model.to(device)
-    logger.info(f"✓ {teacher_model.model_name} teacher loaded")
-    return teacher_model
-
-
-def _create_detection_loaders(data_root, batch_size, num_workers, seed, image_size):
-    resolved_num_workers = resolve_num_workers(num_workers)
-    train_dataset = COCOLikeDetectionDataset(data_root, split="train", image_size=image_size, mode=Mode.DETR)
-    val_dataset = COCOLikeDetectionDataset(data_root, split="val", image_size=image_size, mode=Mode.DETR)
-    train_loader_kwargs = {
-        "batch_size": batch_size,
-        "shuffle": True,
-        "pin_memory": torch.cuda.is_available(),
-        "collate_fn": _collate_coco_detection,
-        "generator": torch.Generator().manual_seed(seed),
-    }
-    val_loader_kwargs = {
-        "batch_size": batch_size,
-        "shuffle": False,
-        "pin_memory": torch.cuda.is_available(),
-        "collate_fn": _collate_coco_detection,
-    }
-
-    if resolved_num_workers > 0:
-        worker_options = {
-            "num_workers": resolved_num_workers,
-            "prefetch_factor": 2,
-            "persistent_workers": True,
-        }
-        train_loader_kwargs.update(worker_options)
-        val_loader_kwargs.update(worker_options)
-    else:
-        train_loader_kwargs["num_workers"] = 0
-        val_loader_kwargs["num_workers"] = 0
-
-    return DataLoader(train_dataset, **train_loader_kwargs), DataLoader(val_dataset, **val_loader_kwargs)
-
-
-def _restore_training_state(model, optimizer, scaler, save_dir, start_epoch, device, scheduler=None):
-    if start_epoch <= 0:
-        return
-
-    checkpoint_path = Path(save_dir) / f"epoch_{start_epoch:03d}.pth"
-    if not checkpoint_path.is_file():
-        raise FileNotFoundError(f"Checkpoint for start_epoch={start_epoch} not found: {checkpoint_path}")
-    checkpoint = torch.load(str(checkpoint_path), map_location=device)
-    model.load_state_dict(checkpoint["model_state_dict"], strict=True)
-    if "optimizer_state_dict" in checkpoint:
-        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-    else:
-        logger.warning("Checkpoint has no optimizer_state_dict - resuming with fresh optimizer state")
-    if "scaler_state_dict" in checkpoint:
-        scaler.load_state_dict(checkpoint["scaler_state_dict"])
-    if scheduler is not None:
-        if "scheduler_state_dict" in checkpoint:
-            scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
-            if start_epoch >= scheduler.T_max:
-                raise ValueError(
-                    f"Saved cosine schedule ended at epoch {scheduler.T_max}; "
-                    "resuming beyond its horizon requires a new training schedule"
-                )
-        else:
-            logger.warning("Checkpoint has no scheduler state; continuing cosine decay from the restored learning rate")
-            scheduler.last_epoch = start_epoch
-            scheduler._last_lr = [group["lr"] for group in optimizer.param_groups]
-    logger.info(f"Resuming training from epoch {start_epoch} using checkpoint: {checkpoint_path}")
 
 
 def train(  # noqa: C901

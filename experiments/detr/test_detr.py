@@ -11,32 +11,22 @@ from components.vit.detr import DetrHead as SharedDetrHead
 from components.vit.detr import (
     HungarianMatcher,
     SetCriterion,
+    _abs_xywh_to_norm_cxcywh,
+    _evaluate_validation_proxy,
+    _load_teacher_model,
+    _restore_training_state,
     box_cxcywh_to_xyxy,
     generalized_box_iou,
     generalized_box_iou_loss,
 )
 from components.vit.dino_defs import DINOConfig
 from components.vit.dino_model import DINOModel
-from experiments.detr.detr import (
-    DeTr,
-    DetrDecoder,
-    DetrEncoder,
-    DetrHead,
-    _abs_xywh_to_norm_cxcywh,
-    _evaluate_validation_proxy,
-    _load_teacher_model,
-    _restore_training_state,
-    train,
-)
+from experiments.detr.detr import train
 from experiments.detr.detr_dino import FrozenDinoDetr
 from experiments.detr.detr_dino import main as frozen_dino_main
 
 
 def test_detr_architecture_components_are_shared_with_frozen_dino_experiment():
-    assert DeTr is SharedDeTr
-    assert DetrEncoder is SharedDetrEncoder
-    assert DetrDecoder is SharedDetrDecoder
-    assert DetrHead is SharedDetrHead
     model = FrozenDinoDetr(_SpatialTeacher(), num_classes=2)
     assert type(model.encoder) is SharedDetrEncoder
     assert type(model.decoder) is SharedDetrDecoder
@@ -82,8 +72,8 @@ def test_matching_disables_autograd_but_detection_loss_backpropagates():
 
 def test_gradient_checkpointing_preserves_predictions_and_parameter_gradients():
     torch.manual_seed(5)
-    ordinary = DeTr(num_classes=2).train()
-    checkpointed = DeTr(num_classes=2, gradient_checkpointing=True).train()
+    ordinary = SharedDeTr(num_classes=2).train()
+    checkpointed = SharedDeTr(num_classes=2, gradient_checkpointing=True).train()
     checkpointed.load_state_dict(ordinary.state_dict())
     images = torch.randn(2, 3, 32, 32)
     torch.manual_seed(7)
@@ -174,7 +164,7 @@ class _SpatialTeacher(torch.nn.Module):
 @pytest.mark.parametrize("checkpointing", [False, True])
 def test_teacher_distillation_aligns_features_and_preserves_detection_outputs(checkpointing):
     teacher = _SpatialTeacher()
-    model = DeTr(num_classes=2, teacher_model=teacher, gradient_checkpointing=checkpointing).train()
+    model = SharedDeTr(num_classes=2, teacher_model=teacher, gradient_checkpointing=checkpointing).train()
     assert not teacher.training
     assert not any(p.requires_grad for p in teacher.parameters())
     assert not set(map(id, teacher.parameters())) & set(map(id, model.parameters()))
@@ -193,7 +183,7 @@ def test_teacher_distillation_aligns_features_and_preserves_detection_outputs(ch
     assert teacher.calls == calls and zero_loss == 0
     for key in out:
         torch.testing.assert_close(skipped[key], out[key])
-    detector = DeTr(num_classes=2).eval()
+    detector = SharedDeTr(num_classes=2).eval()
     detector.load_state_dict({k: v for k, v in model.state_dict().items() if not k.startswith("teacher_adapter.")})
     detected, _ = detector(images)
     for key in detected:
@@ -204,7 +194,7 @@ def test_teacher_distillation_aligns_features_and_preserves_detection_outputs(ch
     ("name", "norm"), [("dino", "denormalize"), ("dino-v1", "none"), ("dino-v2", "none"), ("mae", "none")]
 )
 def test_teacher_factory_uses_dataset_normalization_and_explicit_options(name, norm):
-    with patch("experiments.detr.detr.create_teacher_model", return_value=_SpatialTeacher()) as factory:
+    with patch("components.vit.detr.create_teacher_model", return_value=_SpatialTeacher()) as factory:
         teacher = _load_teacher_model(name, "weights.pth", "small", "cpu", input_size=32, random_init=True)
     assert teacher is not None
     assert factory.call_args.kwargs == {
@@ -216,7 +206,7 @@ def test_teacher_factory_uses_dataset_normalization_and_explicit_options(name, n
         "random_init": True,
     }
     with (
-        patch("experiments.detr.detr.create_teacher_model", return_value=None),
+        patch("components.vit.detr.create_teacher_model", return_value=None),
         pytest.raises(RuntimeError, match="Could not create"),
     ):
         _load_teacher_model(name, None, "auto", "cpu")
@@ -229,7 +219,7 @@ def test_detr_with_inhouse_dino_checkpoint_and_teacher_free_validation(tmp_path)
     checkpoint_path = tmp_path / "teacher.pth"
     torch.save({"teacher": DINOModel(config).state_dict()}, checkpoint_path)
     teacher = _load_teacher_model("dino", str(checkpoint_path), "auto", "cpu")
-    model = DeTr(num_classes=2, teacher_model=teacher).train()
+    model = SharedDeTr(num_classes=2, teacher_model=teacher).train()
     images = torch.randn(1, 3, 32, 32)
     _, loss = model(images)
     loss.backward()
@@ -263,7 +253,7 @@ def test_teacher_training_saves_only_detector_weights_and_resumes(tmp_path):
     with (
         patch("experiments.detr.detr.get_device", return_value=torch.device("cpu")),
         patch("experiments.detr.detr._create_detection_loaders", return_value=(loader, loader)),
-        patch("experiments.detr.detr.create_teacher_model", side_effect=lambda **kwargs: _SpatialTeacher()),
+        patch("components.vit.detr.create_teacher_model", side_effect=lambda **kwargs: _SpatialTeacher()),
     ):
         train(
             epochs=2,
