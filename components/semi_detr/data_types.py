@@ -22,6 +22,9 @@ class ViewBatch:
     def to(self, device, non_blocking: bool = True) -> ViewBatch:
         return ViewBatch(_to(self.images, device, non_blocking), _to(self.masks, device, non_blocking), self.metas)
 
+    def pin_memory(self) -> ViewBatch:
+        return ViewBatch(self.images.pin_memory(), self.masks.pin_memory(), self.metas)
+
 
 @dataclass
 class LabeledBatch:
@@ -36,6 +39,13 @@ class LabeledBatch:
             [{k: v.to(device, non_blocking=non_blocking) for k, v in t.items()} for t in self.targets],
         )
 
+    def pin_memory(self) -> LabeledBatch:
+        return LabeledBatch(
+            self.images.pin_memory(),
+            self.masks.pin_memory(),
+            [{k: v.pin_memory() for k, v in t.items()} for t in self.targets],
+        )
+
 
 @dataclass
 class UnlabeledBatch:
@@ -48,4 +58,11 @@ class UnlabeledBatch:
             self.weak.to(device, non_blocking),
             self.strong.to(device, non_blocking),
             None if self.strong2 is None else self.strong2.to(device, non_blocking),
+        )
+
+    def pin_memory(self) -> UnlabeledBatch:
+        return UnlabeledBatch(
+            self.weak.pin_memory(),
+            self.strong.pin_memory(),
+            None if self.strong2 is None else self.strong2.pin_memory(),
         )

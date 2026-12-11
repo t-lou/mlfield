@@ -23,7 +23,13 @@ from components.semi_detr.losses import OneToManyLoss
 from components.semi_detr.matching import one_to_many_assign
 from components.semi_detr.pseudo_labels import gmm_low_cost_mask
 from components.semi_detr.semi_detr import SemiDETR
-from components.semi_detr.semi_detr_data import LabeledDataset, UnlabeledDataset, build_loader, collate_unlabeled
+from components.semi_detr.semi_detr_data import (
+    LabeledDataset,
+    UnlabeledDataset,
+    build_loader,
+    collate_labeled,
+    collate_unlabeled,
+)
 from components.semi_detr.semi_detr_defs import DETROutput, SemiDETRConfig, Stage
 from components.semi_detr.semi_detr_transform import SemiTransform
 from components.utils.config import dump_yaml
@@ -272,6 +278,41 @@ def test_pseudo_labels_contribute_to_student_losses_and_confidence():
 def test_small_dataset_rejects_batch_larger_than_dataset():
     with pytest.raises(ValueError, match="fewer than batch size"):
         build_loader(FakeBase(True), 17, SemiDETRConfig(num_workers=0), collate_unlabeled)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Pinned memory requires a CUDA device")
+@pytest.mark.parametrize("kind", ["labeled", "unlabeled", "unlabeled_two_strong"])
+def test_loader_pins_custom_batch_tensors(kind):
+    transform = SemiTransform()
+    if kind == "labeled":
+        dataset = LabeledDataset(FakeBase(True), transform)
+        collate = collate_labeled
+    else:
+        dataset = UnlabeledDataset(FakeBase(False), transform, two_strong_views=kind == "unlabeled_two_strong")
+        collate = collate_unlabeled
+    samples = [dataset[i] for i in range(2)]
+    expected = collate(samples)
+    batch = next(iter(torch.utils.data.DataLoader(samples, batch_size=2, pin_memory=True, collate_fn=collate)))
+
+    def check_view(actual, original):
+        assert actual.images.is_pinned() and actual.masks.is_pinned()
+        torch.testing.assert_close(actual.images, original.images)
+        torch.testing.assert_close(actual.masks, original.masks)
+
+    if kind == "labeled":
+        check_view(batch, expected)
+        assert all(tensor.numel() == 0 or tensor.is_pinned() for target in batch.targets for tensor in target.values())
+        torch.testing.assert_close(batch.targets, expected.targets)
+    else:
+        check_view(batch.weak, expected.weak)
+        check_view(batch.strong, expected.strong)
+        assert batch.weak.metas == expected.weak.metas
+        assert batch.strong.metas == expected.strong.metas
+        if expected.strong2 is None:
+            assert batch.strong2 is None
+        else:
+            check_view(batch.strong2, expected.strong2)
+            assert batch.strong2.metas == expected.strong2.metas
 
 
 @pytest.mark.parametrize("split_backward", [True, False])

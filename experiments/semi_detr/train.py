@@ -12,6 +12,9 @@ Evaluate COCO bounding-box mAP on val2017 every --eval-interval iterations and
 at the end; --eval-batch-size controls validation memory. The student is evaluated
 until the EMA teacher is initialized, then the teacher is evaluated.
 Evaluation requires pycocotools and annotations/instances_val2017.json.
+Large detection batches with worker prefetching require a higher open-file limit
+(e.g. ``ulimit -Sn 65536`` before launching); each target tensor is shared separately.
+Custom batches support pinning so queued pinned batches release shared-memory descriptors.
 
 python experiments/semi_detr/train.py --data-root ./data/coco --labeled-ratio 1.0
 python experiments/semi_detr/train.py --data-root ./data/coco --labeled-ratio 0.1
