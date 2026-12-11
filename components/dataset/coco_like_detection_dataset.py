@@ -201,6 +201,14 @@ class COCOLikeDetectionDataset(Dataset):
     def __len__(self):
         return len(self.image_ids)
 
+    def get_category_indices(self, index: int) -> list[int]:
+        """Return unique contiguous class indices without decoding the image."""
+        start, end = int(self._offsets[index]), int(self._offsets[index + 1])
+        labels = np.unique(self._ann_category_index[start:end])
+        if (labels < 0).any():
+            raise ValueError(f"Image {int(self.image_ids[index])} contains an unknown category ID")
+        return labels.tolist()
+
     def _load_image(self, path: str) -> tuple[torch.Tensor, int, int]:
         """uint8 (3, H, W) image (resized if ``image_size`` is set) and its original width / height."""
         with Image.open(path) as img:

@@ -14,7 +14,7 @@ from components.semi_detr.semi_detr import SemiDETR
 from components.semi_detr.semi_detr_data import InfiniteIterator, build_loader, collate_labeled, collate_unlabeled
 from components.semi_detr.semi_detr_defs import DETRAdapter, SemiDETRConfig, Stage
 from components.utils.logger import logger
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Sampler
 
 
 class SemiDETRTrainer:
@@ -26,6 +26,7 @@ class SemiDETRTrainer:
         unlabeled_ds: Dataset | None,  # UnlabeledDataset, or None for supervised-only training
         device: str | torch.device | None = None,
         evaluator: Callable[[DETRAdapter], dict[str, float]] | None = None,
+        labeled_sampler: Sampler[int] | None = None,
     ):
         self.cfg = cfg
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -33,7 +34,9 @@ class SemiDETRTrainer:
         self.evaluator = evaluator
         if evaluator is not None and cfg.eval_interval <= 0:
             raise ValueError("eval_interval must be positive")
-        self.lab_it = InfiniteIterator(build_loader(labeled_ds, cfg.batch_labeled, cfg, collate_labeled))
+        self.lab_it = InfiniteIterator(
+            build_loader(labeled_ds, cfg.batch_labeled, cfg, collate_labeled, labeled_sampler)
+        )
         self.unl_it = (
             InfiniteIterator(build_loader(unlabeled_ds, cfg.batch_unlabeled, cfg, collate_unlabeled))
             if unlabeled_ds is not None

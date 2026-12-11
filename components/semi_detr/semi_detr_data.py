@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import torch
 from torch import Tensor
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler
 
 from components.semi_detr.data_types import LabeledBatch, UnlabeledBatch, ViewBatch
 from components.semi_detr.semi_detr_defs import SemiDETRConfig
@@ -72,14 +72,17 @@ def collate_unlabeled(batch) -> UnlabeledBatch:
     return UnlabeledBatch(view("weak"), view("strong"), view("strong2"))
 
 
-def build_loader(ds: Dataset, batch_size: int, cfg: SemiDETRConfig, collate_fn) -> DataLoader:
+def build_loader(
+    ds: Dataset, batch_size: int, cfg: SemiDETRConfig, collate_fn, sampler: Sampler[int] | None = None
+) -> DataLoader:
     if len(ds) < batch_size:
         raise ValueError(f"Dataset has {len(ds)} images, fewer than batch size {batch_size} with drop_last=True")
     nw = cfg.num_workers
     return DataLoader(
         ds,
         batch_size=batch_size,
-        shuffle=True,
+        shuffle=sampler is None,
+        sampler=sampler,
         drop_last=True,
         collate_fn=collate_fn,
         num_workers=nw,
