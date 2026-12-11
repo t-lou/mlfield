@@ -26,6 +26,7 @@ from components.semi_detr.semi_detr import SemiDETR
 from components.semi_detr.semi_detr_data import LabeledDataset, UnlabeledDataset, build_loader, collate_unlabeled
 from components.semi_detr.semi_detr_defs import DETROutput, SemiDETRConfig, Stage
 from components.semi_detr.semi_detr_transform import SemiTransform
+from components.utils.config import dump_yaml
 from components.vit.detr import DeTr
 from experiments.semi_detr.evaluation import COCOEvaluator
 from experiments.semi_detr.semi_detr_trainer import SemiDETRTrainer
@@ -78,7 +79,7 @@ def test_gmm_and_one_to_many_loss_edges():
         sum(empty_losses.values()).backward()
 
 
-def test_plm_trainer_resume_and_cli():
+def test_plm_trainer_resume_and_cli(tmp_path):
     cfg = SemiDETRConfig(
         num_classes=C,
         plm_enabled=True,
@@ -102,6 +103,8 @@ def test_plm_trainer_resume_and_cli():
     pseudo_labels = model.miner(output, pseudo_labels)
     assert pseudo_labels.mean_per_image >= initial_count
 
+    config_path = tmp_path / "semi.yaml"
+    dump_yaml(SemiDETRConfig(labeled_ratio=0.3, split_seed=77, total_iters=20), config_path)
     transform = SemiTransform()
     with tempfile.TemporaryDirectory() as output_dir:
         cfg = SemiDETRConfig(
@@ -153,19 +156,17 @@ def test_plm_trainer_resume_and_cli():
             "0.5",
             "--resume",
             "a.pt",
-            "--labeled-ratio",
-            "0.2",
-            "--split-seed",
-            "123",
             "--burn-in-iters",
             "7",
             "--total-iters",
             "7",
+            "--path-config",
+            str(config_path),
         ],
     ):
         args = parse_args()
     assert args.detr_variant == "M" and args.amp is False and args.score_thr == 0.5 and args.resume == "a.pt"
-    assert args.labeled_ratio == 0.2 and args.split_seed == 123 and args.unlabeled_root is None
+    assert args.labeled_ratio == 0.3 and args.split_seed == 77 and args.unlabeled_root is None
     assert args.burn_in_iters == args.total_iters == 7
 
 
@@ -274,7 +275,8 @@ def test_small_dataset_rejects_batch_larger_than_dataset():
 
 
 @pytest.mark.parametrize("split_backward", [True, False])
-def test_main_supervised_only_without_unlabeled_data(tmp_path, capsys, split_backward):
+def test_main_supervised_only_without_unlabeled_data(tmp_path, caplog, split_backward):
+    caplog.set_level("INFO")
     cfg = SemiDETRConfig(
         num_classes=C,
         labeled_ratio=1.0,
@@ -298,13 +300,14 @@ def test_main_supervised_only_without_unlabeled_data(tmp_path, capsys, split_bac
         patch("torch.cuda.is_available", return_value=False),
     ):
         main()
-    output = capsys.readouterr().out
+    output = caplog.text
     assert "unlabeled=0" in output and "burn_in" in output
     assert "semi_o2m" not in output and "pseudo_" not in output
     assert "[eval @ 2 model=student] map=0.5000" in output
     assert not torch.equal(student.cls.weight, before)
     checkpoint = torch.load(tmp_path / "final.pt", map_location="cpu")
     assert checkpoint["it"] == 2 and not checkpoint["teacher_ready"]
+    assert (tmp_path / "config.yaml").is_file()
     cfg.resume = str(tmp_path / "final.pt")
     cfg.total_iters = 3
     resumed = SemiDETRTrainer(
@@ -323,7 +326,8 @@ def test_main_supervised_only_without_unlabeled_data(tmp_path, capsys, split_bac
         )
 
 
-def test_real_detr_adapter_trains_all_stages(tmp_path, capsys):
+def test_real_detr_adapter_trains_all_stages(tmp_path, caplog):
+    caplog.set_level("INFO")
     arch = SimpleNamespace(vit_base_res=32, vit_patch_size=16, embed_dim=32, num_layers=1, num_heads=4, num_queries=4)
     cfg = SemiDETRConfig(
         num_classes=C,
@@ -348,13 +352,14 @@ def test_real_detr_adapter_trains_all_stages(tmp_path, capsys):
         device="cpu",
     )
     trainer.train()
-    output = capsys.readouterr().out
+    output = caplog.text
     assert "burn_in" in output and "semi_o2m" in output and "semi_hybrid" in output
     assert "pseudo_confidence=" in output and (tmp_path / "final.pt").exists()
     assert all(torch.isfinite(p).all() for p in model.student.parameters())
 
 
-def test_evaluation_interval_model_selection_and_mode(tmp_path, capsys):
+def test_evaluation_interval_model_selection_and_mode(tmp_path, caplog):
+    caplog.set_level("INFO")
     cfg = SemiDETRConfig(
         num_classes=C,
         batch_labeled=2,
@@ -390,12 +395,13 @@ def test_evaluation_interval_model_selection_and_mode(tmp_path, capsys):
     trainer.train()
     assert calls == [model.student, model.teacher, model.teacher]
     assert model.student.training and not model.teacher.training
-    output = capsys.readouterr().out
+    output = caplog.text
     assert "[eval @ 2 model=student]" in output
     assert "[eval @ 4 model=teacher]" in output and "[eval @ 5 model=teacher]" in output
 
 
-def test_coco_evaluation_uses_category_ids_and_original_image_sizes(tmp_path, capsys):
+def test_coco_evaluation_uses_category_ids_and_original_image_sizes(tmp_path, caplog):
+    caplog.set_level("INFO")
     (tmp_path / "val2017").mkdir()
     (tmp_path / "annotations").mkdir()
     images = []
@@ -465,12 +471,13 @@ def test_coco_evaluation_uses_category_ids_and_original_image_sizes(tmp_path, ca
         patch("torch.cuda.is_available", return_value=False),
     ):
         main()
-    assert "[eval @ 1 model=student] map=" in capsys.readouterr().out
+    assert "[eval @ 1 model=student] map=" in caplog.text
     assert (tmp_path / "run" / "final.pt").exists()
 
 
 @pytest.mark.parametrize("threshold,confidence", [(0.0, "pseudo_confidence=0."), (1.0, "pseudo_confidence=n/a")])
-def test_confidence_logged_on_final_iteration(tmp_path, capsys, threshold, confidence):
+def test_confidence_logged_on_final_iteration(tmp_path, caplog, threshold, confidence):
+    caplog.set_level("INFO")
     cfg = SemiDETRConfig(
         num_classes=C,
         batch_labeled=2,
@@ -493,7 +500,7 @@ def test_confidence_logged_on_final_iteration(tmp_path, capsys, threshold, confi
         device="cpu",
     )
     trainer.train()
-    output = capsys.readouterr().out
+    output = caplog.text
     assert "pseudo_per_img=" in output and "pseudo_count=" in output and confidence in output
 
 

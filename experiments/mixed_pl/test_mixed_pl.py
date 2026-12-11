@@ -12,6 +12,7 @@ from components.semi_detr.pseudo_labels import PseudoLabels
 from components.semi_detr.semi_detr_data import UnlabeledDataset, collate_unlabeled
 from components.semi_detr.semi_detr_defs import Stage, ViewMeta
 from components.semi_detr.semi_detr_transform import SemiTransform
+from components.utils.config import dump_yaml
 from components.vit.detr import DeTr
 from experiments.mixed_pl.model import MeanTeacher, MixedPseudoLabels
 from experiments.mixed_pl.train import MixPLConfig, main, parse_args
@@ -70,9 +71,13 @@ def test_empty_pseudo_labels_do_not_create_student_gradients():
     assert all(p.grad is None for p in model.student.parameters())
 
 
-def test_mixpl_fails_explicitly_before_loading_data():
+def test_mixpl_fails_explicitly_before_loading_data(tmp_path):
     with (
-        patch.object(sys, "argv", ["train.py", "--method", "mixpl"]),
+        patch.object(
+            sys,
+            "argv",
+            ["train.py", "--method", "mixpl", "--path-config", str(tmp_path / "mixed.yaml")],
+        ),
         patch("experiments.mixed_pl.train.build_datasets", side_effect=AssertionError("must fail before data loading")),
         pytest.raises(NotImplementedError, match="cache, Mixup, Mosaic and labeled resampling"),
     ):
@@ -83,7 +88,8 @@ def test_mixpl_fails_explicitly_before_loading_data():
 
 
 @pytest.mark.parametrize("method", ["supervised", "mean-teacher"])
-def test_baseline_training_and_evaluation(tmp_path, capsys, method):
+def test_baseline_training_and_evaluation(tmp_path, caplog, method):
+    caplog.set_level("INFO")
     cfg = MixPLConfig(
         method=method,
         num_classes=C,
@@ -109,9 +115,10 @@ def test_baseline_training_and_evaluation(tmp_path, capsys, method):
         patch("torch.cuda.is_available", return_value=False),
     ):
         main()
-    output = capsys.readouterr().out
+    output = caplog.text
     assert f"Method: {method} (not MixPL)" in output
     assert "[eval @ 2" in output and "[eval @ 3" in output and "map=0.5000" in output
+    assert (tmp_path / "config.yaml").is_file()
     assert not torch.equal(student.cls.weight, before)
     checkpoint = torch.load(tmp_path / "final.pt", map_location="cpu")
     assert checkpoint["it"] == 3
@@ -123,12 +130,32 @@ def test_baseline_training_and_evaluation(tmp_path, capsys, method):
         assert "mean_teacher" not in output and "pseudo_confidence=" not in output
 
 
-def test_cli_exposes_relevant_options():
+def test_cli_exposes_relevant_options(tmp_path):
     with patch.object(
-        sys, "argv", ["train.py", "--method", "mean-teacher", "--labeled-ratio", "0.2", "--eval-interval", "10"]
+        sys,
+        "argv",
+        [
+            "train.py",
+            "--method",
+            "mean-teacher",
+            "--labeled-ratio",
+            "0.2",
+            "--eval-interval",
+            "10",
+            "--path-config",
+            str(tmp_path / "mixed.yaml"),
+        ],
     ):
         cfg = parse_args()
     assert cfg.method == "mean-teacher" and cfg.labeled_ratio == 0.2 and cfg.eval_interval == 10
+
+
+def test_yaml_config_values_and_cli_overrides(tmp_path):
+    config_path = tmp_path / "mixed.yaml"
+    dump_yaml(MixPLConfig(method="supervised", labeled_ratio=0.25, total_iters=10), config_path)
+    with patch.object(sys, "argv", ["train.py", "--total-iters", "12", "--path-config", str(config_path)]):
+        cfg = parse_args()
+    assert cfg.method == "supervised" and cfg.labeled_ratio == 0.25 and cfg.total_iters == 12
 
 
 def test_mean_teacher_rejects_burn_in_only_run():
@@ -196,7 +223,8 @@ def test_supervised_baseline_does_not_read_external_unlabeled_data(tmp_path):
     assert (tmp_path / "final.pt").exists()
 
 
-def test_real_coco_mean_teacher_experiment(tmp_path, capsys):
+def test_real_coco_mean_teacher_experiment(tmp_path, caplog):
+    caplog.set_level("INFO")
     (tmp_path / "annotations").mkdir()
     for split, count in (("train", 4), ("val", 2)):
         image_dir = tmp_path / f"{split}2017"
@@ -236,8 +264,9 @@ def test_real_coco_mean_teacher_experiment(tmp_path, capsys):
         patch("torch.cuda.is_available", return_value=False),
     ):
         main()
-    output = capsys.readouterr().out
+    output = caplog.text
     assert "mean_teacher" in output and "pseudo_confidence=" in output
     assert "[eval @ 1 model=teacher] map=" in output
     checkpoint = torch.load(tmp_path / "run" / "final.pt", map_location="cpu")
     assert checkpoint["it"] == 1 and checkpoint["teacher_ready"]
+    assert (tmp_path / "run" / "config.yaml").is_file()

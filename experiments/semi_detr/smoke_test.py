@@ -19,6 +19,7 @@ from components.semi_detr.semi_detr import SemiDETR
 from components.semi_detr.semi_detr_data import LabeledDataset, UnlabeledDataset
 from components.semi_detr.semi_detr_defs import DETRAdapter, DETROutput, SemiDETRConfig
 from components.semi_detr.semi_detr_transform import SemiTransform
+from components.utils.logger import configure_logger, logger
 from experiments.semi_detr.semi_detr_trainer import SemiDETRTrainer
 from torch import nn
 from torch.utils.data import Dataset
@@ -91,6 +92,8 @@ class FakeBase(Dataset):
 
 def main():
     torch.manual_seed(0)
+    output_dir = tempfile.mkdtemp()
+    configure_logger("semi_detr_smoke", log_dir=output_dir)
     cfg = SemiDETRConfig(
         num_classes=C,
         batch_labeled=2,
@@ -108,7 +111,7 @@ def main():
         log_interval=1,
         ckpt_interval=100,
         eval_interval=100,
-        output_dir=tempfile.mkdtemp(),
+        output_dir=output_dir,
         lr=1e-3,
     )
     tf = SemiTransform()
@@ -121,7 +124,7 @@ def main():
     diff = sum((a - b).abs().sum().item() for a, b in zip(model.student.parameters(), model.teacher.parameters()))
     assert diff > 0, "teacher should lag behind the student"
     assert all(not p.requires_grad for p in model.teacher.parameters())
-    print("smoke test OK")
+    logger.info("Smoke test OK")
 
 
 if __name__ == "__main__":

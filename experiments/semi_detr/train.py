@@ -37,6 +37,8 @@ from components.semi_detr.semi_detr import SemiDETR
 from components.semi_detr.semi_detr_data import LabeledDataset, UnlabeledDataset
 from components.semi_detr.semi_detr_defs import SemiDETRConfig
 from components.semi_detr.semi_detr_transform import SemiTransform
+from components.utils.config import dump_yaml, load_yaml
+from components.utils.logger import configure_logger, logger
 from experiments.semi_detr.evaluation import COCOEvaluator
 from experiments.semi_detr.semi_detr_trainer import SemiDETRTrainer
 from torch.utils.data import Dataset, Subset
@@ -131,6 +133,12 @@ def build_evaluator(cfg: SemiDETRConfig, labeled_base: Dataset) -> COCOEvaluator
 
 def parse_args() -> SemiDETRConfig:
     p = argparse.ArgumentParser(description="Train Semi-DETR using COCO data and optional external unlabeled images.")
+    p.add_argument(
+        "--path-config",
+        type=Path,
+        default=Path("experiments/semi_detr/default_semi_detr.yaml"),
+        help="Path to YAML configuration (missing files are created with defaults).",
+    )
     help_text = {
         "unlabeled_root": "External unlabeled image folder; omit to split the labeled COCO split.",
         "labeled_ratio": "Fraction labeled without an external folder; 1.0 is supervised-only (default: 0.1).",
@@ -143,11 +151,18 @@ def parse_args() -> SemiDETRConfig:
     for f in fields(SemiDETRConfig):
         flag = "--" + f.name.replace("_", "-")
         if f.type == "bool":
-            p.add_argument(flag, type=_parse_bool, default=f.default)
+            p.add_argument(flag, type=_parse_bool, default=None, help=help_text.get(f.name))
         else:
             t = {"int": int, "float": float, "str": str}.get(str(f.type).split(" | ")[0], str)
-            p.add_argument(flag, type=t, default=f.default, help=help_text.get(f.name))
-    return SemiDETRConfig(**vars(p.parse_args()))
+            p.add_argument(flag, type=t, default=None, help=help_text.get(f.name))
+    args = vars(p.parse_args())
+    config_path = args.pop("path_config")
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg = load_yaml(config_path, SemiDETRConfig)
+    for name, value in args.items():
+        if value is not None:
+            setattr(cfg, name, value)
+    return cfg
 
 
 def _parse_bool(value: str) -> bool:
@@ -162,16 +177,20 @@ def main() -> None:
     cfg = parse_args()
     if cfg.image_size < 1:
         raise ValueError("image_size must be positive")
+    configure_logger("semi_detr", log_dir=cfg.output_dir)
+    dump_yaml(cfg, Path(cfg.output_dir) / "config.yaml")
+    logger.info("Config: %s", cfg)
     tf = SemiTransform()
     labeled_base, unlabeled_base = build_datasets(cfg)
-    print(
-        f"Dataset: labeled={len(labeled_base)} unlabeled={len(unlabeled_base) if unlabeled_base is not None else 0} "
-        + (
+    logger.info(
+        "Dataset: labeled=%d unlabeled=%d %s",
+        len(labeled_base),
+        len(unlabeled_base) if unlabeled_base is not None else 0,
+        (
             f"external_unlabeled={cfg.unlabeled_root}"
             if cfg.unlabeled_root
             else f"labeled_ratio={cfg.labeled_ratio} split_seed={cfg.split_seed}"
         ),
-        flush=True,
     )
     model = SemiDETR(build_detr(cfg), cfg)
     trainer = SemiDETRTrainer(

@@ -30,6 +30,8 @@ from dataclasses import dataclass, fields
 from components.semi_detr.semi_detr_data import LabeledDataset, UnlabeledDataset
 from components.semi_detr.semi_detr_defs import SemiDETRConfig, Stage
 from components.semi_detr.semi_detr_transform import SemiTransform
+from components.utils.config import dump_yaml, load_yaml
+from components.utils.logger import configure_logger, logger
 from experiments.mixed_pl.model import MeanTeacher
 from experiments.semi_detr.semi_detr_trainer import SemiDETRTrainer
 from experiments.semi_detr.train import _parse_bool, build_datasets, build_detr, build_evaluator, build_labeled_base
@@ -50,9 +52,15 @@ class MeanTeacherTrainer(SemiDETRTrainer):
 def parse_args() -> MixPLConfig:
     parser = argparse.ArgumentParser(description="MixPL scaffold; MixPL itself is not yet implemented.")
     parser.add_argument(
+        "--path-config",
+        type=Path,
+        default=Path("experiments/mixed_pl/default_mixed_pl.yaml"),
+        help="Path to YAML configuration (missing files are created with defaults).",
+    )
+    parser.add_argument(
         "--method",
         choices=("mixpl", "supervised", "mean-teacher"),
-        default="mixpl",
+        default=None,
         help="Choose a baseline; the default mixpl mode is not implemented.",
     )
     help_text = {
@@ -103,11 +111,20 @@ def parse_args() -> MixPLConfig:
         flag = "--" + f.name.replace("_", "-")
         kind = str(f.type).split(" | ")[0]
         value_type = {"bool": _parse_bool, "int": int, "float": float, "str": str}[kind]
-        parser.add_argument(flag, type=value_type, default=f.default, help=help_text.get(f.name))
-    return MixPLConfig(**vars(parser.parse_args()))
+        parser.add_argument(flag, type=value_type, default=None, help=help_text.get(f.name))
+    args = vars(parser.parse_args())
+    config_path = args.pop("path_config")
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg = load_yaml(config_path, MixPLConfig)
+    for name, value in args.items():
+        if value is not None:
+            setattr(cfg, name, value)
+    return cfg
 
 
 def validate_config(cfg: MixPLConfig) -> None:
+    if cfg.method not in ("mixpl", "supervised", "mean-teacher"):
+        raise ValueError(f"Unknown method {cfg.method!r}")
     if cfg.method == "mixpl":
         raise NotImplementedError(
             "MixPL is a skeleton: pseudo-label cache, Mixup, Mosaic and labeled resampling are not implemented. "
@@ -131,6 +148,9 @@ def validate_config(cfg: MixPLConfig) -> None:
 def main() -> None:
     cfg = parse_args()
     validate_config(cfg)
+    configure_logger("mixed_pl", log_dir=cfg.output_dir)
+    dump_yaml(cfg, Path(cfg.output_dir) / "config.yaml")
+    logger.info("Config: %s", cfg)
     if cfg.method == "supervised" and cfg.unlabeled_root:
         labeled, unlabeled = build_labeled_base(cfg), None
     else:
@@ -139,15 +159,16 @@ def main() -> None:
         unlabeled = None
     elif unlabeled is None:
         raise ValueError("mean-teacher requires unlabeled data; set --labeled-ratio below 1 or --unlabeled-root")
-    print(
-        f"Method: {cfg.method} (not MixPL); labeled={len(labeled)} "
-        f"unlabeled={len(unlabeled) if unlabeled is not None else 0} "
-        + (
+    logger.info(
+        "Method: %s (not MixPL); labeled=%d unlabeled=%d %s",
+        cfg.method,
+        len(labeled),
+        len(unlabeled) if unlabeled is not None else 0,
+        (
             f"external_unlabeled={cfg.unlabeled_root}{' (unused)' if cfg.method == 'supervised' else ''}"
             if cfg.unlabeled_root
             else f"labeled_ratio={cfg.labeled_ratio} split_seed={cfg.split_seed}"
         ),
-        flush=True,
     )
     transform = SemiTransform()
     trainer = MeanTeacherTrainer(

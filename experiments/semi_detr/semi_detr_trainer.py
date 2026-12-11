@@ -13,6 +13,7 @@ from components.semi_detr.matching import stage_for_iter
 from components.semi_detr.semi_detr import SemiDETR
 from components.semi_detr.semi_detr_data import InfiniteIterator, build_loader, collate_labeled, collate_unlabeled
 from components.semi_detr.semi_detr_defs import DETRAdapter, SemiDETRConfig, Stage
+from components.utils.logger import logger
 from torch.utils.data import Dataset
 
 
@@ -126,6 +127,9 @@ class SemiDETRTrainer:
             msg += f" pseudo_count={count} pseudo_confidence={confidence}"
         return msg
 
+    def _stage_label(self, stage: Stage) -> str:
+        return stage.value
+
     def _evaluate(self) -> None:
         if self.evaluator is None:
             return
@@ -139,7 +143,7 @@ class SemiDETRTrainer:
         finally:
             net.train(was_training)
         values = " ".join(f"{name}={value:.4f}" for name, value in metrics.items())
-        print(f"[eval @ {self.it} model={'teacher' if teacher_ready else 'student'}] {values}", flush=True)
+        logger.info("[eval @ %d model=%s] %s", self.it, "teacher" if teacher_ready else "student", values)
 
     # ------------------------------------------------------------------ loop
     def train(self) -> None:
@@ -172,10 +176,14 @@ class SemiDETRTrainer:
 
             if self.it % cfg.log_interval == 0 or self.it == cfg.total_iters:
                 msg = self._format_log(acc, n, semi_n)
-                print(
-                    f"[{self.it}/{cfg.total_iters}] {stage.value} lr={self._lr(self.it):.2e} "
-                    f"{n / (time.time() - t0):.2f}it/s {msg}",
-                    flush=True,
+                logger.info(
+                    "[%d/%d] %s lr=%.2e %.2fit/s %s",
+                    self.it,
+                    cfg.total_iters,
+                    self._stage_label(stage),
+                    self._lr(self.it),
+                    n / (time.time() - t0),
+                    msg,
                 )
                 acc.clear()
                 n, semi_n, t0 = 0, 0, time.time()
