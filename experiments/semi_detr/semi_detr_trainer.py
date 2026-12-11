@@ -154,6 +154,7 @@ class SemiDETRTrainer:
         m.train()
         acc: dict[str, torch.Tensor | float] = defaultdict(float)
         n, semi_n, t0 = 0, 0, time.time()
+        data_wait = 0.0
         while self.it < cfg.total_iters:
             stage = stage_for_iter(self.it, cfg) if self.unl_it is not None else Stage.BURN_IN
             if stage != Stage.BURN_IN and not m.teacher_ready:
@@ -161,8 +162,10 @@ class SemiDETRTrainer:
             for g in self.opt.param_groups:
                 g["lr"] = self._lr(self.it)
 
+            data_started = time.perf_counter()
             lab = next(self.lab_it).to(self.device)
             unl = next(self.unl_it).to(self.device) if self.unl_it is not None and stage != Stage.BURN_IN else None
+            data_wait += time.perf_counter() - data_started
 
             losses, stats, loss = self._train_step(lab, unl, stage)
 
@@ -179,17 +182,20 @@ class SemiDETRTrainer:
 
             if self.it % cfg.log_interval == 0 or self.it == cfg.total_iters:
                 msg = self._format_log(acc, n, semi_n)
+                elapsed = time.time() - t0
                 logger.info(
-                    "[%d/%d] %s lr=%.2e %.2fit/s %s",
+                    "[%d/%d] %s lr=%.2e %.2fit/s data_wait=%.0f%% %s",
                     self.it,
                     cfg.total_iters,
                     self._stage_label(stage),
                     self._lr(self.it),
-                    n / (time.time() - t0),
+                    n / elapsed,
+                    100 * data_wait / elapsed,
                     msg,
                 )
                 acc.clear()
                 n, semi_n, t0 = 0, 0, time.time()
+                data_wait = 0.0
             if self.it % cfg.ckpt_interval == 0:
                 self.save()
             if self.evaluator and (self.it % cfg.eval_interval == 0 or self.it == cfg.total_iters):

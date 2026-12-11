@@ -44,18 +44,51 @@ from PIL import Image
 def test_assignment_and_consistency_edges():
     costs = torch.tensor([[0.1, 0.2], [0.3, 0.05], [0.9, 0.9], [0.4, 0.6]])
     ((queries, targets),) = one_to_many_assign([costs], 2)
-    assert dict(zip(queries.tolist(), targets.tolist())) == {0: 0, 1: 1}
-    ((queries, _),) = one_to_many_assign([torch.zeros(4, 0)], 2)
-    assert len(queries) == 0
+    assigned = targets >= 0
+    assert dict(zip(queries[assigned].tolist(), targets[assigned].tolist())) == {0: 0, 1: 1}
+    ((queries, empty_targets),) = one_to_many_assign([torch.zeros(4, 0)], 2)
+    assert len(queries) == 4 and (empty_targets < 0).all()
 
     embeddings = torch.randn(1, 6, 8, requires_grad=True)
     matches = [(torch.tensor([0, 1, 2]), torch.tensor([0, 1, 2]))]
     loss = cqc_loss(embeddings, embeddings.detach(), matches, matches)
+    fast_loss = cqc_loss(embeddings, embeddings.detach(), matches, matches, target_counts=[3])
+    torch.testing.assert_close(fast_loss, loss)
     loss.backward()
     assert loss.detach() < 0.5
+
+    left = torch.randn(2, 5, 8, requires_grad=True)
+    right = torch.randn(2, 5, 8, requires_grad=True)
+    match_left = [
+        (torch.tensor([0, 2]), torch.tensor([0, 2])),
+        (torch.tensor([1]), torch.tensor([1])),
+    ]
+    match_right = [
+        (torch.tensor([1, 2]), torch.tensor([1, 2])),
+        (torch.empty(0, dtype=torch.long), torch.empty(0, dtype=torch.long)),
+    ]
+    reference = cqc_loss(left, right, match_left, match_right, temperature=0.2)
+    vectorized = cqc_loss(left, right, match_left, match_right, temperature=0.2, target_counts=[3, 2])
+    torch.testing.assert_close(vectorized, reference)
     empty = (torch.empty(0, dtype=torch.long),) * 2
     zero_loss = cqc_loss(embeddings, embeddings, [empty], matches)
     assert zero_loss.requires_grad and zero_loss.detach() == 0
+
+
+@pytest.mark.parametrize("mode", ["softmax", "sigmoid"])
+def test_padded_one_to_many_assignments_preserve_loss(mode):
+    torch.manual_seed(7)
+    cost = torch.tensor([[0.1, 0.2], [0.3, 0.05], [0.9, 0.9], [0.4, 0.6]])
+    padded = one_to_many_assign([cost], 2)
+    compact = [(torch.tensor([0, 1]), torch.tensor([0, 1]))]
+    num_logits = 3 if mode == "softmax" else 2
+    output = DETROutput(torch.randn(1, 4, num_logits), torch.rand(1, 4, 4))
+    targets = [{"labels": torch.tensor([0, 1]), "boxes": torch.rand(2, 4)}]
+    loss_fn = OneToManyLoss(mode)
+    padded_loss = loss_fn(output, targets, padded)
+    compact_loss = loss_fn(output, targets, compact)
+    for key in padded_loss:
+        torch.testing.assert_close(padded_loss[key], compact_loss[key])
 
 
 def test_gmm_and_one_to_many_loss_edges():
@@ -251,15 +284,18 @@ def test_coco_split_is_disjoint_reproducible_and_image_only(tmp_path):
 
 def test_pseudo_labels_contribute_to_student_losses_and_confidence():
     torch.manual_seed(4)
-    cfg = SemiDETRConfig(num_classes=C, score_thr=0.0, cqc_enabled=False)
+    cfg = SemiDETRConfig(num_classes=C, score_thr=0.0, cqc_enabled=True)
     model = SemiDETR(DummyDETR(), cfg)
     model.init_teacher()
     transform = SemiTransform(flip_p=0)
-    unlabeled = collate_unlabeled([UnlabeledDataset(FakeBase(False), transform, False)[i] for i in range(2)])
+    unlabeled = collate_unlabeled([UnlabeledDataset(FakeBase(False), transform, True)[i] for i in range(2)])
     with torch.no_grad():
         expected = model.teacher.class_probs(model.teacher(unlabeled.weak.images, unlabeled.weak.masks)).max(-1).values
 
-    losses, stats = model.unsupervised_losses(unlabeled, Stage.SEMI_HYBRID)
+    with patch.object(model.student, "hungarian_match", wraps=model.student.hungarian_match) as matcher:
+        losses, stats = model.unsupervised_losses(unlabeled, Stage.SEMI_HYBRID)
+    assert matcher.call_count == 1
+    assert len(matcher.call_args.args[1]) == 2 * len(unlabeled.strong.images)
     assert stats["pseudo_count"] == expected.numel()
     torch.testing.assert_close(stats["pseudo_confidence_sum"], expected.sum())
     assert stats["pseudo_per_img"] == expected.shape[1]

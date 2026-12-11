@@ -41,10 +41,17 @@ class PseudoLabelGenerator:
     def __call__(self, out: DETROutput) -> PseudoLabels:
         scores, labels = self.probs_fn(out).max(-1)  # [B,Q]
         keep = scores > self.score_thr
+        batch_indices, query_indices = keep.cpu().nonzero(as_tuple=True)
+        counts = torch.bincount(batch_indices, minlength=keep.shape[0]).tolist()
+        batch_indices = batch_indices.to(out.pred_boxes.device)
+        query_indices = query_indices.to(out.pred_boxes.device)
+        boxes = out.pred_boxes[batch_indices, query_indices].float()
+        selected_labels = labels[batch_indices, query_indices]
+        selected_scores = scores[batch_indices, query_indices]
         return PseudoLabels(
-            boxes=[out.pred_boxes[b][keep[b]].float() for b in range(keep.shape[0])],
-            labels=[labels[b][keep[b]] for b in range(keep.shape[0])],
-            scores=[scores[b][keep[b]] for b in range(keep.shape[0])],
+            boxes=list(torch.split(boxes, counts)),
+            labels=list(torch.split(selected_labels, counts)),
+            scores=list(torch.split(selected_scores, counts)),
             keep_mask=keep,
         )
 

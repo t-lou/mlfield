@@ -18,7 +18,7 @@ from components.semi_detr.ema import build_teacher, copy_weights, ema_update
 from components.semi_detr.losses import OneToManyLoss
 from components.semi_detr.matching import one_to_many_assign, stage_weights
 from components.semi_detr.pseudo_labels import CostBasedMiner, PseudoLabelGenerator, PseudoLabels
-from components.semi_detr.semi_detr_defs import DETRAdapter, DETROutput, SemiDETRConfig, Stage
+from components.semi_detr.semi_detr_defs import DETRAdapter, DETROutput, SemiDETRConfig, Stage, Target
 
 
 class SemiDETR(nn.Module):
@@ -57,6 +57,31 @@ class SemiDETR(nn.Module):
         # self.teacher.matching_cost(out, pseudo targets). Needs the DETR matcher.
         raise NotImplementedError("PLM cost function not implemented; set plm_enabled=False or implement.")
 
+    def _match_student_views(
+        self,
+        out1: DETROutput,
+        tgt1: list[Target],
+        out2: DETROutput | None,
+        tgt2: list[Target] | None,
+        need_o2o: bool,
+        need_o2m: bool,
+        use_cqc: bool,
+    ) -> tuple[list[Tensor] | None, list[tuple[Tensor, Tensor]] | None, list[tuple[Tensor, Tensor]] | None]:
+        costs1 = self.student.matching_cost(out1, tgt1) if need_o2o or need_o2m or use_cqc else None
+        if use_cqc:
+            if out2 is None or tgt2 is None or costs1 is None:
+                raise RuntimeError("CQC matching requires predictions and targets for both student views")
+            costs2 = self.student.matching_cost(out2, tgt2)
+            combined_output = DETROutput(
+                torch.cat((out1.pred_logits, out2.pred_logits)),
+                torch.cat((out1.pred_boxes, out2.pred_boxes)),
+            )
+            combined_matches = self.student.hungarian_match(combined_output, tgt1 + tgt2, costs1 + costs2)
+            batch_size = len(tgt1)
+            return costs1, combined_matches[:batch_size], combined_matches[batch_size:]
+        matches1 = self.student.hungarian_match(out1, tgt1, costs1) if need_o2o else None
+        return costs1, matches1, None
+
     # ------------------------------------------------------------------ losses
     def supervised_losses(self, lab: LabeledBatch) -> dict[str, Tensor]:
         out = self.student(lab.images, lab.masks)
@@ -74,6 +99,7 @@ class SemiDETR(nn.Module):
 
         tgt1 = pl.to_targets(unl.weak.metas, unl.strong.metas)
         use_cqc = cfg.cqc_enabled and unl.strong2 is not None
+        tgt2 = pl.to_targets(unl.weak.metas, unl.strong2.metas) if use_cqc else None
         if use_cqc and unl.strong2.images.shape == unl.strong.images.shape:
             # one student forward for both strong views (same memory, fewer launches)
             nb = unl.strong.images.shape[0]
@@ -85,12 +111,15 @@ class SemiDETR(nn.Module):
             out1 = self.student(unl.strong.images, unl.strong.masks)
             out2 = self.student(unl.strong2.images, unl.strong2.masks) if use_cqc else None
 
-        # matching: cost matrices are computed once per view and shared by o2o / o2m / CQC
-        costs1 = m1 = None
-        if w_o2o > 0 or w_o2m > 0 or use_cqc:
-            costs1 = self.student.matching_cost(out1, tgt1)
-        if w_o2o > 0 or use_cqc:
-            m1 = self.student.hungarian_match(out1, tgt1, costs1)
+        costs1, m1, m2 = self._match_student_views(
+            out1,
+            tgt1,
+            out2,
+            tgt2,
+            w_o2o > 0,
+            w_o2m > 0,
+            use_cqc,
+        )
 
         losses: dict[str, Tensor] = {}
         if w_o2o > 0:
@@ -102,10 +131,14 @@ class SemiDETR(nn.Module):
                 losses[f"unsup_{k}"] = w_o2m * v
 
         if use_cqc:
-            tgt2 = pl.to_targets(unl.weak.metas, unl.strong2.metas)
-            m2 = self.student.hungarian_match(out2, tgt2)
             losses["unsup_cqc"] = cfg.cqc_weight * cqc_loss(
-                out1.query_embeds, out2.query_embeds, m1, m2, cfg.cqc_temperature, cfg.cqc_detach_target
+                out1.query_embeds,
+                out2.query_embeds,
+                m1,
+                m2,
+                cfg.cqc_temperature,
+                cfg.cqc_detach_target,
+                [len(target["boxes"]) for target in tgt1],
             )
 
         losses = {k: cfg.unsup_weight * v for k, v in losses.items()}
