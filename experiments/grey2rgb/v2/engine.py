@@ -28,8 +28,8 @@ def evaluate_loader(
     including v1 models, so both versions are scored by the exact same code."""
     was_training = model.training
     model.eval()
-    totals: dict[str, float] = {}
-    per_image: dict[str, list[float]] = {}
+    totals: dict[str, torch.Tensor] = {}
+    per_image: dict[str, list[torch.Tensor]] = {}
     count = 0
     for i, batch in enumerate(loader):
         rgb = to_float(batch, device)
@@ -38,9 +38,9 @@ def evaluate_loader(
             pred = model(normalize_l(input_l))
         pred_ab = pred.float() * AB_SCALE
         for name, values in compute_metrics_v2(input_l, pred_ab, rgb, teacher).items():
-            totals[name] = totals.get(name, 0.0) + values.sum().item()
+            totals[name] = totals.get(name, 0.0) + values.sum()  # device tensor: no sync per batch
             if keep_per_image:
-                per_image.setdefault(name, []).extend(values.tolist())
+                per_image.setdefault(name, []).append(values)
         count += rgb.shape[0]
 
         if i == 0 and preview_path is not None and preview_images > 0:
@@ -49,4 +49,5 @@ def evaluate_loader(
             colored = lab_to_rgb(torch.cat((input_l[:n], pred_ab[:n]), dim=1))
             save_image(torch.cat((gray, colored, rgb[:n])), preview_path, nrow=n)  # rows: input, prediction, truth
     model.train(was_training)
-    return {name: total / count for name, total in totals.items()}, (per_image if keep_per_image else None)
+    means = {name: float(total) / count for name, total in totals.items()}
+    return means, ({name: torch.cat(chunks).tolist() for name, chunks in per_image.items()} if keep_per_image else None)

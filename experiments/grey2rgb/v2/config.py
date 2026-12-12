@@ -29,6 +29,9 @@ class SemanticConfig:
     checkpoint: str | None = None
     variant: str = "auto"
     input_size: int = 224
+    recompute_grad: bool = (
+        False  # recompute the teacher in backward of the perceptual loss: -activations, +~50% teacher time
+    )
     random_init: bool = False  # control experiment: same architecture, random frozen weights (see ablations)
 
 
@@ -72,6 +75,7 @@ class TrainConfig(V1TrainConfig):
     freeze_init_steps: int = 0  # keep warm-started weights frozen while the new modules adapt
     init_lr_mult: float = 1.0  # lr multiplier of warm-started weights afterwards (e.g. 0.3)
     best_metric: str = "delta_e"  # lower is better; any key of the validation metrics
+    channels_last: bool = False  # NHWC memory format: usually faster convolutions with AMP on GPUs, not measured here
 
 
 @dataclass

@@ -58,6 +58,8 @@ class Trainer:
         self.augment = LuminanceAugment(cfg.augment, t.seed)
 
         self.model = build_model(cfg.model).to(self.device)
+        if t.channels_last:
+            self.model.to(memory_format=torch.channels_last)
         self.init_loaded: set[str] = set()
         if t.init_from:
             report = load_pretrained(self.model, t.init_from)
@@ -70,7 +72,12 @@ class Trainer:
         self.forward_model = torch.compile(self.model) if t.compile else self.model
         self.criterion = ColorizationLossV2(cfg.loss, self.teacher)
 
-        self.optimizer = torch.optim.AdamW(self._param_groups(), lr=t.lr, betas=(0.9, 0.99))
+        self.optimizer = torch.optim.AdamW(
+            self._param_groups(),
+            lr=t.lr,
+            betas=(0.9, 0.99),
+            fused=self.device.type == "cuda",  # one kernel, no per-tensor launches
+        )
         mults = [g["lr_mult"] for g in self.optimizer.param_groups]
         self.scheduler = torch.optim.lr_scheduler.LambdaLR(
             self.optimizer,
@@ -143,6 +150,11 @@ class Trainer:
         self.step, self.best = ckpt["step"], ckpt["best"]
         logger.info(f"Resumed from {path} at step {self.step}")
 
+    def _finite(self, value: float) -> float:
+        if not math.isfinite(value) and self.amp != "fp16":  # fp16 + GradScaler skips overflowing steps by design
+            raise FloatingPointError(f"Non-finite loss in the steps up to {self.step}")
+        return value
+
     def _log_record(self, record: dict):
         with open(self.output_dir / "metrics.jsonl", "a") as f:
             f.write(json.dumps({"step": self.step, **record}) + "\n")
@@ -180,21 +192,22 @@ class Trainer:
             generator=torch.Generator().manual_seed(t.seed),
         )
         self.model.train()
-        start, running, since = time.time(), 0.0, 0
+        start, since = time.time(), 0
+        running = torch.zeros((), device=self.device)  # stays on the device: no host sync per step
         for batch in loader:
             if self.step == self.freeze_steps:
                 self._set_init_frozen(False)
             rgb = to_float(batch, self.device)
             input_l, target_ab = split_batch(rgb, d.gray_mode)
             model_input = self.augment(normalize_l(input_l), self.step)  # robustness: input only
+            if t.channels_last:
+                model_input = model_input.contiguous(memory_format=torch.channels_last)
             with autocast(self.device, self.amp):
                 if wants_aux:
                     pred, aux = self.forward_model(model_input, return_aux=True)
                 else:
                     pred, aux = self.forward_model(model_input), None
             loss, parts = self.criterion(pred, target_ab, input_l, rgb, aux)
-            if not torch.isfinite(loss) and self.amp != "fp16":
-                raise FloatingPointError(f"Non-finite loss at step {self.step}")
 
             self.optimizer.zero_grad(set_to_none=True)
             self.scaler.scale(loss).backward()
@@ -205,13 +218,15 @@ class Trainer:
             self.scheduler.step()
             self.step += 1
             update_ema(self.ema, self.model, self.step, t.ema_decay)
-            running += loss.item()
+            running += loss.detach()
             since += 1
 
+            # Host syncs only where a value is needed anyway; a NaN stays in ``running`` until it is checked.
             if self.step % t.log_every == 0:
+                mean_loss = self._finite(running.item() / since)
                 record = {
                     "split": "train",
-                    "loss": running / since,
+                    "loss": mean_loss,
                     **{k: v.item() for k, v in parts.items()},
                     "grad_norm": grad_norm.item(),
                     "lr": max(self.scheduler.get_last_lr()),
@@ -219,10 +234,13 @@ class Trainer:
                 }
                 self._log_record(record)
                 logger.info(f"step {self.step}/{t.max_steps} loss={record['loss']:.4f} lr={record['lr']:.2e}")
-                start, running, since = time.time(), 0.0, 0
+                start, since = time.time(), 0
+                running.zero_()
             if self.step % t.val_every == 0 or self.step == t.max_steps:
+                self._finite(running.item())
                 self.validate()
             if self.step % t.save_every == 0 or self.step == t.max_steps:
+                self._finite(running.item())
                 self._save("last.pt")
             if t.keep_every and self.step % t.keep_every == 0:
                 self._save(f"step_{self.step:07d}.pt")

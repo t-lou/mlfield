@@ -7,13 +7,27 @@ runs both versions and their outputs can be compared on the same folder.
 import argparse
 from pathlib import Path
 
+import torch
 from components.utils.logger import configure_logger, logger
 from components.utils.train_utils import get_device
 from PIL import Image
+from torch import nn
 
 from experiments.grey2rgb.v1.colorize import EXTS, colorize_image
 
 from .checkpoint import load_model
+
+
+class _Bf16(nn.Module):
+    """Runs the model under bfloat16 autocast, returns float32 (faster and lighter on GPUs; tiny numeric differences)."""
+
+    def __init__(self, model: nn.Module, device: torch.device):
+        super().__init__()
+        self.model, self.device = model, device
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        with torch.autocast(self.device.type, dtype=torch.bfloat16):
+            return self.model(x).float()
 
 
 def main():
@@ -22,11 +36,14 @@ def main():
     parser.add_argument("--input", required=True, help="image file or folder")
     parser.add_argument("--output", required=True, help="output folder")
     parser.add_argument("--size", type=int, help="shorter side used for color prediction")
+    parser.add_argument("--amp", choices=["off", "bf16"], default="off")
     args = parser.parse_args()
 
     configure_logger("colorization v2 inference")
     device = get_device()
     model, cfg = load_model(args.checkpoint, device)
+    if args.amp == "bf16":
+        model = _Bf16(model, device)
     source = Path(args.input)
     root = source if source.is_dir() else source.parent
     paths = sorted(p for p in source.rglob("*") if p.suffix.lower() in EXTS) if source.is_dir() else [source]

@@ -3,6 +3,7 @@
 import torch
 import torch.nn.functional as F
 from components.vit.teacher_models import TeacherModel, create_teacher_model
+from torch.utils.checkpoint import checkpoint
 
 from .config import SemanticConfig
 
@@ -20,6 +21,7 @@ class SemanticTeacher:
         )
         if teacher is None:
             raise ValueError("SemanticTeacher needs semantic.teacher != 'none'")
+        self.recompute_grad = cfg.recompute_grad
         self.teacher = teacher.to(device)
         self.teacher.eval()
         for p in self.teacher.parameters():
@@ -37,6 +39,11 @@ class SemanticTeacher:
         """
         if not grad:
             return self.teacher.extract_features(rgb)[0]
+        if self.recompute_grad and torch.is_grad_enabled():
+            return checkpoint(self._features_with_grad, rgb, use_reentrant=False)
+        return self._features_with_grad(rgb)
+
+    def _features_with_grad(self, rgb: torch.Tensor) -> torch.Tensor:
         return type(self.teacher).extract_features.__wrapped__(self.teacher, rgb)[0]
 
 

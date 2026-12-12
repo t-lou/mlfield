@@ -51,6 +51,11 @@ warm-started weights. The ablation `ctx_full_warm_v1` measures whether this beat
 
 ## Behaviour to be aware of
 
+- Performance options do not change checkpoints or results: `model.memory_efficient` and `model.fused_upsample`
+  keep the state-dict keys and shapes (checkpoints from before this change load unchanged; the keys are not in
+  old configs and default to on). The non-finite-loss check now fires at the next log/validation/save step
+  instead of the very step it occurs.
+
 - With default loss weights (0) and `augment.enabled=false`, v2 trains with exactly the v1 objective.
   Turning on the semantic terms requires a teacher checkpoint (`semantic.teacher`, `semantic.checkpoint`);
   config validation fails early otherwise.

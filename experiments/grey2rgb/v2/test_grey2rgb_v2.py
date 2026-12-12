@@ -437,3 +437,73 @@ def test_trainer_with_real_teacher_class_and_semantic_losses(tmp_path):
     assert {"perceptual", "distill"} <= set(records[0]) and "sem_dist" in [r for r in records if r["split"] == "val"][
         -1
     ]
+
+
+# --- performance options ------------------------------------------------------------------------------------
+
+
+def test_teacher_recompute_grad_gives_the_same_gradients(tmp_path):
+    from components.vit.dino_defs import DINOConfig
+    from components.vit.dino_model import DINOModel
+
+    from .config import SemanticConfig
+    from .teacher import SemanticTeacher
+
+    dino = DINOConfig(
+        embed_dim=192, depth=2, num_heads=3, teacher_base_res=32, out_dim=4, hidden_dim=8, bottleneck_dim=4
+    )
+    path = tmp_path / "teacher.pth"
+    torch.save({"teacher": DINOModel(dino).state_dict()}, path)
+    plain = SemanticTeacher(SemanticConfig("dino", str(path), "auto", 32), torch.device("cpu"))
+    lean = SemanticTeacher(SemanticConfig("dino", str(path), "auto", 32, recompute_grad=True), torch.device("cpu"))
+    x = torch.rand(2, 3, 40, 40)
+    results = []
+    for teacher in (plain, lean):
+        image = x.clone().requires_grad_(True)
+        features = teacher.features(image, grad=True)
+        features.square().sum().backward()
+        results.append((features.detach(), image.grad))
+    assert torch.allclose(results[0][0], results[1][0]) and torch.allclose(results[0][1], results[1][1], atol=1e-6)
+
+
+def test_channels_last_trainer_runs_and_matches_default_outputs(tmp_path):
+    data = make_images(tmp_path / "data")
+    base = [f'data.train_paths=["{data}"]']
+    trainer = run_trainer(tiny_config(tmp_path, "cl", extra=[*base, "train.channels_last=true"]))
+    assert trainer.model.stem.weight.is_contiguous(memory_format=torch.channels_last)
+    x = torch.randn(2, 1, 32, 32)
+    plain = build_model(trainer.cfg.model).eval()
+    plain.load_state_dict(trainer.model.state_dict())
+    torch.testing.assert_close(
+        trainer.model.eval()(x.contiguous(memory_format=torch.channels_last)), plain(x), atol=1e-5, rtol=1e-4
+    )
+
+
+def test_non_finite_loss_is_caught_at_the_next_log_boundary(tmp_path, monkeypatch):
+    from . import trainer as trainer_module
+
+    data = make_images(tmp_path / "data")
+    cfg = tiny_config(tmp_path, "nan", extra=[f'data.train_paths=["{data}"]'])
+    trainer = trainer_module.Trainer(cfg)
+    real = trainer.criterion
+    trainer.criterion = lambda *a, **k: (real(*a, **k)[0] * float("nan"), {})  # log_every=1 in the tiny config
+    with pytest.raises(FloatingPointError):
+        trainer.fit()
+
+
+def test_evaluate_loader_accumulates_on_device_and_matches_per_image(tmp_path):
+    from experiments.grey2rgb.v1.data import build_datasets
+
+    from .engine import build_val_loader, evaluate_loader
+
+    data = make_images(tmp_path / "data")
+    cfg = tiny_config(tmp_path, "ev", extra=[f'data.train_paths=["{data}"]'])
+    _, val_set = build_datasets(cfg.data, 0)
+    model = build_model(cfg.model).eval()
+    loader = build_val_loader(val_set, 2, 0)
+    means, per_image = evaluate_loader(
+        model, loader, torch.device("cpu"), cfg.data.gray_mode, "off", keep_per_image=True
+    )
+    assert all(len(v) == len(val_set) for v in per_image.values())
+    for name, values in per_image.items():
+        assert abs(sum(values) / len(values) - means[name]) < 1e-4 * max(1.0, abs(means[name]))

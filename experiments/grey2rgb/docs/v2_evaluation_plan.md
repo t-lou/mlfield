@@ -67,7 +67,7 @@ panel carry the decision.
 | OOD (each) | gross_error | | | | | |
 | OOD (each) | sem_dist | | | | | |
 | OOD (each) | colorfulness / target | | | | | |
-| cost | parameters, ms/image at 256 px and 512 px, peak train memory | | | | | |
+| cost | parameters (v1 33.9M vs v2 55.1M, small), ms/image and peak train memory on the target GPU (`v2.benchmark`; CPU numbers are in `v2/README.md`) | | | | | |
 
 ## Ablations
 

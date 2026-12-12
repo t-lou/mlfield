@@ -113,11 +113,14 @@ python -m experiments.grey2rgb.v2.ablations --list
 | `model.scene_tokens` | 16 (preset) | learned summary tokens; 0 = plain transformer, no decoder fusion |
 | `model.fusion_stages` | 2 | coarse decoder stages that query the scene tokens |
 | `model.refine_blocks` | 2 | full-resolution residual blocks; 0 = off |
-| `semantic.*` | teacher `none` | frozen SSL teacher (`dino`, `dino-v2`, `mae`, `ijepa`), checkpoint, variant, input size, `random_init` (control: random frozen weights) |
+| `model.memory_efficient` | true | recompute GroupNorm+SiLU in backward (identical results, fewer saved activations) |
+| `model.fused_upsample` | true | decoder up-convolution evaluated at low resolution (identical results, less compute and memory) |
+| `semantic.*` | teacher `none` | frozen SSL teacher (`dino`, `dino-v2`, `mae`, `ijepa`), checkpoint, variant, input size, `recompute_grad` (teacher recomputed in backward: less memory, more time), `random_init` (control: random frozen weights) |
 | `loss.perceptual_weight` / `distill_weight` | 0.0 | 0 keeps the v1 loss exactly |
 | `augment.*` | off | luminance augmentation |
 | `pretrain.*` | | masked-luminance stage A |
 | `train.init_from`, `freeze_init_steps`, `init_lr_mult`, `best_metric` | none, 0, 1.0, `delta_e` | warm start and model selection |
+| `train.channels_last` | false | NHWC memory format (intended for GPUs with AMP; not measured on a GPU) |
 
 All v1 keys (`data.*`, `train.*`, `loss.smooth_l1_beta`, ...) are unchanged. With defaults, `ctxunet` + v1 loss
 is "architecture only".
@@ -136,11 +139,45 @@ with all features plus resume, the real `SemanticTeacher` with a tiny DINO check
 pretraining, `evaluate` / `compare` / `colorize` / `ablations` CLIs. These tests prove that the code runs and
 that the migration claims hold; they say nothing about colorization quality.
 
-## Cost
+## Cost and performance
 
 Parameters (measured, same presets as v1): tiny 9.3M -> 14.9M, small 33.9M -> 55.1M, base 60.3M -> 119.0M
 (x1.6 to x2.0). A better v2 could therefore be "just more capacity"; the ablation `res_param_matched`
-(v1 widened to ~53M) exists to tell. Inference time and memory are not measured yet.
+(v1 widened to ~53M) exists to tell.
+
+Measured with `python -m experiments.grey2rgb.v2.benchmark` (small preset, batch 8, 128 px crops, random weights,
+**CPU with 2 threads, no GPU**, best of 2 runs; times vary by about +-5% between runs):
+
+| Configuration (percentages vs. "v2 before") | saved activations | peak memory | train step | inference 256 px | inference 512 px |
+|---|---|---|---|---|---|
+| v1 | 1424 MB | 3761 MB | 3303 ms | 507 ms | 2064 ms |
+| v2 before optimization | 1969 MB | 5009 MB | 4202 ms | 645 ms | 2450 ms |
+| **v2 now (defaults)** | **1425 MB (-28%)** | **3913 MB (-22%)** | 3993 ms (-5%) | 610 ms (-5%) | 2393 ms (-2%) |
+| v2 now + `model.activation_checkpointing=true` | 583 MB (-70%) | 2379 MB (-53%) | 5082 ms (+21%) | 599 ms | 2585 ms |
+| v2 now + `train.channels_last=true` (CPU) | 1425 MB | 3947 MB | 4963 ms (+18%) | 725 ms | 2933 ms |
+| v2 before, bf16 autocast | 1044 MB | 3208 MB | 1975 ms | 385 ms | 1606 ms |
+| v2 now, bf16 autocast | 767 MB (-27%) | 2727 MB (-15%) | 1942 ms (-2%) | 395 ms | 1593 ms |
+
+Reading it:
+- The default optimizations (`memory_efficient`, `fused_upsample`) reduce memory by about a quarter at identical
+  results and leave v2 at the memory level of v1 despite 1.6x the parameters. The speed gain on this CPU is
+  within the noise; do not expect more than a few percent.
+- Whole-stage checkpointing (`model.activation_checkpointing`) is the lever when memory is the limit: 59% fewer
+  saved activations than the new defaults (1425 -> 583 MB) for about +27% step time (3993 -> 5082 ms).
+- `train.channels_last` was slower on CPU. It is meant for GPUs with AMP, where it is usually faster; it has not
+  been measured on a GPU, so benchmark it there before enabling.
+- bf16 autocast gave a 2x speedup on this CPU (hardware dependent); on CUDA the trainer already uses AMP.
+- Not measured, because no GPU was available: GPU step time, fused AdamW and the removal of per-step host
+  syncs in the trainer (the effect is on GPU throughput), `torch.compile`.
+
+What changed for performance (all with identical results, covered by tests):
+- `EfficientResBlock`: GroupNorm + SiLU are recomputed in backward instead of stored (same state-dict keys).
+- `UpsampleConv`: the decoder's "upsample x2, then 3x3 conv" is computed at low resolution (exact folding into
+  four 2x2 kernels, same weights, no upsampled feature map kept for backward).
+- Trainer: no host synchronization per step (loss accumulated on the device; the non-finite check happens at
+  the next log, validation or save step), fused AdamW on CUDA, validation metrics accumulated on the device.
+- Opt-in: `semantic.recompute_grad` (teacher activations of the perceptual loss: 367 MB less per 8 images for a
+  ViT-S at 224 px, about +50% time on the teacher part), `train.channels_last`, `colorize --amp bf16`.
 
 ## Known risks and limits
 

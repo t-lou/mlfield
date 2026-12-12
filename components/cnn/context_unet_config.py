@@ -16,4 +16,6 @@ class ContextUNetConfig(ResUNetConfig):
     scene_tokens: int = 16  # learned global summary tokens; 0 = no scene tokens (and no decoder fusion)
     fusion_stages: int = 2  # decoder stages (from the coarsest) that query the scene tokens
     refine_blocks: int = 2  # full-resolution residual blocks that also see the raw input (local strengthening)
+    memory_efficient: bool = True  # recompute GroupNorm+SiLU in backward (same outputs/keys, fewer saved activations)
+    fused_upsample: bool = True  # decoder up-convolution at low resolution (exact, same weights, less compute/memory)
     semantic_dim: int = 0  # > 0: extra 1x1 head on the context output for feature distillation (training only)
