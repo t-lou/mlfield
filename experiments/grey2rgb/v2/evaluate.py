@@ -34,7 +34,9 @@ def main():
     parser.add_argument("--teacher-checkpoint")
     args = parser.parse_args()
 
-    configure_logger("colorization v2 evaluate")
+    output = Path(args.output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    configure_logger("colorization v2 evaluate", log_dir=output)
     device = get_device()
     model, cfg = load_model(args.checkpoint, device, use_ema=not args.no_ema)
     d = cfg.data
@@ -45,8 +47,6 @@ def main():
     )
     sets = {"in_dist": args.data, **{n: [p] for n, p in (item.split("=", 1) for item in args.ood)}}
 
-    output = Path(args.output_dir)
-    output.mkdir(parents=True, exist_ok=True)
     amp = "off" if device.type == "cpu" else "bf16"
     report, per_image = {}, {}
     for name, paths in sets.items():

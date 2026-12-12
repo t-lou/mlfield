@@ -90,7 +90,7 @@ python -m experiments.grey2rgb.v2.train --preset small --data /data/photos --out
 
 # full recipe
 python -m experiments.grey2rgb.v2.train --preset small --data /data/photos --output-dir runs/v2_full \
-    --config experiments/grey2rgb/v2/configs/full.json --set semantic.checkpoint=/path/to/dino
+    --config experiments/grey2rgb/v2/configs/full.yaml --set semantic.checkpoint=/path/to/dino
 
 # warm start from v1
 python -m experiments.grey2rgb.v2.train --preset small --data /data/photos --init-from runs/v1/best.pt \

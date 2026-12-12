@@ -46,6 +46,7 @@ class Trainer:
         if not resume and (self.output_dir / "last.pt").exists():
             raise FileExistsError(f"{self.output_dir} already has last.pt: use --resume or a new train.output_dir")
         save_config(cfg, self.output_dir / "config.json")
+        save_config(cfg, self.output_dir / "config.yaml")
 
         self.train_set, val_set = build_datasets(cfg.data, t.seed)
         self.val_loader = build_val_loader(val_set, cfg.data.batch_size, cfg.data.num_workers)

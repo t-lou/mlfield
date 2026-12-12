@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from components.cnn.context_unet_config import ContextUNetConfig
+from components.utils.config import dump_yaml, load_yaml
 
 from experiments.grey2rgb.v1.config import DataConfig, _update
 from experiments.grey2rgb.v1.config import LossConfig as V1LossConfig
@@ -117,9 +118,14 @@ def load_config(
     overrides: list[str] | None = None,
     base: dict | None = None,
 ) -> ColorizationConfigV2:
-    """Precedence: defaults < ``base`` or JSON file < preset < ``section.key=value`` overrides (as in v1)."""
+    """Precedence: defaults < ``base`` or JSON/YAML file < preset < ``section.key=value`` overrides (as in v1)."""
     if path:
-        base = json.loads(Path(path).read_text())
+        config_path = Path(path)
+        if config_path.suffix.lower() in {".yaml", ".yml"}:
+            cfg = load_yaml(config_path, ColorizationConfigV2)
+            base = asdict(cfg)
+        else:
+            base = json.loads(config_path.read_text(encoding="utf-8"))
     cfg = config_from_dict(base or {})
     if preset:
         _update(cfg.model, MODEL_PRESETS[preset])
@@ -145,4 +151,8 @@ def validate(cfg: ColorizationConfigV2):
 
 
 def save_config(cfg: ColorizationConfigV2, path: Path):
-    path.write_text(json.dumps(asdict(cfg), indent=2))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.suffix.lower() in {".yaml", ".yml"}:
+        dump_yaml(cfg, path)
+    else:
+        path.write_text(json.dumps(asdict(cfg), indent=2), encoding="utf-8")

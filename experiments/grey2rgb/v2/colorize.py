@@ -39,7 +39,9 @@ def main():
     parser.add_argument("--amp", choices=["off", "bf16"], default="off")
     args = parser.parse_args()
 
-    configure_logger("colorization v2 inference")
+    output = Path(args.output)
+    output.mkdir(parents=True, exist_ok=True)
+    configure_logger("colorization v2 inference", log_dir=output)
     device = get_device()
     model, cfg = load_model(args.checkpoint, device)
     if args.amp == "bf16":

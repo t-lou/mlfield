@@ -40,7 +40,9 @@ def main():
     parser.add_argument("--size", type=int, help="shorter side used for color prediction")
     args = parser.parse_args()
 
-    configure_logger("colorization inference")
+    output = Path(args.output)
+    output.mkdir(parents=True, exist_ok=True)
+    configure_logger("colorization inference", log_dir=output)
     device = get_device()
     model, cfg = load_model(args.checkpoint, device)
     source = Path(args.input)

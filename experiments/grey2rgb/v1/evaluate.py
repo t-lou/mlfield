@@ -22,7 +22,9 @@ def main():
     parser.add_argument("--no-ema", action="store_true")
     args = parser.parse_args()
 
-    configure_logger("colorization evaluate")
+    output = Path(args.output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    configure_logger("colorization evaluate", log_dir=output)
     device = get_device()
     model, cfg = load_model(args.checkpoint, device, use_ema=not args.no_ema)
     d = cfg.data
@@ -31,8 +33,6 @@ def main():
     dataset = CropDataset(base, list(range(len(base))), d.image_size, substitute=False)
     loader = build_val_loader(dataset, args.batch_size or d.batch_size, d.num_workers)
 
-    output = Path(args.output_dir)
-    output.mkdir(parents=True, exist_ok=True)
     amp = "off" if device.type == "cpu" else "bf16"
     metrics = evaluate(model, loader, device, d.gray_mode, amp, output / "preview.png")
     report = {"checkpoint": args.checkpoint, "data": args.data, "images": len(dataset), "metrics": metrics}

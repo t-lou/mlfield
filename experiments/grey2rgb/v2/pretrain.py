@@ -8,6 +8,7 @@ skipped automatically).
 
 import argparse
 import copy
+import json
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -52,6 +53,7 @@ def pretrain(cfg):
     out = Path(t.output_dir)
     out.mkdir(parents=True, exist_ok=True)
     save_config(cfg, out / "config.json")
+    save_config(cfg, out / "config.yaml")
 
     train_set, _ = build_datasets(d, t.seed)
     model = build_model(cfg.model, out_channels=1).to(device)
@@ -103,10 +105,11 @@ def main():
     parser.add_argument("--set", nargs="*", default=[], metavar="section.key=value", dest="overrides")
     args = parser.parse_args()
 
-    configure_logger("colorization v2 pretrain")
     cfg = load_config(args.config, args.preset, args.overrides)
     cfg.data.train_paths = args.data
     cfg.train.output_dir = args.output_dir
+    configure_logger("colorization v2 pretrain", log_dir=cfg.train.output_dir)
+    logger.info("Pretraining setup:\n%s", json.dumps(asdict(cfg), indent=2))
     pretrain(cfg)
 
 

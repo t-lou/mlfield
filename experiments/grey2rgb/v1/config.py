@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from pathlib import Path
 
 from components.cnn.res_unet_config import ResUNetConfig
+from components.utils.config import dump_yaml, load_yaml
 
 
 @dataclass
@@ -96,9 +97,14 @@ def load_config(
     overrides: list[str] | None = None,
     base: dict | None = None,
 ):
-    """Precedence: defaults < ``base`` or JSON file < preset < ``section.key=value`` overrides."""
+    """Precedence: defaults < ``base`` or JSON/YAML file < preset < ``section.key=value`` overrides."""
     if path:
-        base = json.loads(Path(path).read_text())
+        config_path = Path(path)
+        if config_path.suffix.lower() in {".yaml", ".yml"}:
+            cfg = load_yaml(config_path, ColorizationConfig)
+            base = asdict(cfg)
+        else:
+            base = json.loads(config_path.read_text(encoding="utf-8"))
     cfg = config_from_dict(base or {})
     if preset:
         _update(cfg.model, MODEL_PRESETS[preset])
@@ -115,4 +121,8 @@ def load_config(
 
 
 def save_config(cfg: ColorizationConfig, path: Path):
-    path.write_text(json.dumps(asdict(cfg), indent=2))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.suffix.lower() in {".yaml", ".yml"}:
+        dump_yaml(cfg, path)
+    else:
+        path.write_text(json.dumps(asdict(cfg), indent=2), encoding="utf-8")

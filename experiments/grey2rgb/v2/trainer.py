@@ -52,6 +52,7 @@ class Trainer:
         if self.teacher is not None and cfg.loss.distill_weight > 0:
             cfg.model.semantic_dim = self.teacher.dim  # stored in config.json, so the model can be rebuilt
         save_config(cfg, self.output_dir / "config.json")
+        save_config(cfg, self.output_dir / "config.yaml")
 
         self.train_set, val_set = build_datasets(cfg.data, t.seed)  # v1 pipeline, unchanged
         self.val_loader = build_val_loader(val_set, cfg.data.batch_size, cfg.data.num_workers)
