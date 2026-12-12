@@ -50,8 +50,7 @@ class Trainer:
 
         self.teacher = SemanticTeacher(cfg.semantic, self.device) if cfg.semantic.teacher != "none" else None
         if self.teacher is not None and cfg.loss.distill_weight > 0:
-            cfg.model.semantic_dim = self.teacher.dim  # stored in config.json, so the model can be rebuilt
-        save_config(cfg, self.output_dir / "config.json")
+            cfg.model.semantic_dim = self.teacher.dim  # stored in config.yaml, so the model can be rebuilt
         save_config(cfg, self.output_dir / "config.yaml")
 
         self.train_set, val_set = build_datasets(cfg.data, t.seed)  # v1 pipeline, unchanged

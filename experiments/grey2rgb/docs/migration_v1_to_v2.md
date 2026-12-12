@@ -6,7 +6,7 @@
   `data.*` settings give the same validation images, so v1 and v2 runs are comparable image by image.
 - Model contract: normalized L in, `ab / 110` out. `v1.colorize.colorize_image` runs v2 models unchanged.
 - Color space, metrics (`delta_e`, `ab_mae`, `ab_acc_10`, `psnr`, `ssim`, `colorfulness`), previews, run outputs
-  (`config.json`, `metrics.jsonl`, `previews/`, `last.pt`, `best.pt`), checkpoint format, resume behaviour.
+  (`config.yaml`, `metrics.jsonl`, `previews/`, `last.pt`, `best.pt`), checkpoint format, resume behaviour.
 - `train.*` and `data.*` option names, `--set section.key=value`, `--preset tiny|small|base`.
 
 ## What changed

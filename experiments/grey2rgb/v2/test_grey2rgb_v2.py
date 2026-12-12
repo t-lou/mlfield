@@ -17,7 +17,7 @@ from experiments.grey2rgb.v1.model import build_model as build_v1_model
 from .augment import LuminanceAugment
 from .checkpoint import load_model, load_pretrained
 from .compare import paired_bootstrap, verdict
-from .config import AugmentConfig, config_from_dict, load_config
+from .config import AugmentConfig, config_from_dict, load_config, save_config
 from .losses import ColorizationLossV2
 from .metrics import compute_metrics_v2
 from .model import build_model
@@ -67,13 +67,23 @@ def tiny_config(tmp_path, name="run", extra=(), base=None):
 
 def test_config_round_trip_and_unknown_key():
     cfg = load_config(preset="tiny", overrides=["loss.distill_weight=0", "augment.enabled=true"])
-    again = config_from_dict(json.loads(json.dumps(asdict(cfg))))
+    again = config_from_dict(asdict(cfg))
     assert asdict(again) == asdict(cfg) and cfg.version == 2 and cfg.model.context_depth == 2
     predefined = load_config("experiments/grey2rgb/v2/configs/full.yaml")
     assert predefined.model.name == "ctxunet"
     assert predefined.model.context_depth == 6
     with pytest.raises(KeyError):
         load_config(overrides=["model.nope=1"])
+
+
+def test_missing_yaml_creates_default_and_save_round_trip(tmp_path):
+    path = tmp_path / "missing.yaml"
+    cfg = load_config(str(path))
+    assert path.exists()
+    saved = tmp_path / "saved.yaml"
+    save_config(cfg, saved)
+    again = load_config(str(saved))
+    assert asdict(again) == asdict(cfg)
 
 
 def test_semantic_losses_require_teacher():

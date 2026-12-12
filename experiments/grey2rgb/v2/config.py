@@ -1,9 +1,10 @@
 """v2 configuration. Data, loss and train sections extend the frozen v1 dataclasses; new sections are
 ``semantic`` (frozen SSL teacher), ``augment`` (luminance robustness) and ``pretrain`` (masked luminance)."""
 
-import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
+
+import yaml
 
 from components.cnn.context_unet_config import ContextUNetConfig
 from components.utils.config import dump_yaml, load_yaml
@@ -121,22 +122,19 @@ def load_config(
     overrides: list[str] | None = None,
     base: dict | None = None,
 ) -> ColorizationConfigV2:
-    """Precedence: defaults < ``base`` or JSON/YAML file < preset < ``section.key=value`` overrides (as in v1)."""
-    if path:
-        config_path = Path(path)
-        if config_path.suffix.lower() in {".yaml", ".yml"}:
-            cfg = load_yaml(config_path, ColorizationConfigV2)
-            base = asdict(cfg)
-        else:
-            base = json.loads(config_path.read_text(encoding="utf-8"))
-    cfg = config_from_dict(base or {})
+    """Precedence: defaults < YAML file < preset < ``section.key=value`` overrides (as in v1)."""
+    if base is not None:
+        cfg = config_from_dict(base)
+    elif path:
+        cfg = load_yaml(Path(path), ColorizationConfigV2)
+    else:
+        cfg = ColorizationConfigV2()
     if preset:
         _update(cfg.model, MODEL_PRESETS[preset])
     for item in overrides or []:
         key, raw = item.split("=", 1)
-        try:
-            value = json.loads(raw)
-        except json.JSONDecodeError:
+        value = yaml.safe_load(raw)
+        if value is None:
             value = raw
         for part in reversed(key.split(".")):
             value = {part: value}
@@ -155,7 +153,4 @@ def validate(cfg: ColorizationConfigV2):
 
 def save_config(cfg: ColorizationConfigV2, path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.suffix.lower() in {".yaml", ".yml"}:
-        dump_yaml(cfg, path)
-    else:
-        path.write_text(json.dumps(asdict(cfg), indent=2), encoding="utf-8")
+    dump_yaml(cfg, path)

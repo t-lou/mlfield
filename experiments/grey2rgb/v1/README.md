@@ -52,7 +52,7 @@ exactly. If your gray inputs come from `PIL.convert("L")` or similar (BT.601), t
 `data.gray_mode=luma`.
 
 ## Outputs of a run
-`config.json`, `metrics.jsonl`, `previews/step_*.png` (rows: input, prediction, ground truth),
+`config.yaml`, `metrics.jsonl`, `previews/step_*.png` (rows: input, prediction, ground truth),
 `last.pt` (resume), `best.pt` (lowest validation delta E).
 
 ## Metrics

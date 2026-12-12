@@ -1,8 +1,9 @@
-"""Configuration dataclasses, model presets, JSON loading and CLI overrides."""
+"""Configuration dataclasses, model presets, YAML loading and CLI overrides."""
 
-import json
-from dataclasses import asdict, dataclass, field, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
+
+import yaml
 
 from components.cnn.res_unet_config import ResUNetConfig
 from components.definitions.train_config import TrainConfig
@@ -93,22 +94,19 @@ def load_config(
     overrides: list[str] | None = None,
     base: dict | None = None,
 ):
-    """Precedence: defaults < ``base`` or JSON/YAML file < preset < ``section.key=value`` overrides."""
-    if path:
-        config_path = Path(path)
-        if config_path.suffix.lower() in {".yaml", ".yml"}:
-            cfg = load_yaml(config_path, ColorizationConfig)
-            base = asdict(cfg)
-        else:
-            base = json.loads(config_path.read_text(encoding="utf-8"))
-    cfg = config_from_dict(base or {})
+    """Precedence: defaults < YAML file < preset < ``section.key=value`` overrides."""
+    if base is not None:
+        cfg = config_from_dict(base)
+    elif path:
+        cfg = load_yaml(Path(path), ColorizationConfig)
+    else:
+        cfg = ColorizationConfig()
     if preset:
         _update(cfg.model, MODEL_PRESETS[preset])
     for item in overrides or []:
         key, raw = item.split("=", 1)
-        try:
-            value = json.loads(raw)
-        except json.JSONDecodeError:
+        value = yaml.safe_load(raw)
+        if value is None:
             value = raw
         for part in reversed(key.split(".")):
             value = {part: value}
@@ -118,7 +116,4 @@ def load_config(
 
 def save_config(cfg: ColorizationConfig, path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.suffix.lower() in {".yaml", ".yml"}:
-        dump_yaml(cfg, path)
-    else:
-        path.write_text(json.dumps(asdict(cfg), indent=2), encoding="utf-8")
+    dump_yaml(cfg, path)

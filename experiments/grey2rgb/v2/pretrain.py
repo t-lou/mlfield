@@ -8,12 +8,12 @@ skipped automatically).
 
 import argparse
 import copy
-import json
 import time
 from dataclasses import asdict
 from pathlib import Path
 
 import torch
+import yaml
 import torch.nn.functional as F
 from components.dataset.crop_dataset import ResumableBatchSampler
 from components.utils.checkpoint_io import save_checkpoint
@@ -52,7 +52,6 @@ def pretrain(cfg):
     amp = resolve_amp(device, t.amp)
     out = Path(t.output_dir)
     out.mkdir(parents=True, exist_ok=True)
-    save_config(cfg, out / "config.json")
     save_config(cfg, out / "config.yaml")
 
     train_set, _ = build_datasets(d, t.seed)
@@ -98,7 +97,7 @@ def pretrain(cfg):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config")
+    parser.add_argument("--config", default="experiments/grey2rgb/v2/configs/full.yaml")
     parser.add_argument("--preset", choices=MODEL_PRESETS)
     parser.add_argument("--data", nargs="+", required=True)
     parser.add_argument("--output-dir", default="runs/grey2rgb_v2_pretrain")
@@ -109,7 +108,7 @@ def main():
     cfg.data.train_paths = args.data
     cfg.train.output_dir = args.output_dir
     configure_logger("colorization v2 pretrain", log_dir=cfg.train.output_dir)
-    logger.info("Pretraining setup:\n%s", json.dumps(asdict(cfg), indent=2))
+    logger.info("Pretraining setup:\n%s", yaml.safe_dump(asdict(cfg), sort_keys=False))
     pretrain(cfg)
 
 
