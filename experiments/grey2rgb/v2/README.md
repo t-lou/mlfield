@@ -94,7 +94,7 @@ python -m experiments.grey2rgb.v2.train --preset small --data /data/photos --out
 
 # warm start from v1
 python -m experiments.grey2rgb.v2.train --preset small --data /data/photos --init-from runs/v1/best.pt \
-    --config experiments/grey2rgb/v2/configs/full.json --set semantic.checkpoint=/path/to/dino \
+    --config experiments/grey2rgb/v2/configs/full.yaml --set semantic.checkpoint=/path/to/dino \
     train.freeze_init_steps=2000 train.init_lr_mult=0.3
 
 # optional stage A, then use its last.pt as --init-from

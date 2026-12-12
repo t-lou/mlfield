@@ -1,6 +1,0 @@
-{
-  "semantic": {"teacher": "dino", "checkpoint": null, "variant": "auto", "input_size": 224},
-  "loss": {"perceptual_weight": 0.1, "distill_weight": 0.2},
-  "augment": {"enabled": true},
-  "train": {"output_dir": "runs/grey2rgb_v2"}
-}

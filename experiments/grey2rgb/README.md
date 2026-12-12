@@ -18,7 +18,7 @@ python -m experiments.grey2rgb.v1.train --preset small --data /data/photos --out
 
 # v2
 python -m experiments.grey2rgb.v2.train --preset small --data /data/photos --output-dir runs/v2 \
-    --config experiments/grey2rgb/v2/configs/full.json --set semantic.checkpoint=/path/to/dino
+    --config experiments/grey2rgb/v2/configs/full.yaml --set semantic.checkpoint=/path/to/dino
 
 # the v2 evaluate/colorize CLIs also load v1 checkpoints: same code, same data order, comparable numbers
 python -m experiments.grey2rgb.v2.evaluate --checkpoint runs/v1/best.pt --data /data/test --ood art=/data/ood/art

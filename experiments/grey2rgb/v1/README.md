@@ -17,8 +17,8 @@ python -m experiments.grey2rgb.v1.train --preset small \
     --data /data/photos /data/more.tar --output-dir runs/exp1
 
 # use a config file and override single values
-python -m experiments.grey2rgb.v1.train --config experiments/grey2rgb/v1/configs/base.json \
-    --data /data/photos --set data.batch_size=16 train.lr=1e-4
+python -m experiments.grey2rgb.v1.train --config experiments/grey2rgb/configs/base.yaml \
+    --data /data/photos --set train.batch_size=16 train.lr=1e-4
 
 # resume (config comes from the checkpoint)
 python -m experiments.grey2rgb.v1.train --resume runs/exp1/last.pt

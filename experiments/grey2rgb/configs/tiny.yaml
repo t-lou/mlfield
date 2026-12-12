@@ -1,0 +1,8 @@
+model:
+  name: resunet
+  base_channels: 32
+  channel_mults: [1, 2, 4, 8, 8]
+  blocks_per_stage: 1
+  attention_heads: 4
+  attention_blocks: 1
+  dropout: 0.0

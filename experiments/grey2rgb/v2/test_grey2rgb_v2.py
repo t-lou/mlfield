@@ -53,7 +53,7 @@ def tiny_overrides(output_dir, extra=()):
     return [
         f"train.output_dir={output_dir}", "train.max_steps=4", "train.warmup_steps=1", "train.val_every=2",
         "train.save_every=2", "train.log_every=1", "train.amp=\"off\"", "data.image_size=32", "data.resize_size=40",
-        "data.batch_size=4", "data.num_workers=0", "data.prefetch_threads=1", "data.val_fraction=0.25",
+        "train.batch_size=4", "train.num_workers=0", "data.prefetch_threads=1", "data.val_fraction=0.25",
         "data.max_val_images=4", "train.preview_images=2", *extra,
     ]  # fmt: skip
 
@@ -69,6 +69,9 @@ def test_config_round_trip_and_unknown_key():
     cfg = load_config(preset="tiny", overrides=["loss.distill_weight=0", "augment.enabled=true"])
     again = config_from_dict(json.loads(json.dumps(asdict(cfg))))
     assert asdict(again) == asdict(cfg) and cfg.version == 2 and cfg.model.context_depth == 2
+    predefined = load_config("experiments/grey2rgb/v2/configs/full.yaml")
+    assert predefined.model.name == "ctxunet"
+    assert predefined.model.context_depth == 6
     with pytest.raises(KeyError):
         load_config(overrides=["model.nope=1"])
 

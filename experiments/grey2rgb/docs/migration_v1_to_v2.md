@@ -22,7 +22,7 @@
 
 The v1 move is the only change to v1: files were relocated into `v1/`, module paths in docstrings and the
 README were updated, no logic was touched. Old command lines need `.v1` inserted (`experiments.grey2rgb.v1.train`).
-`v1/README.md` mentions `experiments/grey2rgb/v1/configs/base.json`; that folder was not part of the
+`v1/README.md` mentions `experiments/grey2rgb/configs/base.yaml`; that folder was not part of the
 uploaded repository, so it is not created.
 
 ## Checkpoint compatibility

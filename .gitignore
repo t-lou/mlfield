@@ -10,6 +10,7 @@
 logs
 *.yaml
 !default_*.yaml
+!experiments/grey2rgb/**/*.yaml
 *.yml
 !default_*.yml
 !.pre-commit-config.yaml

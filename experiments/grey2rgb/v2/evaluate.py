@@ -53,7 +53,7 @@ def main():
         base = ImageOnlyDataset(paths, ResizeShorterSide(d.resize_size), d.prefetch_threads)
         sample_keys(base)  # deterministic folder order
         dataset = CropDataset(base, list(range(len(base))), d.image_size, substitute=False)
-        loader = build_val_loader(dataset, args.batch_size or d.batch_size, d.num_workers)
+        loader = build_val_loader(dataset, args.batch_size or cfg.train.batch_size, cfg.train.num_workers)
         metrics, per_image[name] = evaluate_loader(
             model, loader, device, d.gray_mode, amp, teacher, output / f"preview_{name}.png", keep_per_image=True
         )

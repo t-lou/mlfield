@@ -55,7 +55,7 @@ class Trainer:
         save_config(cfg, self.output_dir / "config.yaml")
 
         self.train_set, val_set = build_datasets(cfg.data, t.seed)  # v1 pipeline, unchanged
-        self.val_loader = build_val_loader(val_set, cfg.data.batch_size, cfg.data.num_workers)
+        self.val_loader = build_val_loader(val_set, t.batch_size, t.num_workers)
         self.augment = LuminanceAugment(cfg.augment, t.seed)
 
         self.model = build_model(cfg.model).to(self.device)
@@ -187,13 +187,13 @@ class Trainer:
     def fit(self):
         t, d = self.cfg.train, self.cfg.data
         wants_aux = self.cfg.loss.distill_weight > 0
-        sampler = ResumableBatchSampler(len(self.train_set), d.batch_size, t.seed, self.step, t.max_steps)
+        sampler = ResumableBatchSampler(len(self.train_set), t.batch_size, t.seed, self.step, t.max_steps)
         loader = DataLoader(
             self.train_set,
             batch_sampler=sampler,
-            num_workers=d.num_workers,
+            num_workers=t.num_workers,
             pin_memory=True,
-            persistent_workers=d.num_workers > 0,
+            persistent_workers=t.num_workers > 0,
             generator=torch.Generator().manual_seed(t.seed),
         )
         self.model.train()
@@ -235,7 +235,7 @@ class Trainer:
                     **{k: v.item() for k, v in parts.items()},
                     "grad_norm": grad_norm.item(),
                     "lr": max(self.scheduler.get_last_lr()),
-                    "images_per_s": since * d.batch_size / (time.time() - start),
+                    "images_per_s": since * t.batch_size / (time.time() - start),
                 }
                 self._log_record(record)
                 logger.info(f"step {self.step}/{t.max_steps} loss={record['loss']:.4f} lr={record['lr']:.2e}")

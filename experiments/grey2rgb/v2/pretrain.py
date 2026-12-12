@@ -63,9 +63,9 @@ def pretrain(cfg):
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer, lambda s: warmup_cosine(s, p.warmup_steps, p.max_steps, t.min_lr_ratio)
     )
-    sampler = ResumableBatchSampler(len(train_set), d.batch_size, t.seed, 0, p.max_steps)
+    sampler = ResumableBatchSampler(len(train_set), t.batch_size, t.seed, 0, p.max_steps)
     loader = DataLoader(
-        train_set, batch_sampler=sampler, num_workers=d.num_workers, pin_memory=True,
+        train_set, batch_sampler=sampler, num_workers=t.num_workers, pin_memory=True,
         generator=torch.Generator().manual_seed(t.seed),
     )  # fmt: skip
 

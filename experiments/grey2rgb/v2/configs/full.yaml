@@ -1,0 +1,8 @@
+model:
+  name: ctxunet
+  base_channels: 64
+  context_depth: 6
+  context_heads: 8
+  scene_tokens: 32
+  fusion_stages: 2
+  refine_blocks: 2

@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from pathlib import Path
 
 from components.cnn.res_unet_config import ResUNetConfig
+from components.definitions.train_config import TrainConfig
 from components.utils.config import dump_yaml, load_yaml
 
 
@@ -17,8 +18,6 @@ class DataConfig:
     resize_size: int = 288  # shorter side before cropping
     gray_mode: str = "lab"  # "lab" (CIE L*) or "luma" (BT.601, like PIL "L")
     hflip: bool = True
-    batch_size: int = 32
-    num_workers: int = 4
     prefetch_threads: int = 8
     max_val_images: int = 2000  # 0 = all
 
@@ -34,27 +33,6 @@ class LossConfig:
     chroma_weight: float = 2.0  # up-weights saturated pixels to counter dull colors
     gradient_weight: float = 0.5  # matches ab edges to reduce color bleeding
     min_image_chroma: float = 2.0  # ignore (near-)grayscale training images
-
-
-@dataclass
-class TrainConfig:
-    output_dir: str = "runs/grey2rgb"
-    seed: int = 42
-    deterministic: bool = False
-    max_steps: int = 100_000
-    lr: float = 2e-4
-    min_lr_ratio: float = 0.05
-    warmup_steps: int = 1000
-    weight_decay: float = 0.05
-    grad_clip: float = 1.0
-    ema_decay: float = 0.999
-    amp: str = "bf16"  # "bf16", "fp16", "off"
-    compile: bool = False
-    log_every: int = 50
-    val_every: int = 2000
-    save_every: int = 1000  # last.pt
-    keep_every: int = 0  # additional step_*.pt snapshots; 0 = off
-    preview_images: int = 8
 
 
 @dataclass
@@ -86,9 +64,27 @@ def _update(obj, values: dict, prefix: str = ""):
 
 
 def config_from_dict(values: dict) -> ColorizationConfig:
+    values = _migrate_training_fields(values)
     cfg = ColorizationConfig()
     _update(cfg, values)
     return cfg
+
+
+def _migrate_training_fields(values: dict) -> dict:
+    values = dict(values)
+    data = dict(values.get("data", {}))
+    train = dict(values.get("train", {}))
+    if "batch_size" in data:
+        train["batch_size"] = data.pop("batch_size")
+    if "num_workers" in data:
+        train["num_workers"] = data.pop("num_workers")
+    if data:
+        values["data"] = data
+    else:
+        values.pop("data", None)
+    if train:
+        values["train"] = train
+    return values
 
 
 def load_config(

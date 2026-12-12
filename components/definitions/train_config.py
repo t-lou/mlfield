@@ -23,6 +23,28 @@ class TrainConfig:
     num_epoch: int = 10
     dir_ckpts: str = "./checkpoints"
     device: str | None = None
+    output_dir: str = "runs"
+    seed: int = 42
+    deterministic: bool = False
+    max_steps: int = 100_000
+    lr: float = 2e-4
+    min_lr_ratio: float = 0.05
+    warmup_steps: int = 1000
+    weight_decay: float = 0.05
+    grad_clip: float = 1.0
+    ema_decay: float = 0.999
+    amp: str = "bf16"
+    compile: bool = False
+    log_every: int = 50
+    val_every: int = 2000
+    save_every: int = 1000
+    keep_every: int = 0
+    preview_images: int = 8
+    init_from: str | None = None
+    freeze_init_steps: int = 0
+    init_lr_mult: float = 1.0
+    best_metric: str = "delta_e"
+    channels_last: bool = False
 
     def __post_init__(self):
         if self.device is None:

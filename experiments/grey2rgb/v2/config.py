@@ -10,7 +10,7 @@ from components.utils.config import dump_yaml, load_yaml
 
 from experiments.grey2rgb.v1.config import DataConfig, _update
 from experiments.grey2rgb.v1.config import LossConfig as V1LossConfig
-from experiments.grey2rgb.v1.config import TrainConfig as V1TrainConfig
+from components.definitions.train_config import TrainConfig
 
 VERSION = 2
 
@@ -70,16 +70,6 @@ class PretrainConfig:
 
 
 @dataclass
-class TrainConfig(V1TrainConfig):
-    output_dir: str = "runs/grey2rgb_v2"
-    init_from: str | None = None  # weights only: a v1 checkpoint or a v2 pretrain checkpoint
-    freeze_init_steps: int = 0  # keep warm-started weights frozen while the new modules adapt
-    init_lr_mult: float = 1.0  # lr multiplier of warm-started weights afterwards (e.g. 0.3)
-    best_metric: str = "delta_e"  # lower is better; any key of the validation metrics
-    channels_last: bool = False  # NHWC memory format: usually faster convolutions with AMP on GPUs, not measured here
-
-
-@dataclass
 class ColorizationConfigV2:
     version: int = VERSION  # v1 checkpoints have no such key
     data: DataConfig = field(default_factory=DataConfig)
@@ -107,6 +97,19 @@ MODEL_PRESETS = {
 
 
 def config_from_dict(values: dict) -> ColorizationConfigV2:
+    values = dict(values)
+    data = dict(values.get("data", {}))
+    train = dict(values.get("train", {}))
+    if "batch_size" in data:
+        train["batch_size"] = data.pop("batch_size")
+    if "num_workers" in data:
+        train["num_workers"] = data.pop("num_workers")
+    if data:
+        values["data"] = data
+    else:
+        values.pop("data", None)
+    if train:
+        values["train"] = train
     cfg = ColorizationConfigV2()
     _update(cfg, values)
     return cfg
