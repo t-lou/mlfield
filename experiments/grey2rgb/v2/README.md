@@ -1,0 +1,157 @@
+# Image colorization, Version 2 (hybrid CNN + global context)
+
+> Overview of all versions: [`../README.md`](../README.md). Baseline: [`../v1`](../v1/README.md).
+
+## Status
+
+**Runs end to end on CPU with synthetic data; no quality results yet.** The code is covered by unit and
+end-to-end tests (see [Tests](#tests)), but it has not been run on a GPU, with AMP or `torch.compile`, on real
+photographs, or with a real pretrained teacher. Every results table in
+[`../docs/v2_evaluation_plan.md`](../docs/v2_evaluation_plan.md) is empty on purpose.
+Note that v1 already contains two bottleneck attention blocks, so the v2 hypothesis is *not* "add attention" but
+"give global scene understanding a dedicated, multi-scale, supervised path".
+
+## Hypothesis
+
+Many colorization errors come from insufficient local evidence (grass vs. a green-gray wall, sky vs. water).
+A model needs scene-level knowledge, and it must reach the high-resolution decoder where color boundaries are
+drawn, not only the 1/16 bottleneck. Local reasoning (edges, textures, exact luminance) stays CNN territory.
+
+## Architecture
+
+```
+L (B,1,H,W)
+  |  stem
+  v
+[encoder stage -> down] x4 ---- skips ----------------------------------------+
+  |                                                                            |
+  v                                                                            |
+middle (ResBlock)                                                              |
+  |                                                                            |
+  v                                                                            |
+GlobalContextModule @ 1/16   patch tokens: self-attention + MLP                |
+  |   per block: scene tokens read the map -> reason -> patch tokens read back |
+  |-----------> scene tokens (K x C) --------------------+                     |
+  v                                  +-> semantic head -> distillation loss    |
+after_context (ResBlock)             |   (training only)                       |
+  |                                  v                                         |
+[up -> decoder stage (+skip) -> SceneFusion] ...  cross-attention + FiLM <-----+
+  |  SceneFusion only at the first `fusion_stages` (coarse) decoder stages
+  v
+refine @ full resolution  (re-reads the raw L, residual ResBlocks)
+  |
+  v
+head -> tanh -> ab / 110
+```
+
+| Brief item | Choice |
+|---|---|
+| Local reasoning preserved | encoder, decoder, skips, norms, block types and layer names identical to v1; v1 weights load |
+| Local reasoning strengthened | `refine`: full-resolution residual stage that sees the raw input again (sharper color edges, less bleeding) |
+| Global reasoning introduced | `GlobalContextModule`: transformer blocks + scene tokens (Perceiver-style read/write), O(HW x K) instead of attention at high resolution |
+| Hierarchical attention | scene tokens are queried by decoder stages at 1/8 and 1/4 (`SceneFusion`), so global context is used where boundaries are drawn |
+| Redesigned fusion | gated by construction: every new residual branch ends in a zero-initialized layer, so a warm-started v1 CNN is reproduced exactly at step 0 |
+| Redesigned loss | + semantic perceptual loss, + scene distillation (below) |
+| Training strategy | warm start from v1, stage-wise unfreezing, discounted LR for warm-started weights |
+| Self-supervised pretraining | optional masked-luminance modeling (`pretrain.py`), L only |
+| Perceptual objective | DINO (or MAE / I-JEPA) feature cosine distance, reusing `components/vit/teacher_models.py`; LPIPS from the kickoff notes is not used (extra dependency, DINO is already in the repo) |
+| Not done (per brief) | no pure ViT, no diffusion, no change to the L/ab contract or the data pipeline |
+
+### Losses
+
+`total = v1 (smooth L1 on ab + gradient)`
+`      + perceptual_weight * (1 - cos(T(pred RGB), T(true RGB)))`
+`      + distill_weight    * (1 - cos(semantic_head(context(L)), T(true RGB)))`
+
+`T` is a frozen self-supervised ViT. It always sees color images. The distillation term forces the gray-only
+network to infer what the *color* image contains; the perceptual term penalizes colors that change the scene's
+semantics even when the pixel error is small. `T` is not needed at inference. Both terms skip near-gray training
+images, like v1.
+
+### Luminance augmentation
+
+Gamma, contrast, noise, slight blur and tonal quantization on the input L only (targets untouched), seeded by
+`(seed, step)`. It targets the out-of-distribution gap (old scans, low contrast, compression). Hue augmentation
+is deliberately absent: it would destroy semantic color priors.
+
+### Training recipe
+
+| Stage | Command | What it does |
+|---|---|---|
+| A (optional) | `v2.pretrain` | masked luminance reconstruction trains encoder + context from L alone |
+| B | `v2.train --init-from <v1 or pretrain ckpt>` | `train.freeze_init_steps` steps with only new modules trainable, then everything, warm-started weights at `train.init_lr_mult` |
+| C | `v2.evaluate` | in-distribution + named OOD sets, per-image metrics |
+
+## Usage
+
+```bash
+# v2 from scratch, architecture only (v1 recipe)
+python -m experiments.grey2rgb.v2.train --preset small --data /data/photos --output-dir runs/v2_arch
+
+# full recipe
+python -m experiments.grey2rgb.v2.train --preset small --data /data/photos --output-dir runs/v2_full \
+    --config experiments/grey2rgb/v2/configs/full.json --set semantic.checkpoint=/path/to/dino
+
+# warm start from v1
+python -m experiments.grey2rgb.v2.train --preset small --data /data/photos --init-from runs/v1/best.pt \
+    --config experiments/grey2rgb/v2/configs/full.json --set semantic.checkpoint=/path/to/dino \
+    train.freeze_init_steps=2000 train.init_lr_mult=0.3
+
+# optional stage A, then use its last.pt as --init-from
+python -m experiments.grey2rgb.v2.pretrain --preset small --data /data/photos /data/gray_archive
+
+python -m experiments.grey2rgb.v2.colorize --checkpoint runs/v2_full/best.pt --input gray/ --output out/
+python -m experiments.grey2rgb.v2.ablations --list
+```
+
+## New config keys
+
+| Key | Default | Meaning |
+|---|---|---|
+| `model.name` | `ctxunet` | `resunet` = the v1 architecture under the v2 recipe |
+| `model.context_depth` / `context_heads` / `context_mlp_ratio` | 4 / 8 / 4.0 (preset) | transformer blocks at the bottleneck; 0 = no global module |
+| `model.scene_tokens` | 16 (preset) | learned summary tokens; 0 = plain transformer, no decoder fusion |
+| `model.fusion_stages` | 2 | coarse decoder stages that query the scene tokens |
+| `model.refine_blocks` | 2 | full-resolution residual blocks; 0 = off |
+| `semantic.*` | teacher `none` | frozen SSL teacher (`dino`, `dino-v2`, `mae`, `ijepa`), checkpoint, variant, input size, `random_init` (control: random frozen weights) |
+| `loss.perceptual_weight` / `distill_weight` | 0.0 | 0 keeps the v1 loss exactly |
+| `augment.*` | off | luminance augmentation |
+| `pretrain.*` | | masked-luminance stage A |
+| `train.init_from`, `freeze_init_steps`, `init_lr_mult`, `best_metric` | none, 0, 1.0, `delta_e` | warm start and model selection |
+
+All v1 keys (`data.*`, `train.*`, `loss.smooth_l1_beta`, ...) are unchanged. With defaults, `ctxunet` + v1 loss
+is "architecture only".
+
+## Tests
+
+```bash
+python -m pytest components/cnn experiments/grey2rgb -q      # about 15 s on CPU
+```
+
+`components/cnn/test_context_unet.py` checks the modules: identity at initialization, v1 weights reproduce the
+v1 output exactly inside `ContextUNet`, every new parameter eventually receives gradient, any input size,
+`patch_size=2`, scene-token scale invariance. `v2/test_grey2rgb_v2.py` checks config validation, augmentation
+determinism, loss terms, metrics, v1/v2 checkpoint dispatch, warm start (including freezing), a trainer run
+with all features plus resume, the real `SemanticTeacher` with a tiny DINO checkpoint, masked-luminance
+pretraining, `evaluate` / `compare` / `colorize` / `ablations` CLIs. These tests prove that the code runs and
+that the migration claims hold; they say nothing about colorization quality.
+
+## Cost
+
+Parameters (measured, same presets as v1): tiny 9.3M -> 14.9M, small 33.9M -> 55.1M, base 60.3M -> 119.0M
+(x1.6 to x2.0). A better v2 could therefore be "just more capacity"; the ablation `res_param_matched`
+(v1 widened to ~53M) exists to tell. Inference time and memory are not measured yet.
+
+## Known risks and limits
+
+- Context blocks use full attention at 1/16: for the 256 px training crops that is 256 tokens, but tokens grow
+  with the square of the inference size (`colorize --size`). Large inference sizes need windowing or tiling.
+- `teacher.py` reaches the gradient path of the teacher through `extract_features.__wrapped__` (tested with a
+  real in-house DINO teacher). A public `grad` flag in `components/vit/teacher_models.py` would be cleaner.
+- The teacher sees 224 px images (patch grid ~14x14); the student's context grid is 16x16 and is resized to match.
+- `sem_dist` uses the same kind of teacher as the training loss, so evaluating with a *different* teacher family
+  than the one used for training avoids grading the model on its own objective.
+- Distillation and the perceptual loss do not make colors less ambiguous; they bias towards plausible scenes.
+  Multi-modality (several valid colorizations) is the v3 topic.
+- `evaluate --teacher` builds the teacher at the default 224 px input; there is no CLI flag for another size yet.
+- The `semantic_dim` head and `aux` output are only present for `ctxunet` with `loss.distill_weight > 0`.

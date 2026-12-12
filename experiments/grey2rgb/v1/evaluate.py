@@ -1,4 +1,4 @@
-"""Evaluate a checkpoint: python -m experiments.grey2rgb.evaluate --checkpoint best.pt --data /path"""
+"""Evaluate a checkpoint: python -m experiments.grey2rgb.v1.evaluate --checkpoint best.pt --data /path"""
 
 import argparse
 import json

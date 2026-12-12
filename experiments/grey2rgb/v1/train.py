@@ -1,4 +1,4 @@
-"""Training entry point: python -m experiments.grey2rgb.train --data /path/to/images"""
+"""Training entry point: python -m experiments.grey2rgb.v1.train --data /path/to/images"""
 
 import argparse
 

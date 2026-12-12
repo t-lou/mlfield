@@ -1,1 +1,1 @@
-"""Grayscale-to-color reconstruction, Version 1 (CNN baseline)."""
+"""Grayscale-to-color reconstruction: versioned experiments (v1 CNN baseline, v2 hybrid CNN + global context)."""

@@ -1,35 +1,18 @@
-"""Colorize images: python -m experiments.grey2rgb.colorize --checkpoint best.pt --input dir --output out"""
+"""Colorize images with a v1 or v2 checkpoint: python -m experiments.grey2rgb.v2.colorize --checkpoint ... --input dir --output out
+
+The inference path is the v1 one (``colorize_image``): the model contract did not change, so the same script
+runs both versions and their outputs can be compared on the same folder.
+"""
 
 import argparse
 from pathlib import Path
 
-import torch
-import torch.nn.functional as F
-from components.utils.color_space import gray_to_l, lab_to_rgb
 from components.utils.logger import configure_logger, logger
 from components.utils.train_utils import get_device
-from PIL import Image, ImageOps
-from torchvision.transforms import functional as TF
+from PIL import Image
 
+from ..v1.colorize import EXTS, colorize_image
 from .checkpoint import load_model
-from .color import AB_SCALE, normalize_l
-
-EXTS = {".jpg", ".jpeg", ".png"}
-
-
-@torch.inference_mode()
-def colorize_image(model, image: Image.Image, device: torch.device, size: int) -> Image.Image:
-    """Predict color at the training scale, then merge with full-resolution luminance."""
-    gray = TF.to_tensor(ImageOps.exif_transpose(image).convert("L")).unsqueeze(0).to(device)
-    full_l = gray_to_l(gray)
-    h, w = full_l.shape[-2:]
-    scale = size / min(h, w)
-    small = F.interpolate(
-        full_l, size=(round(h * scale), round(w * scale)), mode="bilinear", align_corners=False, antialias=True
-    )
-    ab = model(normalize_l(small)) * AB_SCALE
-    ab = F.interpolate(ab, size=(h, w), mode="bilinear", align_corners=False)
-    return TF.to_pil_image(lab_to_rgb(torch.cat((full_l, ab), dim=1))[0].cpu())
 
 
 def main():
@@ -40,7 +23,7 @@ def main():
     parser.add_argument("--size", type=int, help="shorter side used for color prediction")
     args = parser.parse_args()
 
-    configure_logger("colorization inference")
+    configure_logger("colorization v2 inference")
     device = get_device()
     model, cfg = load_model(args.checkpoint, device)
     source = Path(args.input)
