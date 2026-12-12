@@ -32,6 +32,8 @@ def evaluate_loader(
     per_image: dict[str, list[torch.Tensor]] = {}
     count = 0
     for i, batch in enumerate(loader):
+        if batch is None:
+            continue
         rgb = to_float(batch, device)
         input_l, _ = split_batch(rgb, gray_mode)
         with autocast(device, amp):
@@ -49,5 +51,7 @@ def evaluate_loader(
             colored = lab_to_rgb(torch.cat((input_l[:n], pred_ab[:n]), dim=1))
             save_image(torch.cat((gray, colored, rgb[:n])), preview_path, nrow=n)  # rows: input, prediction, truth
     model.train(was_training)
+    if count == 0:
+        raise RuntimeError("Evaluation dataset contains no readable images")
     means = {name: float(total) / count for name, total in totals.items()}
     return means, ({name: torch.cat(chunks).tolist() for name, chunks in per_image.items()} if keep_per_image else None)

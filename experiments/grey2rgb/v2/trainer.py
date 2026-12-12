@@ -61,7 +61,10 @@ class Trainer:
         if t.channels_last:
             self.model.to(memory_format=torch.channels_last)
         self.init_loaded: set[str] = set()
-        if t.init_from:
+        resume_metadata = load_checkpoint(resume) if resume else None
+        if resume_metadata is not None and "init_loaded" in resume_metadata:
+            self.init_loaded = set(resume_metadata["init_loaded"])
+        elif t.init_from:
             report = load_pretrained(self.model, t.init_from)
             self.init_loaded = set(report["loaded"])
             logger.info(
@@ -93,7 +96,7 @@ class Trainer:
         self.step = 0
         self.best = math.inf
         if resume:
-            self._load(resume)
+            self._load(resume, resume_metadata)
         self._set_init_frozen(self.step < self.freeze_steps)
         params = sum(p.numel() for p in self.model.parameters())
         logger.info(f"Model {cfg.model.name}: {params / 1e6:.1f}M parameters, device={self.device}, amp={self.amp}")
@@ -132,12 +135,13 @@ class Trainer:
             scheduler=self.scheduler.state_dict(),
             scaler=self.scaler.state_dict(),
             rng=rng,
+            init_loaded=sorted(self.init_loaded),
             step=self.step,
             best=self.best,
         )
 
-    def _load(self, path: str):
-        ckpt = load_checkpoint(path)
+    def _load(self, path: str, checkpoint: dict | None = None):
+        ckpt = checkpoint if checkpoint is not None else load_checkpoint(path)
         self.model.load_state_dict(ckpt["model"])
         self.ema.load_state_dict(ckpt["ema"])
         self.optimizer.load_state_dict(ckpt["optimizer"])

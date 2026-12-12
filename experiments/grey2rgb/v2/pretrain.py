@@ -57,6 +57,7 @@ def pretrain(cfg):
     model = build_model(cfg.model, out_channels=1).to(device)
     ema = copy.deepcopy(model).eval().requires_grad_(False)
     optimizer = torch.optim.AdamW(weight_decay_groups(model, t.weight_decay), lr=p.lr, betas=(0.9, 0.99))
+    scaler = torch.amp.GradScaler(device.type, enabled=amp == "fp16")
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer, lambda s: warmup_cosine(s, p.warmup_steps, p.max_steps, t.min_lr_ratio)
     )
@@ -77,9 +78,11 @@ def pretrain(cfg):
         loss = ((pred.float() - l_norm).abs() * mask).sum() / mask.sum().clamp_min(1)
 
         optimizer.zero_grad(set_to_none=True)
-        loss.backward()
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(model.parameters(), t.grad_clip)
-        optimizer.step()
+        scaler.step(optimizer)
+        scaler.update()
         scheduler.step()
         update_ema(ema, model, step, t.ema_decay)
         running += loss.item()

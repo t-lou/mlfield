@@ -19,3 +19,12 @@ def split_batch(rgb: torch.Tensor, gray_mode: str = "lab"):
 
 def normalize_l(l_: torch.Tensor) -> torch.Tensor:
     return (l_ - L_CENTER) / L_SCALE
+
+
+def grayscale_to_l(gray: torch.Tensor, gray_mode: str) -> torch.Tensor:
+    """Convert an encoded grayscale image to the L channel used by the selected training mode."""
+    if gray_mode == "lab":
+        return gray * 100
+    if gray_mode == "luma":
+        return gray_to_l(gray)
+    raise ValueError(f"Unknown gray_mode: {gray_mode}")

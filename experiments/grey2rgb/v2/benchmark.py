@@ -11,6 +11,7 @@ time breakdown (``--breakdown``). Random weights and random inputs: timing only,
 import argparse
 import json
 import resource
+import sys
 import time
 
 import torch
@@ -44,7 +45,9 @@ def saved_activation_bytes(model: nn.Module, x: torch.Tensor) -> int:
 
 
 def rss_mb() -> float:
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024  # Linux: KiB
+    # Linux reports KiB; macOS reports bytes.
+    divisor = 1024**2 if sys.platform == "darwin" else 1024
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / divisor
 
 
 def sync(device: torch.device):

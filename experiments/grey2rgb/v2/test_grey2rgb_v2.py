@@ -236,6 +236,7 @@ def test_trainer_end_to_end_with_all_features_and_resume(tmp_path, monkeypatch):
     stored = load_checkpoint(out / "last.pt")["config"]
     resumed_cfg = config_from_dict(stored)
     resumed_cfg.train.max_steps = 6
+    src_path.unlink()
     monkeypatch.setattr(trainer_module, "SemanticTeacher", lambda cfg_, device: StubTeacher())
     resumed = trainer_module.Trainer(resumed_cfg, resume=str(out / "last.pt"))
     assert resumed.step == 4

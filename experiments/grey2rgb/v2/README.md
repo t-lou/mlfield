@@ -104,6 +104,9 @@ python -m experiments.grey2rgb.v2.colorize --checkpoint runs/v2_full/best.pt --i
 python -m experiments.grey2rgb.v2.ablations --list
 ```
 
+`colorize` uses the checkpoint's `data.gray_mode` when interpreting grayscale pixels; see the [v1 grayscale input
+notes](../v1/README.md#grayscale-definition) for the expected encodings.
+
 ## New config keys
 
 | Key | Default | Meaning |

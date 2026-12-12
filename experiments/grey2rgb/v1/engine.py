@@ -1,6 +1,7 @@
 """Validation loop."""
 
 import torch
+from components.dataset.crop_dataset import collate_skip_broken
 from components.utils.color_space import lab_to_rgb
 from components.utils.train_utils import autocast, to_float
 from torch.utils.data import DataLoader
@@ -11,7 +12,14 @@ from .metrics import compute_metrics
 
 
 def build_val_loader(dataset, batch_size: int, num_workers: int) -> DataLoader:
-    return DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
+    return DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=True,
+        collate_fn=collate_skip_broken,
+    )
 
 
 @torch.inference_mode()
@@ -21,6 +29,8 @@ def evaluate(model, loader, device, gray_mode: str, amp: str, preview_path=None,
     totals: dict[str, float] = {}
     count = 0
     for i, batch in enumerate(loader):
+        if batch is None:
+            continue
         rgb = to_float(batch, device)
         input_l, _ = split_batch(rgb, gray_mode)
         with autocast(device, amp):
@@ -37,4 +47,6 @@ def evaluate(model, loader, device, gray_mode: str, amp: str, preview_path=None,
             # rows: input, prediction, ground truth
             save_image(torch.cat((gray, colored, rgb[:n])), preview_path, nrow=n)
     model.train(was_training)
+    if count == 0:
+        raise RuntimeError("Validation dataset contains no readable images")
     return {name: total / count for name, total in totals.items()}

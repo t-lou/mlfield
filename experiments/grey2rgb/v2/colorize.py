@@ -53,7 +53,7 @@ def main():
             raise ValueError(f"Refusing to overwrite the input: {path}")
         target.parent.mkdir(parents=True, exist_ok=True)
         with Image.open(path) as image:
-            colorize_image(model, image, device, args.size or cfg.data.image_size).save(target)
+            colorize_image(model, image, device, args.size or cfg.data.image_size, cfg.data.gray_mode).save(target)
     logger.info(f"Colorized {len(paths)} image(s) into {args.output}")
 
 

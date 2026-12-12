@@ -33,5 +33,5 @@ def build_datasets(cfg: DataConfig, seed: int) -> tuple[CropDataset, CropDataset
     logger.info(f"Split: {len(train_idx)} train, {len(val_idx)} val images")
 
     train_set = CropDataset(base, train_idx, cfg.image_size, seed, cfg.hflip)
-    val_set = CropDataset(val_base, val_idx, cfg.image_size)
+    val_set = CropDataset(val_base, val_idx, cfg.image_size, substitute=False)
     return train_set, val_set

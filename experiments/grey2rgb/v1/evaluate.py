@@ -28,7 +28,7 @@ def main():
     d = cfg.data
     base = ImageOnlyDataset(args.data, ResizeShorterSide(d.resize_size), d.prefetch_threads)
     sample_keys(base)  # deterministic folder order
-    dataset = CropDataset(base, list(range(len(base))), d.image_size)
+    dataset = CropDataset(base, list(range(len(base))), d.image_size, substitute=False)
     loader = build_val_loader(dataset, args.batch_size or d.batch_size, d.num_workers)
 
     output = Path(args.output_dir)

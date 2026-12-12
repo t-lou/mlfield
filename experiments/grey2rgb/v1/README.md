@@ -32,6 +32,10 @@ python -m experiments.grey2rgb.v1.colorize --checkpoint runs/exp1/best.pt --inpu
 First check on a new setup: overfit a few images
 (`--preset tiny --set data.max_val_images=8 train.max_steps=500 train.warmup_steps=50 train.val_every=100`).
 
+For grayscale files, use `data.gray_mode=luma` when they were produced by a standard RGB-to-grayscale
+conversion such as `PIL.convert("L")`. Use `data.gray_mode=lab` when their pixel values encode L* linearly
+(0–100 mapped to 0–255). Inference reads this setting from the checkpoint.
+
 ## Design
 | Topic | Choice | Reason |
 |---|---|---|
