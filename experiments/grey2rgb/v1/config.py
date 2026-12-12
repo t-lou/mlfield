@@ -4,7 +4,6 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 
 import yaml
-
 from components.cnn.res_unet_config import ResUNetConfig
 from components.definitions.train_config import TrainConfig
 from components.utils.config import dump_yaml, load_yaml

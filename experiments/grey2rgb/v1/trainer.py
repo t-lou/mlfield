@@ -24,7 +24,7 @@ from components.utils.train_utils import (
 from torch.utils.data import DataLoader
 
 from .color import normalize_l, split_batch
-from .config import ColorizationConfig, save_config
+from .config import ColorizationConfig
 from .data import build_datasets
 from .engine import build_val_loader, evaluate
 from .losses import ColorizationLoss
@@ -45,7 +45,6 @@ class Trainer:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         if not resume and (self.output_dir / "last.pt").exists():
             raise FileExistsError(f"{self.output_dir} already has last.pt: use --resume or a new train.output_dir")
-        save_config(cfg, self.output_dir / "config.yaml")
 
         self.train_set, val_set = build_datasets(cfg.data, t.seed)
         self.val_loader = build_val_loader(val_set, t.batch_size, t.num_workers)

@@ -5,13 +5,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
-
 from components.cnn.context_unet_config import ContextUNetConfig
+from components.definitions.train_config import TrainConfig
 from components.utils.config import dump_yaml, load_yaml
 
 from experiments.grey2rgb.v1.config import DataConfig, _update
 from experiments.grey2rgb.v1.config import LossConfig as V1LossConfig
-from components.definitions.train_config import TrainConfig
 
 VERSION = 2
 

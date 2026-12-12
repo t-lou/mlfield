@@ -28,7 +28,7 @@ from experiments.grey2rgb.v1.data import build_datasets
 
 from .augment import LuminanceAugment
 from .checkpoint import load_pretrained
-from .config import ColorizationConfigV2, save_config
+from .config import ColorizationConfigV2
 from .engine import build_val_loader, evaluate_loader
 from .losses import ColorizationLossV2
 from .model import build_model
@@ -50,8 +50,7 @@ class Trainer:
 
         self.teacher = SemanticTeacher(cfg.semantic, self.device) if cfg.semantic.teacher != "none" else None
         if self.teacher is not None and cfg.loss.distill_weight > 0:
-            cfg.model.semantic_dim = self.teacher.dim  # stored in config.yaml, so the model can be rebuilt
-        save_config(cfg, self.output_dir / "config.yaml")
+            cfg.model.semantic_dim = self.teacher.dim
 
         self.train_set, val_set = build_datasets(cfg.data, t.seed)  # v1 pipeline, unchanged
         self.val_loader = build_val_loader(val_set, t.batch_size, t.num_workers)

@@ -13,8 +13,8 @@ from dataclasses import asdict
 from pathlib import Path
 
 import torch
-import yaml
 import torch.nn.functional as F
+import yaml
 from components.dataset.crop_dataset import ResumableBatchSampler
 from components.utils.checkpoint_io import save_checkpoint
 from components.utils.logger import configure_logger, logger
@@ -33,7 +33,7 @@ from torch.utils.data import DataLoader
 from experiments.grey2rgb.v1.color import normalize_l, split_batch
 from experiments.grey2rgb.v1.data import build_datasets
 
-from .config import MODEL_PRESETS, load_config, save_config
+from .config import MODEL_PRESETS, load_config
 from .model import build_model
 
 
@@ -52,7 +52,6 @@ def pretrain(cfg):
     amp = resolve_amp(device, t.amp)
     out = Path(t.output_dir)
     out.mkdir(parents=True, exist_ok=True)
-    save_config(cfg, out / "config.yaml")
 
     train_set, _ = build_datasets(d, t.seed)
     model = build_model(cfg.model, out_channels=1).to(device)
