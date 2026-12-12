@@ -5,7 +5,8 @@ from pathlib import Path
 import torch
 from components.utils.checkpoint_io import load_checkpoint
 
-from ..v1.checkpoint import load_model as load_v1_model
+from experiments.grey2rgb.v1.checkpoint import load_model as load_v1_model
+
 from .config import VERSION, config_from_dict
 from .model import build_model
 

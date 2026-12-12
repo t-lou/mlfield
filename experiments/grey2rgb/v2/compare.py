@@ -33,6 +33,22 @@ def verdict(metric: str, low: float, high: float) -> str:
     return "n.s."
 
 
+def append_generalization_gap(lines: list[str], runs: dict, names: list[str]) -> None:
+    if "in_dist" not in runs[names[0]] or len(runs[names[0]]) <= 1:
+        return
+    lines += [
+        "### Generalization gap (OOD mean - in_dist mean, delta_e; smaller is better)\n",
+        "| run | set | gap |",
+        "|---|---|---|",
+    ]
+    for name in names:
+        ref = np.mean(runs[name]["in_dist"]["delta_e"])
+        for set_name, data in runs[name].items():
+            if set_name != "in_dist":
+                lines.append(f"| {name} | {set_name} | {np.mean(data['delta_e']) - ref:+.3f} |")
+    lines.append("")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", nargs="+", required=True, metavar="NAME=EVAL_DIR")
@@ -69,18 +85,7 @@ def main():
         lines.append("")
 
     # Success criterion of the v2 brief: better on out-of-distribution sets, and a smaller in->OOD gap.
-    if "in_dist" in runs[base] and len(runs[base]) > 1:
-        lines += [
-            "### Generalization gap (OOD mean - in_dist mean, delta_e; smaller is better)\n",
-            "| run | set | gap |",
-            "|---|---|---|",
-        ]
-        for name in names:
-            ref = np.mean(runs[name]["in_dist"]["delta_e"])
-            for set_name, data in runs[name].items():
-                if set_name != "in_dist":
-                    lines.append(f"| {name} | {set_name} | {np.mean(data['delta_e']) - ref:+.3f} |")
-        lines.append("")
+    append_generalization_gap(lines, runs, names)
 
     Path(args.output).write_text("\n".join(lines))
     print("\n".join(lines))

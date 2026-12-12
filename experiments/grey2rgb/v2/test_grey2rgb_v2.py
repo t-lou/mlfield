@@ -11,8 +11,9 @@ from components.cnn.context_unet import ContextUNet
 from components.utils.checkpoint_io import save_checkpoint
 from PIL import Image
 
-from ..v1.config import config_from_dict as v1_config_from_dict
-from ..v1.model import build_model as build_v1_model
+from experiments.grey2rgb.v1.config import config_from_dict as v1_config_from_dict
+from experiments.grey2rgb.v1.model import build_model as build_v1_model
+
 from .augment import LuminanceAugment
 from .checkpoint import load_model, load_pretrained
 from .compare import paired_bootstrap, verdict

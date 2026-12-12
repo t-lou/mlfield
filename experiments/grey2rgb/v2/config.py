@@ -7,9 +7,9 @@ from pathlib import Path
 
 from components.cnn.context_unet_config import ContextUNetConfig
 
-from ..v1.config import DataConfig, _update
-from ..v1.config import LossConfig as V1LossConfig
-from ..v1.config import TrainConfig as V1TrainConfig
+from experiments.grey2rgb.v1.config import DataConfig, _update
+from experiments.grey2rgb.v1.config import LossConfig as V1LossConfig
+from experiments.grey2rgb.v1.config import TrainConfig as V1TrainConfig
 
 VERSION = 2
 

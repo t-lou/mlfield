@@ -3,7 +3,8 @@
 import torch
 from components.utils.color_space import lab_to_rgb, rgb_to_lab
 
-from ..v1.metrics import compute_metrics
+from experiments.grey2rgb.v1.metrics import compute_metrics
+
 from .teacher import SemanticTeacher, cosine_distance
 
 GROSS_DELTA_E = 20.0  # a pixel this far from the truth is a clearly wrong color, not a plausible alternative

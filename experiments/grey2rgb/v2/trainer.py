@@ -23,8 +23,9 @@ from components.utils.train_utils import (
 )
 from torch.utils.data import DataLoader
 
-from ..v1.color import normalize_l, split_batch
-from ..v1.data import build_datasets
+from experiments.grey2rgb.v1.color import normalize_l, split_batch
+from experiments.grey2rgb.v1.data import build_datasets
+
 from .augment import LuminanceAugment
 from .checkpoint import load_pretrained
 from .config import ColorizationConfigV2, save_config

@@ -11,7 +11,8 @@ from components.utils.logger import configure_logger, logger
 from components.utils.train_utils import get_device
 from PIL import Image
 
-from ..v1.colorize import EXTS, colorize_image
+from experiments.grey2rgb.v1.colorize import EXTS, colorize_image
+
 from .checkpoint import load_model
 
 
