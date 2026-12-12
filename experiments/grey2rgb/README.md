@@ -8,7 +8,7 @@ but never the other way round.
 |---|---|---|---|
 | **v1** | [`v1/`](v1/README.md) | Residual U-Net (CNN), bottleneck self-attention, regression loss on Lab `ab` | working baseline, smoke-tested, no quality numbers yet |
 | **v2** | [`v2/`](v2/README.md) | Hybrid: CNN encoder + **global context module** (transformer + scene tokens) + CNN decoder with global-to-local fusion; semantic/perceptual losses, luminance augmentation, optional self-supervised pretraining | **code complete and tested on CPU with synthetic data; no quality results yet** (see [`v2/README.md`](v2/README.md#status)) |
-| v3 | not started | probabilistic / generative colorization | roadmap in [`notes/kickoff.md`](notes/kickoff.md) |
+| **v3** | [`v3/`](v3/README.md) | Generative: conditional flow matching on `ab` with the v2 hybrid network; several colorizations + uncertainty | basic implementation, no tests, no quality results |
 
 ## Run a version
 
@@ -52,7 +52,10 @@ experiments/grey2rgb/
   v1/                        frozen CNN baseline (config, model, losses, trainer, CLIs, tests)
   v2/                        hybrid CNN + global context (same file roles as v1, plus the files below)
     teacher.py augment.py pretrain.py compare.py ablations.py configs/
-components/cnn/              reusable: blocks.py, res_unet*.py (v1), global_context.py, context_unet*.py (v2)
+  v3/                        conditional flow matching (config, model, losses, trainer, CLIs)
+components/cnn/              reusable: blocks.py, res_unet*.py (v1), global_context.py, context_unet*.py (v2), time_unet*.py (v3)
+components/generative/       reusable: flow_matching.py (v3)
+components/utils/            includes diversity_metrics.py, sample_vis.py (v3)
 ```
 
 ## Version policy
