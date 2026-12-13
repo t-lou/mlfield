@@ -37,6 +37,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from components.augmentation.cnn_augmentations import gpu_color_jitter, xywh_to_xyxy
 from components.cnn.yolo import (
     BottleNeck,  # noqa: F401
     C2fBlock,  # noqa: F401
@@ -285,7 +286,7 @@ def _compute_v2_loss(predictions, targets, num_classes, device):
         winner = _assign_cells(all_targets, batch_ids, scale_index, batch_size, height, width)
         positive = (winner >= 0).float()
         target = all_targets[winner.clamp(min=0)]  # (B, H, W, 5), meaningful where positive
-        target_boxes = _xywh_to_xyxy(target[..., :4])
+        target_boxes = xywh_to_xyxy(target[..., :4])
 
         boxes = _decode_scale(raw)
         iou = _paired_iou(boxes.detach(), target_boxes).clamp(min=0)
@@ -454,44 +455,6 @@ def _auto_num_workers(cpu_count: int, max_workers: int = 16) -> int:
     return max(1, min(cpu_count - 1, max_workers)) if cpu_count > 1 else 0
 
 
-_RGB_TO_YIQ = torch.tensor([[0.299, 0.587, 0.114], [0.596, -0.274, -0.322], [0.211, -0.523, 0.312]])
-
-
-def _gpu_color_jitter(images, prob=0.5, brightness=0.2, contrast=0.2, saturation=0.2, hue=0.05):
-    """Per-image color jitter of a float [0, 1] batch (B, 3, H, W), applied to each image with ``prob``.
-
-    Same ranges as ``v2.ColorJitter(0.2, 0.2, 0.2, 0.05)`` (fixed order brightness, contrast, saturation, hue).
-    The hue shift is a rotation in YIQ space (one 3x3 matrix per image) instead of an RGB -> HSV round trip,
-    which costs ~30 ms per 640px image on a CPU core and nothing measurable on the GPU.
-    """
-    batch_size, device = images.shape[0], images.device
-    apply = torch.rand(batch_size, device=device) < prob
-
-    def factor(strength):
-        value = 1.0 + (torch.rand(batch_size, device=device) * 2 - 1) * strength
-        return torch.where(apply, value, torch.ones_like(value)).view(-1, 1, 1, 1)
-
-    gray_weights = _RGB_TO_YIQ[0].to(device).view(1, 3, 1, 1)
-    images = (images * factor(brightness)).clamp_(0, 1)
-    mean = (images * gray_weights).sum(1, keepdim=True).mean((2, 3), keepdim=True)
-    images = ((images - mean) * factor(contrast) + mean).clamp_(0, 1)
-    gray = (images * gray_weights).sum(1, keepdim=True)
-    images = ((images - gray) * factor(saturation) + gray).clamp_(0, 1)
-
-    angle = (torch.rand(batch_size, device=device) * 2 - 1) * hue * 2 * math.pi
-    angle = torch.where(apply, angle, torch.zeros_like(angle))
-    cos, sin = angle.cos(), angle.sin()
-    rotation = torch.zeros(batch_size, 3, 3, device=device)
-    rotation[:, 0, 0] = 1.0
-    # rotation sign chosen so that a positive ``angle`` moves colors like a positive torchvision hue shift
-    rotation[:, 1, 1], rotation[:, 1, 2] = cos, sin
-    rotation[:, 2, 1], rotation[:, 2, 2] = -sin, cos
-    to_yiq = _RGB_TO_YIQ.to(device)
-    matrix = torch.linalg.inv(to_yiq) @ rotation @ to_yiq  # (B, 3, 3)
-    images = torch.einsum("bij,bjhw->bihw", matrix, images)
-    return images.clamp_(0, 1)
-
-
 class _ImagePreprocessor:
     """uint8 batch -> normalized float batch on the device, with the optional photometric augmentations.
 
@@ -516,7 +479,7 @@ class _ImagePreprocessor:
             return images
         images = images.float().div_(255.0)
         if augment:
-            images = _gpu_color_jitter(images)
+            images = gpu_color_jitter(images)
         if augment and noise_prob > 0:
             apply = (torch.rand(images.shape[0], 1, 1, 1, device=images.device) < noise_prob).float()
             images = images.add_(torch.randn_like(images) * (noise_std * apply)).clamp_(0.0, 1.0)
@@ -572,16 +535,6 @@ class YOLOTrainingAugmentation:
         return image, torch.cat((boxes, target["labels"].unsqueeze(1)), dim=1)
 
 
-def _xywh_to_xyxy(boxes):
-    """Convert boxes from [x_center, y_center, width, height] to [x1, y1, x2, y2]."""
-    x_center, y_center, box_width, box_height = boxes.unbind(dim=-1)
-    half_width = box_width / 2
-    half_height = box_height / 2
-    return torch.stack(
-        [x_center - half_width, y_center - half_height, x_center + half_width, y_center + half_height], dim=-1
-    )
-
-
 def _box_iou(boxes_a, boxes_b):
     """
     Compute the Intersection over Union (IoU) between two sets of boxes.
@@ -633,7 +586,7 @@ def _evaluate_validation_proxy(model, data_loader, device, distill_weight):
                 if predicted_boxes.numel() == 0:
                     continue
 
-                iou = _box_iou(_xywh_to_xyxy(predicted_boxes), _xywh_to_xyxy(target_boxes))
+                iou = _box_iou(xywh_to_xyxy(predicted_boxes), xywh_to_xyxy(target_boxes))
                 total_matches += ((iou > 0.5) & (predicted_classes == target_classes)).sum()
 
     model.train()
@@ -735,7 +688,7 @@ def _evaluate(
             per_image = _split_flat_targets(targets, batch_size) if isinstance(targets, torch.Tensor) else targets
             for image_targets in per_image:
                 image_targets = image_targets.reshape(-1, 5).float().cpu()
-                ground_truths.append((_xywh_to_xyxy(image_targets[:, :4]), image_targets[:, 4].long()))
+                ground_truths.append((xywh_to_xyxy(image_targets[:, :4]), image_targets[:, 4].long()))
 
     model.train()
     num_batches = max(len(data_loader), 1)

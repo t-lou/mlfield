@@ -82,13 +82,14 @@ def _restore_dtype(image: torch.Tensor, was_float: bool) -> torch.Tensor:
     return image.float().div(255.0) if was_float else image
 
 
-def _xywh_to_xyxy(boxes: torch.Tensor) -> torch.Tensor:
+def xywh_to_xyxy(boxes: torch.Tensor) -> torch.Tensor:
     """[cx, cy, w, h] -> [x1, y1, x2, y2] (last dim)."""
     cx, cy, w, h = boxes.unbind(-1)
     return torch.stack([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2], -1)
 
 
 def _targets_to_boxes(targets: torch.Tensor, height: int, width: int) -> tv_tensors.BoundingBoxes:
+    assert targets.numel() > 0
     scale = targets.new_tensor([width, height, width, height])
     return tv_tensors.BoundingBoxes(targets[:, :4] * scale, format="CXCYWH", canvas_size=(height, width))
 
@@ -98,7 +99,7 @@ def _boxes_to_targets(
 ) -> torch.Tensor:
     """Absolute CXCYWH boxes + labels -> normalized (n, 5) targets, clipped to the image, tiny boxes dropped."""
     scale = labels.new_tensor([width, height, width, height])
-    xyxy = _xywh_to_xyxy(boxes.as_subclass(torch.Tensor).to(labels.dtype) / scale).clamp(0.0, 1.0)
+    xyxy = xywh_to_xyxy(boxes.as_subclass(torch.Tensor).to(labels.dtype) / scale).clamp(0.0, 1.0)
     box_w = xyxy[:, 2] - xyxy[:, 0]
     box_h = xyxy[:, 3] - xyxy[:, 1]
     keep = (box_w * width >= min_size_px) & (box_h * height >= min_size_px)
@@ -114,6 +115,44 @@ _GEOMETRIC_OPS = ("ShearX", "ShearY", "TranslateX", "TranslateY", "Rotate")
 _COLOR_OPS = ("Brightness", "Color", "Contrast", "Sharpness", "Posterize", "Solarize", "AutoContrast", "Equalize")
 _ALL_OPS = ("Identity",) + _GEOMETRIC_OPS + _COLOR_OPS
 _INTERPOLATION = InterpolationMode.BILINEAR
+
+
+_RGB_TO_YIQ = torch.tensor([[0.299, 0.587, 0.114], [0.596, -0.274, -0.322], [0.211, -0.523, 0.312]])
+
+
+def gpu_color_jitter(images, prob=0.5, brightness=0.2, contrast=0.2, saturation=0.2, hue=0.05):
+    """Per-image color jitter of a float [0, 1] batch (B, 3, H, W), applied to each image with ``prob``.
+
+    Same ranges as ``v2.ColorJitter(0.2, 0.2, 0.2, 0.05)`` (fixed order brightness, contrast, saturation, hue).
+    The hue shift is a rotation in YIQ space (one 3x3 matrix per image) instead of an RGB -> HSV round trip,
+    which costs ~30 ms per 640px image on a CPU core and nothing measurable on the GPU.
+    """
+    batch_size, device = images.shape[0], images.device
+    apply = torch.rand(batch_size, device=device) < prob
+
+    def factor(strength):
+        value = 1.0 + (torch.rand(batch_size, device=device) * 2 - 1) * strength
+        return torch.where(apply, value, torch.ones_like(value)).view(-1, 1, 1, 1)
+
+    gray_weights = _RGB_TO_YIQ[0].to(device).view(1, 3, 1, 1)
+    images = (images * factor(brightness)).clamp_(0, 1)
+    mean = (images * gray_weights).sum(1, keepdim=True).mean((2, 3), keepdim=True)
+    images = ((images - mean) * factor(contrast) + mean).clamp_(0, 1)
+    gray = (images * gray_weights).sum(1, keepdim=True)
+    images = ((images - gray) * factor(saturation) + gray).clamp_(0, 1)
+
+    angle = (torch.rand(batch_size, device=device) * 2 - 1) * hue * 2 * math.pi
+    angle = torch.where(apply, angle, torch.zeros_like(angle))
+    cos, sin = angle.cos(), angle.sin()
+    rotation = torch.zeros(batch_size, 3, 3, device=device)
+    rotation[:, 0, 0] = 1.0
+    # rotation sign chosen so that a positive ``angle`` moves colors like a positive torchvision hue shift
+    rotation[:, 1, 1], rotation[:, 1, 2] = cos, sin
+    rotation[:, 2, 1], rotation[:, 2, 2] = -sin, cos
+    to_yiq = _RGB_TO_YIQ.to(device)
+    matrix = torch.linalg.inv(to_yiq) @ rotation @ to_yiq  # (B, 3, 3)
+    images = torch.einsum("bij,bjhw->bihw", matrix, images)
+    return images.clamp_(0, 1)
 
 
 def _affine(image, boxes, fill, angle=0.0, translate=(0, 0), shear=(0.0, 0.0), center=None):
@@ -299,7 +338,7 @@ class AugMix:
 
         mixed = torch.zeros(image.shape, dtype=torch.float32, device=image.device)
         for weight in chain_weights:
-            augmented = image
+            augmented = image.clone()
             depth = self.chain_depth if self.chain_depth > 0 else _randint(1, 4)
             for _ in range(depth):
                 name = self.ops[_randint(0, len(self.ops))]
@@ -367,6 +406,7 @@ class RandomErasing:
     def __call__(self, image: torch.Tensor, targets: torch.Tensor | None = None):
         if _rand() >= self.p:
             return image, targets
+        assert image.ndim == 3, "To avoid error when batching is silently accepted"
         channels, height, width = image.shape[-3:]
         rectangle = self._sample_rectangle(height, width)
         if rectangle is None:
@@ -385,11 +425,14 @@ class RandomErasing:
             image[..., top : top + erase_h, left : left + erase_w] = self.value
 
         if targets is not None and self.max_covered is not None and targets.numel() > 0:
-            boxes = _xywh_to_xyxy(targets[:, :4])
-            ix1 = boxes[:, 0].clamp(min=left / width)
-            iy1 = boxes[:, 1].clamp(min=top / height)
-            ix2 = boxes[:, 2].clamp(max=(left + erase_w) / width)
-            iy2 = boxes[:, 3].clamp(max=(top + erase_h) / height)
+            boxes = xywh_to_xyxy(targets[:, :4])
+            ix1 = torch.maximum(boxes[:, 0], torch.tensor(left / width, device=boxes.device))
+
+            iy1 = torch.maximum(boxes[:, 1], torch.tensor(top / height, device=boxes.device))
+
+            ix2 = torch.minimum(boxes[:, 2], torch.tensor((left + erase_w) / width, device=boxes.device))
+
+            iy2 = torch.minimum(boxes[:, 3], torch.tensor((top + erase_h) / height, device=boxes.device))
             inter = (ix2 - ix1).clamp(min=0) * (iy2 - iy1).clamp(min=0)
             area = (targets[:, 2] * targets[:, 3]).clamp(min=1e-9)
             targets = targets[inter / area <= self.max_covered]
@@ -436,6 +479,7 @@ def _permuted_targets(targets: torch.Tensor, perm: torch.Tensor) -> torch.Tensor
     inverse = torch.empty_like(perm)
     inverse[perm] = torch.arange(perm.numel(), device=perm.device)
     moved = targets.clone()
+    # batch indices stored as float for homogeneous tensor
     moved[:, 0] = inverse.to(targets.device)[targets[:, 0].long()].to(targets.dtype)
     return moved
 
@@ -506,7 +550,7 @@ class MixUp(_BatchMixBase):
         lam = _beta(self.alpha)
         perm = torch.randperm(images.shape[0], device=images.device)
         # in-place on one float copy (a uint8 batch of 32x640^2 would otherwise need three float temporaries)
-        mixed = images.float().mul_(lam).add_(images[perm], alpha=1.0 - lam)
+        mixed = images.float().mul_(lam).add_(images[perm].float(), alpha=1.0 - lam)
         mixed = mixed.round_().clamp_(0, 255).to(torch.uint8) if images.dtype == torch.uint8 else mixed.to(images.dtype)
 
         if self.task == "classification":
@@ -524,6 +568,9 @@ class CutMix(_BatchMixBase):
     - detection: boxes of the pasted source images are clipped to the rectangle and kept if at least
       ``min_visible`` of their area lies inside it; boxes of the base image are dropped if less than
       ``min_visible`` of them stays visible. Partially covered base boxes are kept unchanged.
+
+    Detection targets must be normalized.
+    Absolute pixel coordinates are unsupported.
 
     Args:
         alpha: Beta(alpha, alpha) parameter (rectangle area ~ 1 - lam).
@@ -565,7 +612,7 @@ class CutMix(_BatchMixBase):
         x1, y1, x2, y2 = rectangle
         rx1, ry1, rx2, ry2 = x1 / width, y1 / height, x2 / width, y2 / height
 
-        boxes = _xywh_to_xyxy(targets[:, 1:5])
+        boxes = xywh_to_xyxy(targets[:, 1:5])
         area = ((boxes[:, 2] - boxes[:, 0]).clamp(min=0) * (boxes[:, 3] - boxes[:, 1]).clamp(min=0)).clamp(min=1e-9)
         ix1, iy1 = boxes[:, 0].clamp(min=rx1), boxes[:, 1].clamp(min=ry1)
         ix2, iy2 = boxes[:, 2].clamp(max=rx2), boxes[:, 3].clamp(max=ry2)
