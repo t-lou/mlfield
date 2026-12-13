@@ -37,10 +37,8 @@ def _cqc_loss_with_target_counts(
     query_a = target_to_query(match_a)
     query_b = target_to_query(match_b)
     valid = (query_a >= 0) & (query_b >= 0)
-    batch_indices = torch.repeat_interleave(
-        torch.arange(len(target_counts), device=device),
-        torch.tensor(target_counts, device=device),
-    )
+    batch_indices = torch.arange(len(target_counts)).repeat_interleave(torch.tensor(target_counts))
+    batch_indices = batch_indices.to(device, non_blocking=True)
     za = F.normalize(emb_a[batch_indices, query_a.clamp_min(0)].float(), dim=-1)
     zb = F.normalize(emb_b[batch_indices, query_b.clamp_min(0)].float(), dim=-1)
     if detach_b:

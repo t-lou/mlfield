@@ -145,7 +145,7 @@ class SemiDETR(nn.Module):
         return losses, {
             "pseudo_per_img": pl.mean_per_image,
             "pseudo_count": sum(len(scores) for scores in pl.scores),
-            "pseudo_confidence_sum": sum(scores.sum() for scores in pl.scores),
+            "pseudo_confidence_sum": torch.cat(pl.scores).sum(),
         }
 
     def forward(self, lab: LabeledBatch, unl: UnlabeledBatch | None, stage: Stage):

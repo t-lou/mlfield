@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import torch
 from torch import Tensor
 
 from components.semi_detr.semi_detr_defs import Target, ViewMeta
@@ -40,11 +41,27 @@ class LabeledBatch:
         )
 
     def pin_memory(self) -> LabeledBatch:
-        return LabeledBatch(
-            self.images.pin_memory(),
-            self.masks.pin_memory(),
-            [{k: v.pin_memory() for k, v in t.items()} for t in self.targets],
+        counts, boxes, labels = _pack_targets(self.targets)
+        return _unpack_labeled(
+            self.images.pin_memory(), self.masks.pin_memory(), counts, boxes.pin_memory(), labels.pin_memory()
         )
+
+    def __reduce__(self):
+        # worker -> main process: two target tensors instead of two per image (file descriptors, IPC time)
+        return _unpack_labeled, (self.images, self.masks, *_pack_targets(self.targets))
+
+
+def _pack_targets(targets):
+    return (
+        [len(t["labels"]) for t in targets],
+        torch.cat([t["boxes"] for t in targets]),
+        torch.cat([t["labels"] for t in targets]),
+    )
+
+
+def _unpack_labeled(images, masks, counts, boxes, labels) -> LabeledBatch:
+    targets = [{"boxes": b, "labels": c} for b, c in zip(boxes.split(counts), labels.split(counts))]
+    return LabeledBatch(images, masks, targets)
 
 
 @dataclass

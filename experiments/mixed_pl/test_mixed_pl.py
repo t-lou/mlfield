@@ -23,8 +23,9 @@ from torch.utils.data import Subset
 
 
 def _unlabeled_batch():
-    dataset = UnlabeledDataset(FakeBase(False), SemiTransform(flip_p=0), two_strong_views=False)
-    return collate_unlabeled([dataset[0], dataset[1]])
+    transform = SemiTransform(flip_p=0)
+    dataset = UnlabeledDataset(FakeBase(False), transform, two_strong_views=False)
+    return transform.unlabeled(collate_unlabeled([dataset[0], dataset[1]]), two_strong_views=False)
 
 
 def test_mean_teacher_filters_empty_images_and_uses_pseudo_targets():
@@ -160,8 +161,8 @@ def test_mixpl_checkpoint_preserves_cache_and_resumes_training(tmp_path, device)
     resumed_cfg = MixPLConfig(**{**vars(cfg), "resume": str(tmp_path / "final.pt"), "total_iters": 3})
     resumed = trainer(resumed_cfg)
     assert resumed.it == 2 and resumed.model.teacher_ready
-    torch.testing.assert_close(resumed.model._cache, original.model._cache)
-    assert resumed.model._cache[0].device.type == "cpu"
+    torch.testing.assert_close(resumed.model.get_extra_state(), original.model.get_extra_state())
+    assert resumed.model.get_extra_state()[0].device.type == "cpu"
     images = torch.rand(2, 3, 64, 64, device=device)
     targets = [
         {"boxes": torch.tensor([[0.5, 0.5, 0.2, 0.2]], device=device), "labels": torch.tensor([1], device=device)}

@@ -45,7 +45,7 @@ from components.utils.logger import configure_logger, logger
 from experiments.semi_detr.evaluation import COCOEvaluator
 from experiments.semi_detr.semi_detr_trainer import SemiDETRTrainer
 from torch.utils.data import Dataset, Subset
-from torchvision.transforms import Compose, Resize, ToTensor
+from torchvision.transforms import Compose, PILToTensor, Resize
 
 
 def build_detr(cfg: SemiDETRConfig) -> DeTrAdapter:
@@ -68,7 +68,6 @@ class _COCOLabeledBase(Dataset):
 
     def __getitem__(self, index):
         image, target, _ = self.dataset[index]
-        image = image.to(dtype=torch.float32).div_(255)
         boxes = target["boxes"]
         x, y, width, height = boxes.unbind(-1)
         boxes = torch.stack(
@@ -90,7 +89,7 @@ def build_labeled_base(cfg: SemiDETRConfig) -> Dataset:
 def build_unlabeled_base(cfg: SemiDETRConfig) -> Dataset:
     if not cfg.unlabeled_root:
         raise ValueError("unlabeled_root must be set for an external unlabeled dataset")
-    image_transform = Compose([Resize((cfg.image_size, cfg.image_size)), ToTensor()])
+    image_transform = Compose([Resize((cfg.image_size, cfg.image_size)), PILToTensor()])
     dataset = ImageOnlyFolderDataset([cfg.unlabeled_root], transform=image_transform)
     if len(dataset) == 0:
         raise ValueError(f"No images found under unlabeled_root={cfg.unlabeled_root!r}")
@@ -106,7 +105,7 @@ class _COCOImageOnlyBase(Dataset):
 
     def __getitem__(self, index):
         image, _, _ = self.dataset.load_image(index)
-        return image.to(dtype=torch.float32).div_(255)
+        return image
 
 
 def build_datasets(cfg: SemiDETRConfig) -> tuple[Dataset, Dataset | None]:

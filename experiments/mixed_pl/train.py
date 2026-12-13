@@ -12,8 +12,8 @@ are shared with the Semi-DETR experiment. Both teacher methods filter images
 without pseudo-labels. This uses the existing fixed-resolution DETR, not the
 paper's DINO or multiscale Mosaic recipe: Mixup is 50:50 and Mosaic fills a 2x2
 grid at the input resolution. After a cache warm-up step, B strong images produce
-B Mixup images plus ceil(B/4) mosaics. The previous strong batch is stored on CPU
-and included in checkpoints. Logged pseudo counts/confidence describe the raw
+B Mixup images plus ceil(B/4) mosaics. The previous strong batch stays on the
+training device and is included (on CPU) in checkpoints. Logged pseudo counts/confidence describe the raw
 teacher predictions before mixing, not duplicated targets in the mixed images.
 Labeled sampling uses replacement with weights max_c (1/f(c))**resample_power;
 f(c) counts images in the labeled subset, not instances or the full train split.

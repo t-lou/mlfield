@@ -32,6 +32,10 @@ class SemiDETRTrainer:
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.model = model.to(self.device)
         self.evaluator = evaluator
+        # augmentation runs here, on the device, with the datasets' transforms
+        self.lab_tf = labeled_ds.tf
+        self.unl_tf = None if unlabeled_ds is None else unlabeled_ds.tf
+        self.two_strong = unlabeled_ds is not None and unlabeled_ds.two
         if evaluator is not None and cfg.eval_interval <= 0:
             raise ValueError("eval_interval must be positive")
         self.lab_it = InfiniteIterator(
@@ -166,6 +170,9 @@ class SemiDETRTrainer:
             lab = next(self.lab_it).to(self.device)
             unl = next(self.unl_it).to(self.device) if self.unl_it is not None and stage != Stage.BURN_IN else None
             data_wait += time.perf_counter() - data_started
+            lab = self.lab_tf.labeled(lab)
+            if unl is not None:
+                unl = self.unl_tf.unlabeled(unl, self.two_strong)
 
             losses, stats, loss = self._train_step(lab, unl, stage)
 

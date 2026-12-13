@@ -16,6 +16,7 @@ import warnings
 import torch
 from scipy.optimize import linear_sum_assignment
 from torch import Tensor, nn
+from torch.nn.utils.rnn import pad_sequence
 from torch.utils.checkpoint import checkpoint
 
 from components.semi_detr.semi_detr_defs import DETRAdapter, DETROutput, Target
@@ -52,7 +53,7 @@ class DeTrAdapter(DETRAdapter):
         self.num_classes = detr.num_classes
         self.matcher = matcher or HungarianMatcher()
         self.criterion_impl = criterion or SetCriterion(self.num_classes, self.matcher)
-        self._warned_mask = False
+        self._mask_checked = False
 
     @classmethod
     def from_variant(cls, variant: str, num_classes: int, gradient_checkpointing: bool = False) -> DeTrAdapter:
@@ -65,9 +66,13 @@ class DeTrAdapter(DETRAdapter):
 
     def forward(self, images: Tensor, masks: Tensor | None = None) -> DETROutput:
         d = self.detr
-        if masks is not None and not self._warned_mask and masks.any():
-            warnings.warn("DeTr ignores padding masks; padded regions are processed as image content.", stacklevel=2)
-            self._warned_mask = True
+        if masks is not None and not self._mask_checked:
+            # first call only: reading a device mask makes the host wait for the GPU
+            self._mask_checked = True
+            if masks.any():
+                warnings.warn(
+                    "DeTr ignores padding masks; padded regions are processed as image content.", stacklevel=2
+                )
         if d.gradient_checkpointing and d.training and torch.is_grad_enabled():
             feats = checkpoint(d.backbone.forward_detr, images, use_reentrant=False)
         else:
@@ -95,40 +100,40 @@ class DeTrAdapter(DETRAdapter):
 
     @torch.no_grad()
     def hungarian_match(self, output: DETROutput, targets: list[Target], costs=None):
-        """Same cost as HungarianMatcher, but a single device->host transfer for the whole batch."""
+        """Same cost as HungarianMatcher, with one device->host and one host->device transfer per batch."""
         costs = self.matching_cost(output, targets) if costs is None else costs
         dev = output.pred_logits.device
         Q = output.pred_logits.shape[1]
         flat = torch.cat([c.reshape(-1) for c in costs]).float().cpu()
-        res, off = [], 0
+        rows, cols, sizes, off = [], [], [], 0
         for c in costs:
             n = c.shape[1]
-            if n == 0:
-                e = torch.empty(0, dtype=torch.long, device=dev)
-                res.append((e, e))
-                continue
-            i, j = linear_sum_assignment(flat[off : off + Q * n].view(Q, n).numpy())
-            off += Q * n
-            res.append(
-                (torch.as_tensor(i, dtype=torch.long, device=dev), torch.as_tensor(j, dtype=torch.long, device=dev))
-            )
-        return res
+            if n:
+                i, j = linear_sum_assignment(flat[off : off + Q * n].view(Q, n).numpy())
+                off += Q * n
+                rows.append(torch.from_numpy(i))
+                cols.append(torch.from_numpy(j))
+            sizes.append(min(Q, n))
+        if not rows:
+            rows = cols = [torch.empty(0, dtype=torch.long)]
+        query_idx = torch.cat(rows).long().to(dev, non_blocking=True)
+        target_idx = torch.cat(cols).long().to(dev, non_blocking=True)
+        return list(zip(query_idx.split(sizes), target_idx.split(sizes)))
 
     @torch.no_grad()
     def matching_cost(self, output: DETROutput, targets: list[Target]) -> list[Tensor]:
+        """HungarianMatcher's cost for the whole batch at once (targets padded to the largest count)."""
         m = self.matcher
         prob = output.pred_logits.float().softmax(-1)
         boxes = output.pred_boxes.float()
-        costs = []
-        for b, t in enumerate(targets):
-            if t["boxes"].numel() == 0:
-                costs.append(boxes.new_zeros(boxes.shape[1], 0))
-                continue
-            tb = t["boxes"].float()
-            cost = (
-                -m.class_cost * prob[b][:, t["labels"]]
-                + m.bbox_cost * torch.cdist(boxes[b], tb, p=1)
-                - m.giou_cost * generalized_box_iou(box_cxcywh_to_xyxy(boxes[b]), box_cxcywh_to_xyxy(tb))
-            )
-            costs.append(cost)
-        return costs
+        counts = [t["labels"].numel() for t in targets]
+        if max(counts) == 0:
+            return [boxes.new_zeros(boxes.shape[1], 0) for _ in targets]
+        labels = pad_sequence([t["labels"] for t in targets], batch_first=True)  # [B,N]
+        tb = pad_sequence([t["boxes"].float() for t in targets], batch_first=True)  # [B,N,4]
+        cost = (
+            -m.class_cost * prob.gather(2, labels[:, None, :].expand(-1, prob.shape[1], -1))
+            + m.bbox_cost * torch.cdist(boxes, tb, p=1)
+            - m.giou_cost * generalized_box_iou(box_cxcywh_to_xyxy(boxes), box_cxcywh_to_xyxy(tb))
+        )
+        return [cost[b, :, :n] for b, n in enumerate(counts)]

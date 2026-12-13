@@ -319,46 +319,36 @@ def box_cxcywh_to_xyxy(boxes):
 
 
 def box_area(boxes):
-    return (boxes[:, 2] - boxes[:, 0]).clamp(min=0) * (boxes[:, 3] - boxes[:, 1]).clamp(min=0)
+    return (boxes[..., 2] - boxes[..., 0]).clamp(min=0) * (boxes[..., 3] - boxes[..., 1]).clamp(min=0)
 
 
 def generalized_box_iou(boxes1, boxes2):
     """
     Compute Generalized IoU between two sets of boxes.
-    boxes1: (N, 4)
-    boxes2: (M, 4)
+    boxes1: (..., N, 4)
+    boxes2: (..., M, 4)
+    returns: (..., N, M)
     """
-    # Intersection
-    x1 = torch.max(boxes1[:, None, 0], boxes2[:, 0])
-    y1 = torch.max(boxes1[:, None, 1], boxes2[:, 1])
-    x2 = torch.min(boxes1[:, None, 2], boxes2[:, 2])
-    y2 = torch.min(boxes1[:, None, 3], boxes2[:, 3])
+    a = boxes1.unsqueeze(-2)
+    b = boxes2.unsqueeze(-3)
 
-    inter = (x2 - x1).clamp(min=0) * (y2 - y1).clamp(min=0)
+    # Intersection
+    inter = (torch.min(a[..., 2:], b[..., 2:]) - torch.max(a[..., :2], b[..., :2])).clamp(min=0).prod(-1)
 
     # Union
-    area1 = box_area(boxes1)
-    area2 = box_area(boxes2)
-    union = area1[:, None] + area2 - inter
+    union = box_area(boxes1).unsqueeze(-1) + box_area(boxes2).unsqueeze(-2) - inter
 
     iou = inter / union.clamp(min=1e-6)
 
     # Smallest enclosing box
-    x1_c = torch.min(boxes1[:, None, 0], boxes2[:, 0])
-    y1_c = torch.min(boxes1[:, None, 1], boxes2[:, 1])
-    x2_c = torch.max(boxes1[:, None, 2], boxes2[:, 2])
-    y2_c = torch.max(boxes1[:, None, 3], boxes2[:, 3])
-
-    area_c = (x2_c - x1_c).clamp(min=0) * (y2_c - y1_c).clamp(min=0)
+    area_c = (torch.max(a[..., 2:], b[..., 2:]) - torch.min(a[..., :2], b[..., :2])).clamp(min=0).prod(-1)
 
     giou = iou - (area_c - union) / area_c.clamp(min=1e-6)
     return giou
 
 
-def generalized_box_iou_loss(pred_boxes, tgt_boxes):
-    """
-    GIoU loss = 1 - GIoU
-    """
+def _paired_giou_loss(pred_boxes, tgt_boxes):
+    """1 - GIoU for each pair of (N, 4) cxcywh boxes."""
     pred, target = box_cxcywh_to_xyxy(pred_boxes), box_cxcywh_to_xyxy(tgt_boxes)
     intersection = (
         (torch.minimum(pred[:, 2:], target[:, 2:]) - torch.maximum(pred[:, :2], target[:, :2])).clamp(min=0).prod(-1)
@@ -368,7 +358,14 @@ def generalized_box_iou_loss(pred_boxes, tgt_boxes):
         (torch.maximum(pred[:, 2:], target[:, 2:]) - torch.minimum(pred[:, :2], target[:, :2])).clamp(min=0).prod(-1)
     )
     giou = intersection / union.clamp(min=1e-6) - (enclosing - union) / enclosing.clamp(min=1e-6)
-    return 1.0 - giou.mean()
+    return 1.0 - giou
+
+
+def generalized_box_iou_loss(pred_boxes, tgt_boxes):
+    """
+    GIoU loss = 1 - GIoU
+    """
+    return _paired_giou_loss(pred_boxes, tgt_boxes).mean()
 
 
 class HungarianMatcher(nn.Module):
@@ -416,13 +413,12 @@ class HungarianMatcher(nn.Module):
 
 
 class SetCriterion(nn.Module):
+    """Set loss, averaged per image and then over the batch; computed for all matches at once."""
+
     def __init__(self, num_classes, matcher, ce_weight=1.0, bbox_weight=5.0, giou_weight=2.0):
         super().__init__()
         self.num_classes = num_classes
         self.matcher = matcher
-        self.ce_loss = nn.CrossEntropyLoss()
-        self.l1_loss = nn.L1Loss()
-        self.giou_loss = generalized_box_iou_loss
         self.ce_weight = ce_weight
         self.bbox_weight = bbox_weight
         self.giou_weight = giou_weight
@@ -434,25 +430,27 @@ class SetCriterion(nn.Module):
         indices = self.matcher(pred_logits, pred_boxes, targets)
 
         bs, num_queries = pred_logits.shape[:2]
-        loss_ce = pred_logits.new_zeros(())
+        device = pred_logits.device
+        # all sizes come from shapes, so none of this waits for the GPU
+        matches = torch.tensor([idx_pred.numel() for idx_pred, _ in indices])
+        num_targets = torch.tensor([t["labels"].numel() for t in targets])
+        batch_idx = torch.arange(bs).repeat_interleave(matches).to(device, non_blocking=True)
+        offsets = (num_targets.cumsum(0) - num_targets).repeat_interleave(matches).to(device, non_blocking=True)
+        weights = (1.0 / matches.clamp_min(1)).repeat_interleave(matches).to(device, non_blocking=True)
+
+        target_classes = torch.full((bs, num_queries), self.num_classes, dtype=torch.long, device=device)
         loss_bbox = pred_logits.new_zeros(())
         loss_giou = pred_logits.new_zeros(())
-
-        for b, (idx_pred, idx_tgt) in enumerate(indices):
-            tgt = targets[b]
-
-            target_classes = pred_logits.new_full((num_queries,), self.num_classes, dtype=torch.long)
-            if idx_pred.numel() > 0:
-                target_classes[idx_pred] = tgt["labels"][idx_tgt].to(pred_logits.device)
-            loss_ce += self.ce_loss(pred_logits[b], target_classes)
-
-            if idx_pred.numel() > 0:
-                loss_bbox += self.l1_loss(pred_boxes[b][idx_pred], tgt["boxes"][idx_tgt])
-                loss_giou += self.giou_loss(pred_boxes[b][idx_pred], tgt["boxes"][idx_tgt])
-
-        loss_ce = loss_ce / bs
-        loss_bbox = loss_bbox / bs
-        loss_giou = loss_giou / bs
+        if batch_idx.numel():
+            idx_pred = torch.cat([i for i, _ in indices]).to(device)
+            idx_tgt = torch.cat([j for _, j in indices]).to(device) + offsets
+            labels = torch.cat([t["labels"] for t in targets]).to(device)
+            boxes = torch.cat([t["boxes"] for t in targets]).to(device)[idx_tgt]
+            target_classes[batch_idx, idx_pred] = labels[idx_tgt]
+            matched = pred_boxes[batch_idx, idx_pred]
+            loss_bbox = ((matched - boxes).abs().mean(-1) * weights).sum() / bs
+            loss_giou = (_paired_giou_loss(matched, boxes) * weights).sum() / bs
+        loss_ce = F.cross_entropy(pred_logits.flatten(0, 1), target_classes.flatten())
         loss = self.ce_weight * loss_ce + self.bbox_weight * loss_bbox + self.giou_weight * loss_giou
 
         return {

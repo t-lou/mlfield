@@ -1,6 +1,6 @@
 """Detection mean teacher and fixed-resolution Mixed Pseudo Labels.
 
-MixPL caches one previous strong-view batch on CPU. After a cache warm-up step,
+MixPL caches one previous strong-view batch on the training device. After a cache warm-up step,
 each current image is mixed equally with a cached image and ceil(batch_size / 4)
 four-image mosaics are added. Mosaics sample from the unmixed current/cached pool,
 with replacement only when fewer than four images are available.
@@ -28,7 +28,7 @@ class MeanTeacher(SemiDETR):
         stats = {
             "pseudo_per_img": pseudo.mean_per_image,
             "pseudo_count": sum(len(scores) for scores in pseudo.scores),
-            "pseudo_confidence_sum": sum(scores.sum() for scores in pseudo.scores),
+            "pseudo_confidence_sum": torch.cat(pseudo.scores).sum(),
         }
         return targets, stats
 
@@ -46,6 +46,16 @@ class MeanTeacher(SemiDETR):
     ) -> tuple[dict[str, Tensor], dict[str, float | Tensor]]:
         targets, stats = self._pseudo_targets(unl)
         return self._pseudo_losses(unl.strong.images, unl.strong.masks, targets), stats
+
+
+def _move_targets(targets: list[Target], device) -> list[Target]:
+    """Copy all targets to ``device`` with one transfer per key."""
+    counts = [len(target["labels"]) for target in targets]
+    parts = {
+        key: torch.cat([target[key].detach() for target in targets]).to(device, copy=True).split(counts)
+        for key in ("boxes", "labels")
+    }
+    return [{"boxes": b, "labels": c} for b, c in zip(parts["boxes"], parts["labels"])]
 
 
 def pseudo_mosaic(images: list[Tensor], targets: list[Target]) -> tuple[Tensor, Target]:
@@ -87,17 +97,11 @@ class MixedPseudoLabels(MeanTeacher):
         self._cache: tuple[Tensor, list[Target]] | None = None
 
     def get_extra_state(self) -> tuple[Tensor, list[Target]] | None:
-        return self._cache
+        # checkpoints stay CPU-side; during training the images stay on the device
+        return None if self._cache is None else (self._cache[0].cpu(), self._cache[1])
 
     def set_extra_state(self, state: tuple[Tensor, list[Target]] | None) -> None:
-        self._cache = None if state is None else self._cpu_cache(*state)
-
-    @staticmethod
-    def _cpu_cache(images: Tensor, targets: list[Target]) -> tuple[Tensor, list[Target]]:
-        return (
-            images.detach().to(device="cpu", copy=True),
-            [{key: value.detach().to(device="cpu", copy=True) for key, value in target.items()} for target in targets],
-        )
+        self._cache = None if state is None else (state[0], _move_targets(state[1], "cpu"))
 
     @torch.no_grad()
     def _mix(self, images: Tensor, targets: list[Target]) -> tuple[Tensor, list[Target], int]:
@@ -106,17 +110,20 @@ class MixedPseudoLabels(MeanTeacher):
             raise ValueError("MixPL requires image dimensions of at least two pixels")
         if previous is not None and previous[0].shape[1:] != images.shape[1:]:
             raise ValueError("MixPL requires the same fixed image size in cached and current strong views")
-        self._cache = self._cpu_cache(images, targets)
+        device = images.device
+        # box mixing runs on the CPU: a single device->host transfer instead of one sync per mosaic tile
+        targets = _move_targets(targets, "cpu")
+        self._cache = (images.detach().clone(), targets)
         if previous is None:
-            return images, targets, 0
+            return images, _move_targets(targets, device), 0
         cached_images, cached_targets = previous
         cached_images = cached_images.to(images)
-        cached_targets = [{key: value.to(images.device) for key, value in target.items()} for target in cached_targets]
         count = len(images)
         indices = torch.randperm(len(cached_images)).tolist()
         if len(indices) < count:
             indices += torch.randint(len(cached_images), (count - len(indices),)).tolist()
-        mixed = (images + cached_images[indices[:count]]) * 0.5
+        picked = torch.tensor(indices[:count]).to(device, non_blocking=True)
+        mixed = (images + cached_images[picked]) * 0.5
         mixed_targets = [
             {key: torch.cat([target[key], cached_targets[j][key]]) for key in ("boxes", "labels")}
             for target, j in zip(targets, indices)
@@ -132,7 +139,7 @@ class MixedPseudoLabels(MeanTeacher):
             image, target = pseudo_mosaic([pool_images[j] for j in selection], [pool_targets[j] for j in selection])
             mosaics.append(image)
             mixed_targets.append(target)
-        return torch.cat([mixed, torch.stack(mosaics)]), mixed_targets, mosaic_count
+        return torch.cat([mixed, torch.stack(mosaics)]), _move_targets(mixed_targets, device), mosaic_count
 
     def unsupervised_losses(
         self, unl: UnlabeledBatch, stage: Stage
