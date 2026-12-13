@@ -54,7 +54,7 @@ from components.cnn.yolo import (
     decode_predictions,
 )
 from components.dataset.coco_like_detection_dataset import IMAGENET_MEAN, IMAGENET_STD, COCOLikeDetectionDataset
-from components.utils.device import get_device
+from components.utils.device import get_device, resolve_num_workers
 from components.utils.logger import configure_logger, logger
 from components.vit.teacher_models import create_teacher_model
 from torch.utils.data import DataLoader, default_collate
@@ -1003,7 +1003,7 @@ def train(  # noqa: C901
     # CPU budget: workers decode / augment, the main process mostly launches CUDA work. Without a limit PyTorch
     # sizes its intra-op pool by the host's core count, which oversubscribes a container's CPU quota.
     cpu_count = _effective_cpu_count()
-    num_workers = _auto_num_workers(cpu_count) if num_workers is None else max(0, int(num_workers))
+    num_workers = resolve_num_workers(num_workers)
     torch.set_num_threads(max(1, min(8, cpu_count - num_workers)))
     logger.info(
         f"CPUs usable: {cpu_count} (os.cpu_count()={os.cpu_count()}), DataLoader workers: {num_workers}, "
