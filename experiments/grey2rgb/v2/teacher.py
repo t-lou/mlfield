@@ -17,7 +17,14 @@ class SemanticTeacher:
 
     def __init__(self, cfg: SemanticConfig, device: torch.device):
         teacher: TeacherModel | None = create_teacher_model(
-            cfg.teacher, cfg.checkpoint, cfg.variant, input_size=cfg.input_size, random_init=cfg.random_init
+            cfg.teacher,
+            cfg.checkpoint,
+            cfg.variant,
+            input_size=cfg.input_size,
+            random_init=cfg.random_init,
+            # We pass [0, 1] RGB. The in-house DINO was trained on exactly that (no normalization in
+            # ``dino_transform``); MAE, I-JEPA and the official DINO backbones expect ImageNet statistics.
+            input_norm="none" if cfg.teacher.lower() == "dino" else "imagenet",
         )
         if teacher is None:
             raise ValueError("SemanticTeacher needs semantic.teacher != 'none'")

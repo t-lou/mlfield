@@ -1,6 +1,7 @@
 """v1 regression loss plus two semantic terms (both optional, both need the frozen teacher)."""
 
 import torch
+import torch.nn.functional as F
 from components.utils.color_space import lab_to_rgb
 from torch import nn
 
@@ -12,10 +13,12 @@ from .teacher import SemanticTeacher, cosine_distance
 
 
 class ColorizationLossV2(nn.Module):
-    def __init__(self, cfg: LossConfig, teacher: SemanticTeacher | None = None):
+    def __init__(self, cfg: LossConfig, teacher: SemanticTeacher | None = None, bin_loss=None):
         super().__init__()
         self.cfg, self.teacher = cfg, teacher
-        self.base = ColorizationLoss(cfg)  # v1 term, unchanged (LossConfig extends the v1 one)
+        # v1 term, unchanged (LossConfig extends the v1 one), or the color-bin classification loss
+        self.bin_loss = bin_loss
+        self.base = bin_loss if bin_loss is not None else ColorizationLoss(cfg)
 
     def forward(
         self,
@@ -37,7 +40,13 @@ class ColorizationLossV2(nn.Module):
         reference = self.teacher.features(target_rgb)  # (B, D, h, w), no gradient
 
         if c.perceptual_weight:
-            pred_rgb = lab_to_rgb(torch.cat((input_l, pred.float() * AB_SCALE), dim=1))
+            if self.bin_loss is None:
+                pred_ab = pred.float() * AB_SCALE
+            else:  # decode the logits (differentiable) and bring them to input resolution
+                pred_ab = self.bin_loss.bins.decode(pred, c.temperature)
+                pred_ab = F.interpolate(pred_ab, scale_factor=c.bin_stride, mode="bilinear", align_corners=False)
+                pred_ab = pred_ab[..., : input_l.shape[-2], : input_l.shape[-1]]
+            pred_rgb = lab_to_rgb(torch.cat((input_l, pred_ab), dim=1))
             perceptual = (cosine_distance(self.teacher.features(pred_rgb, grad=True), reference) * keep).sum() / count
             total = total + c.perceptual_weight * perceptual
             parts["perceptual"] = perceptual.detach()

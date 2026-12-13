@@ -74,12 +74,16 @@ class CropDataset(torch.utils.data.Dataset):
         seed: int = 0,
         hflip: bool = False,
         substitute: bool = True,
+        min_scale: float = 0.0,
     ):
         self.base = base
         self.indices = np.asarray(indices, dtype=np.int64)  # not copied into each worker
         self.size = size
         self.seed = seed
         self.hflip = hflip
+        if not 0.0 <= min_scale <= 1.0:
+            raise ValueError(f"min_scale must be in [0, 1], got {min_scale}")
+        self.min_scale = min_scale  # > 0: random-scale training crops (tuple keys only)
         # True (training): replace a broken image by a neighbor. False (evaluation): yield None.
         self.substitute = substitute
 
@@ -99,14 +103,21 @@ class CropDataset(torch.utils.data.Dataset):
 
     def _crop(self, image: torch.Tensor, key) -> torch.Tensor:
         _, h, w = image.shape
+        side = self.size
         if isinstance(key, tuple):
             generator = torch.Generator().manual_seed(stable_hash(f"{self.seed}:{key[0]}:{key[1]}") >> 1)
-            top = int(torch.randint(h - self.size + 1, (1,), generator=generator))
-            left = int(torch.randint(w - self.size + 1, (1,), generator=generator))
+            if self.min_scale:
+                short = min(h, w)
+                side = int(torch.randint(max(1, round(self.min_scale * short)), short + 1, (1,), generator=generator))
+            top = int(torch.randint(h - side + 1, (1,), generator=generator))
+            left = int(torch.randint(w - side + 1, (1,), generator=generator))
             flip = self.hflip and bool(torch.rand(1, generator=generator) < 0.5)
         else:
             top, left, flip = (h - self.size) // 2, (w - self.size) // 2, False
-        crop = image[:, top : top + self.size, left : left + self.size]
+        crop = image[:, top : top + side, left : left + side]
+        if side != self.size:
+            resized = TF.resize(crop, [self.size, self.size], antialias=True)
+            return resized.flip(-1) if flip else resized
         return crop.flip(-1) if flip else crop.clone()
 
     def __getitems__(self, keys: list):

@@ -25,6 +25,21 @@ python -m experiments.grey2rgb.v2.evaluate --checkpoint runs/v1/best.pt --data /
 python -m experiments.grey2rgb.v2.evaluate --checkpoint runs/v2/best.pt --data /data/test --ood art=/data/ood/art
 ```
 
+## Optional: color-bin loss and scale augmentation (v1 and v2, off by default)
+
+```bash
+--set loss.kind=color_bins                  # classification over ab colors with rare colors up-weighted
+--set data.crop_scale_min=0.6               # random-scale training crops (also usable with v3)
+```
+
+`color_bins` replaces `smooth_l1_beta`, `chroma_weight` and `gradient_weight`. It predicts at 1/4 resolution
+(`loss.bin_stride`), and `loss.temperature` sets how saturated the decoded color is. The first run estimates the
+color frequencies and stores them as `color_prior.pt` in the output folder. Loss values are not comparable with
+regression runs; compare the validation metrics. Neither option has been evaluated on real data.
+
+Augmentations that change colors (hue / saturation jitter, RandAugment color ops) or blend images (MixUp) are
+deliberately not offered: they change or wash out the target.
+
 ## v1 vs v2 at a glance
 
 | | v1 | v2 |

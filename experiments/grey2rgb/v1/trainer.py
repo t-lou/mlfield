@@ -24,6 +24,7 @@ from components.utils.train_utils import (
 from torch.utils.data import DataLoader
 
 from .color import normalize_l, split_batch
+from .color_bins import adapt_model, build_bin_loss, inference_model, uses_color_bins
 from .config import ColorizationConfig
 from .data import build_datasets
 from .engine import build_val_loader, evaluate
@@ -49,10 +50,13 @@ class Trainer:
         self.train_set, val_set = build_datasets(cfg.data, t.seed)
         self.val_loader = build_val_loader(val_set, t.batch_size, t.num_workers)
 
-        self.model = build_model(cfg.model).to(self.device)
+        self.model = adapt_model(build_model(cfg.model), cfg.loss).to(self.device)
         self.ema = copy.deepcopy(self.model).eval().requires_grad_(False)
         self.forward_model = torch.compile(self.model) if t.compile else self.model
-        self.criterion = ColorizationLoss(cfg.loss)
+        if uses_color_bins(cfg.loss):
+            self.criterion = build_bin_loss(cfg.loss, self.train_set, cfg.data, t, self.device, self.output_dir)
+        else:
+            self.criterion = ColorizationLoss(cfg.loss)
 
         self.optimizer = torch.optim.AdamW(weight_decay_groups(self.model, t.weight_decay), lr=t.lr, betas=(0.9, 0.99))
         self.scheduler = torch.optim.lr_scheduler.LambdaLR(
@@ -106,7 +110,7 @@ class Trainer:
         previews = self.output_dir / "previews"
         previews.mkdir(exist_ok=True)
         metrics = evaluate(
-            self.ema,
+            inference_model(self.ema, self.cfg.loss),
             self.val_loader,
             self.device,
             self.cfg.data.gray_mode,

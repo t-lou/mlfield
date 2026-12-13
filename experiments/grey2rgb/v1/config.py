@@ -19,6 +19,7 @@ class DataConfig:
     gray_mode: str = "lab"  # "lab" (CIE L*) or "luma" (BT.601, like PIL "L")
     hflip: bool = True
     prefetch_threads: int = 8
+    crop_scale_min: float = 0.0  # > 0: random crop side in [this * shorter side, shorter side], then resize
     max_val_images: int = 2000  # 0 = all
 
 
@@ -33,6 +34,13 @@ class LossConfig:
     chroma_weight: float = 2.0  # up-weights saturated pixels to counter dull colors
     gradient_weight: float = 0.5  # matches ab edges to reduce color bleeding
     min_image_chroma: float = 2.0  # ignore (near-)grayscale training images
+    # "regression": smooth L1 on ab (the settings above). "color_bins": classification over quantized ab colors.
+    kind: str = "regression"
+    bin_size: float = 10.0
+    bin_stride: int = 4  # logits at 1/bin_stride resolution (memory)
+    rebalance: float = 0.5  # 0 = none, 1 = weight colors by inverse frequency
+    temperature: float = 0.38  # decoding: 1 = mean color (dull), lower = more saturated
+    prior_images: int = 2000  # training images used to estimate the color frequencies
 
 
 @dataclass

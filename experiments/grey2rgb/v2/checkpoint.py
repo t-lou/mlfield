@@ -6,6 +6,7 @@ import torch
 from components.utils.checkpoint_io import load_checkpoint
 
 from experiments.grey2rgb.v1.checkpoint import load_model as load_v1_model
+from experiments.grey2rgb.v1.color_bins import adapt_model, inference_model
 
 from .config import VERSION, config_from_dict
 from .model import build_model
@@ -18,10 +19,10 @@ def load_model(path: str | Path, device: torch.device, use_ema: bool = True):
     if checkpoint["config"].get("version") != VERSION:
         return load_v1_model(path, device, use_ema)
     cfg = config_from_dict(checkpoint["config"])
-    model = build_model(cfg.model)
+    model = adapt_model(build_model(cfg.model), cfg.loss)
     weights = checkpoint["ema"] if use_ema and checkpoint.get("ema") else checkpoint["model"]
     model.load_state_dict(weights)
-    return model.to(device).eval(), cfg
+    return inference_model(model.to(device).eval(), cfg.loss), cfg
 
 
 def load_pretrained(model: torch.nn.Module, path: str | Path, use_ema: bool = True) -> dict[str, list[str]]:

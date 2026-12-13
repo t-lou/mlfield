@@ -24,6 +24,7 @@ from components.utils.train_utils import (
 from torch.utils.data import DataLoader
 
 from experiments.grey2rgb.v1.color import normalize_l, split_batch
+from experiments.grey2rgb.v1.color_bins import adapt_model, build_bin_loss, inference_model, uses_color_bins
 from experiments.grey2rgb.v1.data import build_datasets
 
 from .augment import LuminanceAugment
@@ -56,7 +57,7 @@ class Trainer:
         self.val_loader = build_val_loader(val_set, t.batch_size, t.num_workers)
         self.augment = LuminanceAugment(cfg.augment, t.seed)
 
-        self.model = build_model(cfg.model).to(self.device)
+        self.model = adapt_model(build_model(cfg.model), cfg.loss).to(self.device)
         if t.channels_last:
             self.model.to(memory_format=torch.channels_last)
         self.init_loaded: set[str] = set()
@@ -72,7 +73,10 @@ class Trainer:
             )
         self.ema = copy.deepcopy(self.model).eval().requires_grad_(False)
         self.forward_model = torch.compile(self.model) if t.compile else self.model
-        self.criterion = ColorizationLossV2(cfg.loss, self.teacher)
+        bin_loss = None
+        if uses_color_bins(cfg.loss):
+            bin_loss = build_bin_loss(cfg.loss, self.train_set, cfg.data, t, self.device, self.output_dir)
+        self.criterion = ColorizationLossV2(cfg.loss, self.teacher, bin_loss)
 
         self.optimizer = torch.optim.AdamW(
             self._param_groups(),
@@ -166,7 +170,7 @@ class Trainer:
         previews = self.output_dir / "previews"
         previews.mkdir(exist_ok=True)
         metrics, _ = evaluate_loader(
-            self.ema,
+            inference_model(self.ema, self.cfg.loss),
             self.val_loader,
             self.device,
             self.cfg.data.gray_mode,
