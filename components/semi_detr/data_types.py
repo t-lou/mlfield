@@ -19,12 +19,19 @@ class ViewBatch:
     images: Tensor  # [B,3,H,W]
     masks: Tensor  # [B,H,W] bool, True = padding
     metas: list[ViewMeta]
+    erased: Tensor | None = None  # [B,H,W] bool, True = overwritten by random erasing
 
     def to(self, device, non_blocking: bool = True) -> ViewBatch:
-        return ViewBatch(_to(self.images, device, non_blocking), _to(self.masks, device, non_blocking), self.metas)
+        return ViewBatch(
+            _to(self.images, device, non_blocking),
+            _to(self.masks, device, non_blocking),
+            self.metas,
+            _to(self.erased, device, non_blocking),
+        )
 
     def pin_memory(self) -> ViewBatch:
-        return ViewBatch(self.images.pin_memory(), self.masks.pin_memory(), self.metas)
+        erased = None if self.erased is None else self.erased.pin_memory()
+        return ViewBatch(self.images.pin_memory(), self.masks.pin_memory(), self.metas, erased)
 
 
 @dataclass

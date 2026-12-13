@@ -150,13 +150,14 @@ def test_batched_color_jitter_matches_single_image_formula():
 def test_random_erase_fills_only_rectangles():
     torch.manual_seed(1)
     images = torch.zeros(8, 3, 32, 48)
-    erased = random_erase(images, n=(1, 1), p=1.0)
+    erased, mask = random_erase(images, n=(1, 1), p=1.0)
+    assert torch.equal(mask, erased.abs().sum(1) > 0)
     for img in erased:
         ys, xs = img.abs().sum(0).nonzero(as_tuple=True)
         assert len(ys)
         region = img[:, ys.min() : ys.max() + 1, xs.min() : xs.max() + 1]
         torch.testing.assert_close(region, region[:, :1, :1].expand_as(region))  # one solid rectangle
-    assert torch.equal(random_erase(images, p=0.0), images)
+    assert torch.equal(random_erase(images, p=0.0)[0], images)
 
 
 def test_device_transform_normalizes_and_flips_boxes_with_pixels():

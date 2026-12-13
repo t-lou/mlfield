@@ -14,7 +14,13 @@ from components.semi_detr.semi_detr_defs import Stage, ViewMeta
 from components.semi_detr.semi_detr_transform import SemiTransform
 from components.utils.config import dump_yaml
 from components.vit.detr import DeTr
-from experiments.mixed_pl.model import MeanTeacher, MixedPseudoLabels, pseudo_mosaic
+from experiments.mixed_pl.model import (
+    MeanTeacher,
+    MixedPseudoLabels,
+    _mosaic_images,
+    drop_erased_targets,
+    pseudo_mosaic,
+)
 from experiments.mixed_pl.train import MeanTeacherTrainer, MixPLConfig, labeled_repeat_factors, main, parse_args
 from experiments.semi_detr.smoke_test import C, DummyDETR, FakeBase
 from experiments.semi_detr.train import build_labeled_base
@@ -23,7 +29,7 @@ from torch.utils.data import Subset
 
 
 def _unlabeled_batch():
-    transform = SemiTransform(flip_p=0)
+    transform = SemiTransform(flip_p=0, p=0.0)  # no random erasing: tests place their own boxes
     dataset = UnlabeledDataset(FakeBase(False), transform, two_strong_views=False)
     return transform.unlabeled(collate_unlabeled([dataset[0], dataset[1]]), two_strong_views=False)
 
@@ -126,7 +132,8 @@ def test_mixpl_uses_previous_batch_and_does_not_mutate_sources(batch_size):
     assert all(len(target["boxes"]) == 4 for target in mixed_targets[batch_size:])
     torch.testing.assert_close(images, torch.full_like(images, 4.0))
     assert model._cache[0].device.type == "cpu" and not model._cache[0].requires_grad
-    torch.testing.assert_close(model._cache[0], images)
+    assert model._cache[0].dtype == torch.float16
+    torch.testing.assert_close(model._cache[0].float(), images)
 
 
 @pytest.mark.parametrize(
@@ -451,3 +458,31 @@ def test_real_coco_mean_teacher_experiment(tmp_path, caplog, method):
     checkpoint = torch.load(tmp_path / "run" / "final.pt", map_location="cpu")
     assert checkpoint["it"] == 2 and checkpoint["teacher_ready"]
     assert (tmp_path / "run" / "config.yaml").is_file()
+
+
+def test_mostly_erased_pseudo_boxes_are_dropped():
+    erased = torch.zeros(2, 10, 20, dtype=torch.bool)
+    erased[0, :, :8] = True  # left 40% of the first image
+    targets = [
+        {
+            # x in [0, 8] fully erased, [0, 10] 80% erased, [4, 14] 40% erased (pixels of width 20)
+            "boxes": torch.tensor([[0.2, 0.5, 0.4, 1.0], [0.25, 0.5, 0.5, 1.0], [0.45, 0.5, 0.5, 1.0]]),
+            "labels": torch.tensor([1, 2, 3]),
+        },
+        {"boxes": torch.tensor([[0.2, 0.5, 0.4, 1.0]]), "labels": torch.tensor([4])},
+    ]
+    kept, dropped = drop_erased_targets(targets, erased)
+    assert dropped == 2
+    assert [t["labels"].tolist() for t in kept] == [[3], [4]]
+    torch.testing.assert_close(kept[0]["boxes"], targets[0]["boxes"][2:])
+
+
+@pytest.mark.parametrize("height,width", [(8, 8), (5, 7)])
+def test_batched_mosaics_match_single_mosaics(height, width):
+    current, cached = torch.rand(3, 3, height, width), torch.rand(3, 3, height, width)
+    selection = torch.tensor([[0, 4, 2, 5], [3, 1, 0, 2]])
+    result = _mosaic_images((current, cached), selection)
+    pool = torch.cat((current, cached))
+    empty = {"boxes": torch.zeros(0, 4), "labels": torch.zeros(0, dtype=torch.long)}
+    for mosaic, chosen in zip(result, selection):
+        torch.testing.assert_close(mosaic, pseudo_mosaic(list(pool[chosen]), [empty] * 4)[0])

@@ -42,17 +42,29 @@ def color_jitter(img: Tensor, b: float = 0.4, c: float = 0.4, s: float = 0.4, p:
 
 
 def random_erase(
-    img: Tensor, n: tuple[int, int] = (1, 5), scale: tuple[float, float] = (0.02, 0.2), p: float = 0.7
-) -> Tensor:
-    """Fill ``n`` random rectangles per image of [B,3,H,W] with a random color each."""
+    img: Tensor,
+    n: tuple[int, int] = (1, 5),
+    scale: tuple[float, float] = (0.02, 0.2),
+    p: float = 0.7,
+    side: tuple[float, float] | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Fill ``n`` random rectangles per image of [B,3,H,W] with a random color each.
+
+    A rectangle covers ``scale`` of the image area (aspect ratio 0.3 to 3.3), or, if ``side`` is given,
+    ``side`` of the height and of the width, drawn independently. Returns the images and the
+    [B,H,W] bool mask of erased pixels.
+    """
     batch, _, H, W = img.shape
     dev = img.device
     count = torch.randint(n[0], n[1] + 1, (batch,))
     count[torch.rand(batch) > p] = 0
-    area = (scale[0] + torch.rand(n[1], batch) * (scale[1] - scale[0])) * H * W
-    ratio = 0.3 + torch.rand(n[1], batch) * 3.0
-    h = (area * ratio).sqrt().long().clamp_max(H)
-    w = (area / ratio).sqrt().long().clamp_max(W)
+    if side is None:
+        area = (scale[0] + torch.rand(n[1], batch) * (scale[1] - scale[0])) * H * W
+        ratio = 0.3 + torch.rand(n[1], batch) * 3.0
+        h = (area * ratio).sqrt().long().clamp_max(H)
+        w = (area / ratio).sqrt().long().clamp_max(W)
+    else:
+        h, w = (((side[0] + torch.rand(n[1], batch) * (side[1] - side[0])) * size).long() for size in (H, W))
     y = (torch.rand(n[1], batch) * (H - h + 1)).long()
     x = (torch.rand(n[1], batch) * (W - w + 1)).long()
     active = torch.arange(n[1])[:, None] < count
@@ -60,15 +72,19 @@ def random_erase(
     colors = torch.rand(n[1], batch, 3, 1, 1).to(dev, non_blocking=True)
     rows = torch.arange(H, device=dev)
     cols = torch.arange(W, device=dev)
+    erased = torch.zeros((batch, H, W), dtype=torch.bool, device=dev)
     for k in range(n[1]):
         y0, y1, x0, x1 = bounds[:, k, :, None]
         inside = ((rows >= y0) & (rows < y1))[:, None, :, None] & ((cols >= x0) & (cols < x1))[:, None, None, :]
         img = torch.where(inside, colors[k], img)
-    return img
+        erased |= inside[:, 0]
+    return img, erased
 
 
 class SemiTransform:
-    def __init__(self, mean=IMAGENET_MEAN, std=IMAGENET_STD, flip_p: float = 0.5):
+    def __init__(self, mean=IMAGENET_MEAN, std=IMAGENET_STD, flip_p: float = 0.5, **erase):
+        """``erase``: keyword arguments of ``random_erase`` for the strong views."""
+        self.erase = erase
         self.mean = torch.tensor(mean).view(1, 3, 1, 1)
         self.std = torch.tensor(std).view(1, 3, 1, 1)
         self.flip_p = flip_p
@@ -88,10 +104,10 @@ class SemiTransform:
         img, flip = self._flip(to_unit_float(images))
         return self._norm(img), [ViewMeta(hflip=f) for f in flip.tolist()]
 
-    def strong(self, images: Tensor) -> tuple[Tensor, list[ViewMeta]]:
+    def strong(self, images: Tensor) -> tuple[Tensor, list[ViewMeta], Tensor]:
         img, flip = self._flip(to_unit_float(images))
-        img = random_erase(color_jitter(img))
-        return self._norm(img), [ViewMeta(hflip=f) for f in flip.tolist()]
+        img, erased = random_erase(color_jitter(img), **self.erase)
+        return self._norm(img), [ViewMeta(hflip=f) for f in flip.tolist()], erased
 
     def labeled(self, batch: LabeledBatch) -> LabeledBatch:
         images, metas = self.weak(batch.images)
@@ -105,8 +121,10 @@ class SemiTransform:
         return LabeledBatch(images, batch.masks, targets)
 
     def unlabeled(self, batch: ViewBatch, two_strong_views: bool = True) -> UnlabeledBatch:
-        def view(augment) -> ViewBatch:
-            images, metas = augment(batch.images)
-            return ViewBatch(images, batch.masks, metas)
+        def strong_view() -> ViewBatch:
+            images, metas, erased = self.strong(batch.images)
+            return ViewBatch(images, batch.masks, metas, erased)
 
-        return UnlabeledBatch(view(self.weak), view(self.strong), view(self.strong) if two_strong_views else None)
+        images, metas = self.weak(batch.images)
+        weak = ViewBatch(images, batch.masks, metas)
+        return UnlabeledBatch(weak, strong_view(), strong_view() if two_strong_views else None)

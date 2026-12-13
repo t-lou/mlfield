@@ -3,7 +3,8 @@
 MixPL caches one previous strong-view batch on the training device. After a cache warm-up step,
 each current image is mixed equally with a cached image and ceil(batch_size / 4)
 four-image mosaics are added. Mosaics sample from the unmixed current/cached pool,
-with replacement only when fewer than four images are available.
+with replacement only when fewer than four images are available. Pseudo labels
+whose box is mostly covered by random erasing are dropped before mixing.
 """
 
 from __future__ import annotations
@@ -25,7 +26,11 @@ class MeanTeacher(SemiDETR):
         output = self.teacher(unl.weak.images, unl.weak.masks)
         pseudo = self.pl_gen(output)
         targets = pseudo.to_targets(unl.weak.metas, unl.strong.metas)
+        dropped = 0
+        if unl.strong.erased is not None and any(len(target["labels"]) for target in targets):
+            targets, dropped = drop_erased_targets(targets, unl.strong.erased)
         stats = {
+            "erase_dropped": float(dropped),
             "pseudo_per_img": pseudo.mean_per_image,
             "pseudo_count": sum(len(scores) for scores in pseudo.scores),
             "pseudo_confidence_sum": torch.cat(pseudo.scores).sum(),
@@ -37,7 +42,9 @@ class MeanTeacher(SemiDETR):
         if not valid:
             return {"unsup_empty": images.new_zeros((), requires_grad=True)}
 
-        output = self.student(images[valid], masks[valid])
+        if len(valid) < len(targets):
+            images, masks = images[valid], masks[valid]
+        output = self.student(images, masks)
         losses = self.student.criterion(output, [targets[i] for i in valid])
         return {f"unsup_{k}": self.cfg.unsup_weight * v for k, v in losses.items()}
 
@@ -58,35 +65,71 @@ def _move_targets(targets: list[Target], device) -> list[Target]:
     return [{"boxes": b, "labels": c} for b, c in zip(parts["boxes"], parts["labels"])]
 
 
-def pseudo_mosaic(images: list[Tensor], targets: list[Target]) -> tuple[Tensor, Target]:
-    """Pack four whole images into a 2x2 grid, transforming normalized cxcywh boxes."""
-    if len(images) != 4 or len(targets) != 4:
-        raise ValueError("Pseudo Mosaic requires exactly four images and targets")
-    height, width = images[0].shape[-2:]
+def drop_erased_targets(targets: list[Target], erased: Tensor, max_fraction: float = 0.7) -> tuple[list[Target], int]:
+    """Remove boxes with more than ``max_fraction`` of their pixels erased (MixPL, appendix).
+
+    ``erased`` is [B,H,W]; box areas are read from its integral image, with one device->host transfer.
+    """
+    device = erased.device
+    height, width = erased.shape[-2:]
+    counts = [len(target["labels"]) for target in targets]
+    batch = torch.arange(len(targets)).repeat_interleave(torch.tensor(counts)).to(device, non_blocking=True)
+    boxes = torch.cat([target["boxes"] for target in targets])
+    scale = torch.tensor([width, height, width, height], dtype=boxes.dtype).to(device, non_blocking=True)
+    x0, y0, x1, y1 = (cxcywh_to_xyxy(boxes).clamp(0, 1) * scale).round().long().unbind(-1)
+    integral = F.pad(erased.to(torch.int32).cumsum(1, dtype=torch.int32).cumsum(2, dtype=torch.int32), (1, 0, 1, 0))
+    covered = integral[batch, y1, x1] - integral[batch, y0, x1] - integral[batch, y1, x0] + integral[batch, y0, x0]
+    keep = (covered <= max_fraction * (x1 - x0) * (y1 - y0)).cpu()
+    host = _move_targets(targets, "cpu")
+    kept = [{key: value[k] for key, value in target.items()} for target, k in zip(host, keep.split(counts))]
+    return _move_targets(kept, device), int((~keep).sum())
+
+
+def _tiles(height: int, width: int) -> list[tuple[int, int, int, int]]:
+    """(x0, y0, x1, y1) of the 2x2 mosaic grid."""
     if min(height, width) < 2:
         raise ValueError("Pseudo Mosaic requires image dimensions of at least two pixels")
-    result = images[0].new_empty(3, height, width)
+    xs, ys = (0, width // 2, width), (0, height // 2, height)
+    return [(xs[c], ys[r], xs[c + 1], ys[r + 1]) for r in range(2) for c in range(2)]
+
+
+def _mosaic_targets(targets: list[Target], height: int, width: int) -> Target:
     boxes, labels = [], []
-    for image, target, (x0, y0, x1, y1) in zip(
-        images,
-        targets,
-        [
-            (0, 0, width // 2, height // 2),
-            (width // 2, 0, width, height // 2),
-            (0, height // 2, width // 2, height),
-            (width // 2, height // 2, width, height),
-        ],
-    ):
-        result[:, y0:y1, x0:x1] = F.interpolate(
-            image[None], size=(y1 - y0, x1 - x0), mode="bilinear", align_corners=False
-        )[0]
+    for target, (x0, y0, x1, y1) in zip(targets, _tiles(height, width)):
         corners = cxcywh_to_xyxy(target["boxes"]).clamp(0, 1)
         valid = (corners[:, 2:] > corners[:, :2]).all(-1)
         scale = corners.new_tensor([(x1 - x0) / width, (y1 - y0) / height] * 2)
         offset = corners.new_tensor([x0 / width, y0 / height] * 2)
         boxes.append(xyxy_to_cxcywh(corners[valid] * scale + offset))
         labels.append(target["labels"][valid])
-    return result, {"boxes": torch.cat(boxes), "labels": torch.cat(labels)}
+    return {"boxes": torch.cat(boxes), "labels": torch.cat(labels)}
+
+
+def _mosaic_images(sources: tuple[Tensor, ...], selection: Tensor) -> Tensor:
+    """Build all mosaics at once: [M,4] indices into the concatenation of ``sources`` -> [M,C,H,W].
+
+    Each source batch is downscaled once per tile size (once in total for even image sizes).
+    """
+    channels, height, width = sources[0].shape[1:]
+    selection = selection.to(sources[0].device, non_blocking=True)
+    result = sources[0].new_empty(len(selection), channels, height, width)
+    resized: dict[tuple[int, int], Tensor] = {}
+    for tile, (x0, y0, x1, y1) in enumerate(_tiles(height, width)):
+        size = (y1 - y0, x1 - x0)
+        if size not in resized:
+            resized[size] = torch.cat(
+                [F.interpolate(s, size=size, mode="bilinear", align_corners=False) for s in sources]
+            )
+        result[:, :, y0:y1, x0:x1] = resized[size][selection[:, tile]]
+    return result
+
+
+def pseudo_mosaic(images: list[Tensor], targets: list[Target]) -> tuple[Tensor, Target]:
+    """Pack four whole images into a 2x2 grid, transforming normalized cxcywh boxes."""
+    if len(images) != 4 or len(targets) != 4:
+        raise ValueError("Pseudo Mosaic requires exactly four images and targets")
+    image = _mosaic_images((torch.stack(images),), torch.arange(4)[None])[0]
+    return image, _mosaic_targets(targets, *images[0].shape[-2:])
 
 
 class MixedPseudoLabels(MeanTeacher):
@@ -113,7 +156,8 @@ class MixedPseudoLabels(MeanTeacher):
         device = images.device
         # box mixing runs on the CPU: a single device->host transfer instead of one sync per mosaic tile
         targets = _move_targets(targets, "cpu")
-        self._cache = (images.detach().clone(), targets)
+        # half precision: 2x less GPU memory and checkpoint size, error far below one uint8 step
+        self._cache = (images.detach().to(torch.float16, copy=True), targets)
         if previous is None:
             return images, _move_targets(targets, device), 0
         cached_images, cached_targets = previous
@@ -128,18 +172,20 @@ class MixedPseudoLabels(MeanTeacher):
             {key: torch.cat([target[key], cached_targets[j][key]]) for key in ("boxes", "labels")}
             for target, j in zip(targets, indices)
         ]
-        pool_images = list(images.unbind()) + list(cached_images.unbind())
         pool_targets = targets + cached_targets
         mosaic_count = (count + 3) // 4
-        mosaics = []
-        for _ in range(mosaic_count):
-            selection = (
-                torch.randperm(len(pool_images))[:4] if len(pool_images) >= 4 else torch.randint(len(pool_images), (4,))
-            ).tolist()
-            image, target = pseudo_mosaic([pool_images[j] for j in selection], [pool_targets[j] for j in selection])
-            mosaics.append(image)
-            mixed_targets.append(target)
-        return torch.cat([mixed, torch.stack(mosaics)]), _move_targets(mixed_targets, device), mosaic_count
+        pool_size = len(pool_targets)
+        selection = torch.stack(
+            [
+                torch.randperm(pool_size)[:4] if pool_size >= 4 else torch.randint(pool_size, (4,))
+                for _ in range(mosaic_count)
+            ]
+        )
+        mosaics = _mosaic_images((images, cached_images), selection)
+        mixed_targets += [
+            _mosaic_targets([pool_targets[j] for j in chosen], *images.shape[-2:]) for chosen in selection.tolist()
+        ]
+        return torch.cat([mixed, mosaics]), _move_targets(mixed_targets, device), mosaic_count
 
     def unsupervised_losses(
         self, unl: UnlabeledBatch, stage: Stage

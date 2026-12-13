@@ -15,6 +15,8 @@ grid at the input resolution. After a cache warm-up step, B strong images produc
 B Mixup images plus ceil(B/4) mosaics. The previous strong batch stays on the
 training device and is included (on CPU) in checkpoints. Logged pseudo counts/confidence describe the raw
 teacher predictions before mixing, not duplicated targets in the mixed images.
+erase_dropped counts pseudo boxes removed per iteration because more than 70% of
+them was covered by random erasing (both teacher methods).
 Labeled sampling uses replacement with weights max_c (1/f(c))**resample_power;
 f(c) counts images in the labeled subset, not instances or the full train split.
 Set --resample-power 0 to disable resampling. Other methods never resample.
@@ -225,7 +227,8 @@ def main() -> None:
         factors = labeled_repeat_factors(labeled, cfg.resample_power)
         sampler = WeightedRandomSampler(factors, num_samples=len(labeled), replacement=True)
         logger.info("Labeled resampling: power=%.2f repeat_factor_max=%.3f", cfg.resample_power, factors.max())
-    transform = SemiTransform()
+    # MixPL strong views (paper appendix): 1-20 erased patches, each side 0-10% of the image
+    transform = SemiTransform(n=(1, 20), side=(0.0, 0.1), p=1.0)
     model_type = MixedPseudoLabels if cfg.method == "mixpl" else MeanTeacher
     trainer = MeanTeacherTrainer(
         model_type(build_detr(cfg), cfg),
