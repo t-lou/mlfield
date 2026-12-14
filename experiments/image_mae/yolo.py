@@ -55,11 +55,11 @@ from components.cnn.yolo import (
     decode_predictions,
 )
 from components.dataset.coco_like_detection_dataset import IMAGENET_MEAN, IMAGENET_STD, COCOLikeDetectionDataset
+from components.efficient_teacher.losses import ciou_loss
 from components.utils.device import get_device, resolve_num_workers
 from components.utils.logger import configure_logger, logger
 from components.vit.teacher_models import create_teacher_model
 from torch.utils.data import DataLoader, default_collate
-from torchvision.ops import complete_box_iou_loss
 
 
 @dataclass(frozen=True)
@@ -289,7 +289,8 @@ def _compute_v2_loss(predictions, targets, num_classes, device):
 
         boxes = _decode_scale(raw)
         iou = _paired_iou(boxes.detach(), target_boxes).clamp(min=0)
-        box_loss = complete_box_iou_loss(boxes.reshape(-1, 4), target_boxes.reshape(-1, 4), reduction="none")
+        # box_loss = complete_box_iou_loss(boxes.reshape(-1, 4), target_boxes.reshape(-1, 4), reduction="none")
+        box_loss = ciou_loss(boxes.reshape(-1, 4), target_boxes.reshape(-1, 4))
         box_sum = box_sum + (box_loss.view(batch_size, height, width) * positive).sum()
 
         obj_sum = obj_sum + F.binary_cross_entropy_with_logits(raw[..., 4], iou * positive, reduction="sum")
