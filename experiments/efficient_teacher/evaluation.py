@@ -1,0 +1,42 @@
+"""COCO val AP with the same code as experiments/image_mae/yolo.py, so the numbers compare with that baseline."""
+
+from __future__ import annotations
+
+import torch
+from components.augmentation.cnn_augmentations import xywh_to_xyxy
+from components.cnn.yolo import decode_predictions
+from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset
+from components.efficient_teacher.augmentation import weak_view
+from components.efficient_teacher.efficient_teacher_defs import EfficientTeacherConfig
+from torch import nn
+from torch.utils.data import DataLoader
+
+from experiments.image_mae.yolo import _collate_coco_detection, _split_flat_targets, average_precision
+
+
+class APEvaluator:
+    def __init__(self, cfg: EfficientTeacherConfig):
+        dataset = COCOLikeDetectionDataset(cfg.data_root, split="val", image_size=cfg.image_size, return_uint8=True)
+        self.loader = DataLoader(
+            dataset,
+            batch_size=cfg.eval_batch_size,
+            shuffle=False,
+            collate_fn=_collate_coco_detection,
+            num_workers=max(0, cfg.num_workers),
+            pin_memory=cfg.pin_memory,
+        )
+        self.num_classes = cfg.num_classes
+        self.amp = cfg.amp
+
+    @torch.inference_mode()
+    def __call__(self, net: nn.Module) -> dict[str, float]:
+        device = next(net.parameters()).device
+        detections, ground_truths = [], []
+        for images, targets, _ in self.loader:
+            images = weak_view(images.to(device, non_blocking=True))
+            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=self.amp):
+                predictions, _ = net(images, with_teacher=False)
+            detections.extend(decode_predictions(predictions, num_classes=self.num_classes))
+            for image_targets in _split_flat_targets(targets, images.shape[0]):
+                ground_truths.append((xywh_to_xyxy(image_targets[:, :4]), image_targets[:, 4].long()))
+        return average_precision(detections, ground_truths, num_classes=self.num_classes)
