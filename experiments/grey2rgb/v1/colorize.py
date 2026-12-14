@@ -5,6 +5,7 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from components.colorization.color import AB_SCALE, grayscale_to_l, normalize_l
 from components.utils.color_space import lab_to_rgb
 from components.utils.logger import configure_logger, logger
 from components.utils.train_utils import get_device
@@ -12,7 +13,6 @@ from PIL import Image, ImageOps
 from torchvision.transforms import functional as TF
 
 from .checkpoint import load_model
-from .color import AB_SCALE, grayscale_to_l, normalize_l
 
 EXTS = {".jpg", ".jpeg", ".png"}
 

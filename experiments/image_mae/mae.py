@@ -29,6 +29,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 import torch
+from components.augmentation.image_transforms import center_crop_transform, random_crop_transform
 from components.dataset.image_only_dataset import ImageOnlyDataset
 from components.definitions.train_config import TrainConfig
 from components.utils.config import load_yaml
@@ -114,23 +115,9 @@ def make_cifar10_dataloader(root: str, train_config: TrainConfig) -> DataLoader:
 
 def _make_image_transform(image_size: int, dataset_type: str):
     if dataset_type == "classification":
-        return transforms.Compose(
-            [
-                transforms.Resize(image_size),
-                transforms.CenterCrop(image_size),
-                transforms.ToTensor(),
-                transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-            ]
-        )
+        return center_crop_transform(image_size)
     if dataset_type == "detection":
-        return transforms.Compose(
-            [
-                transforms.RandomResizedCrop(image_size, scale=(0.2, 1.0)),
-                transforms.RandomHorizontalFlip(),
-                transforms.ToTensor(),
-                transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-            ]
-        )
+        return random_crop_transform(image_size)
     raise ValueError(f"Unsupported dataset type: {dataset_type}")
 
 
@@ -187,14 +174,7 @@ def make_dataloader_from_classification_dataset(
         - Progressive resizing for faster convergence
         - Memory mapping for very large datasets
     """
-    transform = transforms.Compose(
-        [
-            transforms.Resize(image_size),
-            transforms.CenterCrop(image_size),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-        ]
-    )
+    transform = center_crop_transform(image_size)
 
     dataset = ImageOnlyDataset(data_dirs, transform=transform)
 
@@ -229,14 +209,7 @@ def make_dataloader_from_detection_dataset(
         - Stratified sampling by object distribution
         - On-the-fly image processing for memory efficiency
     """
-    transform = transforms.Compose(
-        [
-            transforms.RandomResizedCrop(image_size, scale=(0.2, 1.0)),
-            transforms.RandomHorizontalFlip(),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-        ]
-    )
+    transform = random_crop_transform(image_size)
 
     dataset = ImageOnlyDataset(data_dirs, transform=transform)
 

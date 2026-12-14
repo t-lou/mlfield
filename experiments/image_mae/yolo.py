@@ -38,6 +38,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from components.augmentation.cnn_augmentations import gpu_color_jitter, xywh_to_xyxy
+from components.augmentation.yolo import YOLOTrainingAugmentation
 from components.cnn.yolo import (
     BottleNeck,  # noqa: F401
     C2fBlock,  # noqa: F401
@@ -58,9 +59,7 @@ from components.utils.device import get_device, resolve_num_workers
 from components.utils.logger import configure_logger, logger
 from components.vit.teacher_models import create_teacher_model
 from torch.utils.data import DataLoader, default_collate
-from torchvision import tv_tensors
 from torchvision.ops import complete_box_iou_loss
-from torchvision.transforms import InterpolationMode, v2
 
 
 @dataclass(frozen=True)
@@ -484,55 +483,6 @@ class _ImagePreprocessor:
             apply = (torch.rand(images.shape[0], 1, 1, 1, device=images.device) < noise_prob).float()
             images = images.add_(torch.randn_like(images) * (noise_std * apply)).clamp_(0.0, 1.0)
         return images.sub_(self.mean).div_(self.std)
-
-
-class YOLOTrainingAugmentation:
-    """Apply image and box augmentations before ImageNet normalization.
-
-    Works on uint8 or float [0, 1] images (the torchvision v2 transforms support both; uint8 is cheaper).
-    The Gaussian noise needs float pixels, so it is only applied to float images. ``photometric=False`` drops
-    the color jitter and the noise; the YOLO training loop then applies both on the GPU (``_ImagePreprocessor``),
-    because the hue jitter alone costs ~30 ms per 640px image on a CPU core.
-    """
-
-    def __init__(self, image_size: int, noise_prob: float = 0.15, photometric: bool = True):
-        self.noise_prob = noise_prob if photometric else 0.0
-        color = (
-            [v2.RandomApply([v2.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.05)], p=0.5)]
-            if photometric
-            else []
-        )
-        self.transform = v2.Compose(
-            [
-                v2.RandomApply([v2.RandomResizedCrop(image_size, scale=(0.8, 1.0), ratio=(0.9, 1.1))], p=0.5),
-                v2.RandomApply(
-                    [
-                        v2.RandomAffine(
-                            degrees=5,
-                            translate=(0.05, 0.05),
-                            scale=(0.9, 1.1),
-                            interpolation=InterpolationMode.BILINEAR,
-                        )
-                    ],
-                    p=0.7,
-                ),
-                v2.RandomHorizontalFlip(p=0.5),
-                *color,
-                v2.SanitizeBoundingBoxes(),
-            ]
-        )
-
-    def __call__(self, image: torch.Tensor, targets: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        height, width = image.shape[-2:]
-        scale = targets.new_tensor([width, height, width, height])
-        boxes = tv_tensors.BoundingBoxes(targets[:, :4] * scale, format="CXCYWH", canvas_size=(height, width))
-        image, target = self.transform(image, {"boxes": boxes, "labels": targets[:, 4]})
-        if image.is_floating_point() and self.noise_prob > 0 and torch.rand(()) < self.noise_prob:
-            image = (image + torch.randn_like(image) * 0.02).clamp(0, 1)
-        height, width = image.shape[-2:]
-        scale = targets.new_tensor([width, height, width, height])
-        boxes = target["boxes"].as_subclass(torch.Tensor) / scale
-        return image, torch.cat((boxes, target["labels"].unsqueeze(1)), dim=1)
 
 
 def _box_iou(boxes_a, boxes_b):

@@ -18,11 +18,11 @@ from pathlib import Path
 
 import torch
 import torch.nn as nn
+from components.augmentation.image_transforms import center_crop_transform
 from components.utils.device import get_device
 from components.vit.i_jepa import I_JEPA
 from components.vit.i_jepa_defs import IJEPAConfig
 from PIL import Image
-from torchvision import transforms
 
 # ---------------------------------------------------------------------------
 # Downstream wrapper
@@ -90,13 +90,7 @@ def load_checkpoint(model: I_JEPA, ckpt_path: Path, device: torch.device) -> Non
 
 def load_image(path: Path, image_size: int, device: torch.device) -> torch.Tensor:
     """Load, resize, and centre-crop an image to (1, 3, image_size, image_size)."""
-    tfm = transforms.Compose(
-        [
-            transforms.Resize(image_size),
-            transforms.CenterCrop(image_size),
-            transforms.ToTensor(),
-        ]
-    )
+    tfm = center_crop_transform(image_size, normalize=False)
     with Image.open(path) as img:
         tensor = tfm(img.convert("RGB"))
     return tensor.unsqueeze(0).to(device)

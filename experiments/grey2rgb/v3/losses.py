@@ -1,9 +1,8 @@
 """Flow-matching velocity loss."""
 
 import torch
+from components.colorization.color import AB_SCALE
 from torch import nn
-
-from experiments.grey2rgb.v1.color import AB_SCALE
 
 from .config import LossConfig
 

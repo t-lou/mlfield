@@ -15,6 +15,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 import yaml
+from components.colorization.color import normalize_l, split_batch
 from components.dataset.crop_dataset import ResumableBatchSampler
 from components.utils.checkpoint_io import save_checkpoint
 from components.utils.logger import configure_logger, logger
@@ -30,7 +31,6 @@ from components.utils.train_utils import (
 )
 from torch.utils.data import DataLoader
 
-from experiments.grey2rgb.v1.color import normalize_l, split_batch
 from experiments.grey2rgb.v1.data import build_datasets
 
 from .config import MODEL_PRESETS, load_config

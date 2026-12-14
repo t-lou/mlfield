@@ -12,10 +12,11 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+from components.augmentation.image_transforms import random_crop_transform
 from components.dataset.image_only_dataset import ImageOnlyDataset
 from components.utils.device import get_device
 from components.vit.deit import deit_base, deit_small, deit_tiny
-from components.vit.teacher_models import IMAGENET_MEAN, IMAGENET_STD, create_teacher_model
+from components.vit.teacher_models import create_teacher_model
 from torch.utils.data import DataLoader, DistributedSampler
 from torchvision import transforms
 
@@ -90,16 +91,7 @@ def _build_student(variant: str, patch_size: int) -> nn.Module:
 
 
 def _build_loader(data_dirs: list[str], image_size: int, batch_size: int, num_workers: int, distributed: bool):
-    transform = transforms.Compose(
-        [
-            transforms.RandomResizedCrop(
-                image_size, scale=(0.08, 1.0), interpolation=transforms.InterpolationMode.BICUBIC
-            ),
-            transforms.RandomHorizontalFlip(),
-            transforms.ToTensor(),
-            transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
-        ]
-    )
+    transform = random_crop_transform(image_size, scale=(0.08, 1.0), interpolation=transforms.InterpolationMode.BICUBIC)
     dataset = ImageOnlyDataset(root_dirs=data_dirs, transform=transform)
     sampler = DistributedSampler(dataset, shuffle=True) if distributed else None
     kwargs = {

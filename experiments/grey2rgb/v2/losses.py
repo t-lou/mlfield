@@ -2,10 +2,10 @@
 
 import torch
 import torch.nn.functional as F
+from components.colorization.color import AB_SCALE
 from components.utils.color_space import lab_to_rgb
 from torch import nn
 
-from experiments.grey2rgb.v1.color import AB_SCALE
 from experiments.grey2rgb.v1.losses import ColorizationLoss
 
 from .config import LossConfig

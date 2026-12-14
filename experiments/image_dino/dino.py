@@ -3,6 +3,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 import torch
+from components.augmentation.dino import DINOTransform, dino_collate_fn
 from components.dataset.image_only_dataset import ImageOnlyDataset
 from components.utils.config import load_yaml
 from components.utils.fps_logger import FpsLogger
@@ -10,7 +11,6 @@ from components.utils.logger import configure_logger, logger
 from components.utils.onnx_export import export_onnx
 from components.vit.dino_defs import DINOConfig
 from components.vit.dino_session import DINOSession
-from components.vit.dino_transform import DINOTransform, dino_collate_fn
 from torch.utils.data import DataLoader
 
 

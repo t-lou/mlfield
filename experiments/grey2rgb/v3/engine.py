@@ -3,6 +3,7 @@
 import math
 
 import torch
+from components.colorization.color import AB_SCALE, normalize_l, split_batch
 from components.generative.flow_matching import interpolate, sample_times
 from components.utils.color_space import lab_to_rgb
 from components.utils.diversity_metrics import pairwise_distance, uncertainty_map
@@ -10,7 +11,6 @@ from components.utils.logger import logger
 from components.utils.sample_vis import heatmap, save_sample_grid
 from components.utils.train_utils import autocast, to_float
 
-from experiments.grey2rgb.v1.color import AB_SCALE, normalize_l, split_batch
 from experiments.grey2rgb.v1.engine import build_val_loader  # noqa: F401  (re-exported: same loader as v1)
 from experiments.grey2rgb.v2.metrics import compute_metrics_v2
 from experiments.grey2rgb.v2.teacher import SemanticTeacher

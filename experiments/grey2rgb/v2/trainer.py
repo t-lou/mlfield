@@ -9,6 +9,8 @@ from dataclasses import asdict
 from pathlib import Path
 
 import torch
+from components.augmentation.luminance import LuminanceAugment
+from components.colorization.color import normalize_l, split_batch
 from components.dataset.crop_dataset import ResumableBatchSampler
 from components.utils.checkpoint_io import load_checkpoint, save_checkpoint
 from components.utils.logger import logger
@@ -23,11 +25,9 @@ from components.utils.train_utils import (
 )
 from torch.utils.data import DataLoader
 
-from experiments.grey2rgb.v1.color import normalize_l, split_batch
 from experiments.grey2rgb.v1.color_bins import adapt_model, build_bin_loss, inference_model, uses_color_bins
 from experiments.grey2rgb.v1.data import build_datasets
 
-from .augment import LuminanceAugment
 from .checkpoint import load_pretrained
 from .config import ColorizationConfigV2
 from .engine import build_val_loader, evaluate_loader

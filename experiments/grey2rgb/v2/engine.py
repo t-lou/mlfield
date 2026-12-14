@@ -1,11 +1,11 @@
 """Validation loop with optional teacher metrics and per-image output (for paired comparisons)."""
 
 import torch
+from components.colorization.color import AB_SCALE, normalize_l, split_batch
 from components.utils.color_space import lab_to_rgb
 from components.utils.train_utils import autocast, to_float
 from torchvision.utils import save_image
 
-from experiments.grey2rgb.v1.color import AB_SCALE, normalize_l, split_batch
 from experiments.grey2rgb.v1.engine import build_val_loader  # noqa: F401  (re-exported: same loader as v1)
 
 from .metrics import compute_metrics_v2

@@ -26,6 +26,7 @@ mlfield/
 ├── .devcontainer/      # Docker setup & VS Code devcontainer config
 │
 ├── components/         # Reusable ML building blocks
+│   ├── augmentation/   # Shared image augmentation and preprocessing pipelines
 │   ├── dataset/        # Dataset loaders (A2D2, COCO, image-only)
 │   ├── definitions/    # Config classes and hyperparameter definitions
 │   ├── mmperc/         # Multi-modal perception model (backbone, encoder, decoder, losses)
@@ -52,6 +53,12 @@ mlfield/
 ```
 
 Each folder is self‑contained with its own scripts, notebooks, configs, and logs.
+
+Image-only center-crop and random-crop pipelines live in
+`components.augmentation.image_transforms`; DINO, YOLO, and luminance augmentation
+recipes live alongside them in `components.augmentation`. Shared Lab colorization
+preprocessing is in `components.colorization.color`. The recipes retain their
+experiment-specific interpolation, normalization, and target handling.
 
 ---
 

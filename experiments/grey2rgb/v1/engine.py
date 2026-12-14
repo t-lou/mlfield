@@ -1,13 +1,13 @@
 """Validation loop."""
 
 import torch
+from components.colorization.color import AB_SCALE, normalize_l, split_batch
 from components.dataset.crop_dataset import collate_skip_broken
 from components.utils.color_space import lab_to_rgb
 from components.utils.train_utils import autocast, to_float
 from torch.utils.data import DataLoader
 from torchvision.utils import save_image
 
-from .color import AB_SCALE, normalize_l, split_batch
 from .metrics import compute_metrics
 
 

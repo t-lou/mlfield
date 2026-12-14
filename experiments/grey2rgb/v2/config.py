@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
+from components.augmentation.luminance import AugmentConfig
 from components.cnn.context_unet_config import ContextUNetConfig
 from components.definitions.train_config import TrainConfig
 from components.utils.config import dump_yaml, load_yaml
@@ -42,20 +43,6 @@ class LossConfig(V1LossConfig):
 
     perceptual_weight: float = 0.0  # 1 - cos(teacher(pred RGB), teacher(true RGB)): "does it look like the same scene"
     distill_weight: float = 0.0  # 1 - cos(context head(gray), teacher(true RGB)): scene semantics from gray alone
-
-
-@dataclass
-class AugmentConfig:
-    """Tone/quality changes applied to the luminance *input* only (targets stay untouched); simulates old,
-    low-contrast, noisy or soft photographs to narrow the gap to out-of-distribution inputs."""
-
-    enabled: bool = False
-    prob: float = 0.5  # per image
-    gamma: list[float] = field(default_factory=lambda: [0.6, 1.6])
-    contrast: list[float] = field(default_factory=lambda: [0.6, 1.2])
-    noise_std: float = 0.03  # in normalized L units (L in [-1, 1])
-    blur_prob: float = 0.3
-    levels: list[int] = field(default_factory=lambda: [24, 256])  # random tonal quantization (scan/jpeg-like banding)
 
 
 @dataclass

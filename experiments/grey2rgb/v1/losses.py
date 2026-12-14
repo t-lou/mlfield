@@ -2,9 +2,9 @@
 
 import torch
 import torch.nn.functional as F
+from components.colorization.color import AB_SCALE
 from torch import nn
 
-from .color import AB_SCALE
 from .config import LossConfig
 
 

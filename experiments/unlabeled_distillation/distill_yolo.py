@@ -11,9 +11,10 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+from components.augmentation.image_transforms import random_crop_transform
 from components.cnn.yolo import ConvBlock
 from components.dataset.image_only_dataset import ImageOnlyDataset
-from components.vit.teacher_models import IMAGENET_MEAN, IMAGENET_STD, create_teacher_model
+from components.vit.teacher_models import create_teacher_model
 from torch.utils.data import DataLoader, DistributedSampler
 from torchvision import transforms
 
@@ -176,17 +177,8 @@ def _init_distributed():
 
 
 def _build_loader(cfg: YOLODistillationConfig, distributed: bool):
-    transform = transforms.Compose(
-        [
-            transforms.RandomResizedCrop(
-                cfg.image_size,
-                scale=(0.08, 1.0),
-                interpolation=transforms.InterpolationMode.BICUBIC,
-            ),
-            transforms.RandomHorizontalFlip(),
-            transforms.ToTensor(),
-            transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
-        ]
+    transform = random_crop_transform(
+        cfg.image_size, scale=(0.08, 1.0), interpolation=transforms.InterpolationMode.BICUBIC
     )
     dataset = ImageOnlyDataset(root_dirs=cfg.data_dirs, transform=transform)
     sampler = DistributedSampler(dataset, shuffle=True) if distributed else None

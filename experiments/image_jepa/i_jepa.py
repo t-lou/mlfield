@@ -6,6 +6,7 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from components.augmentation.image_transforms import center_crop_transform
 from components.dataset.image_only_dataset import ImageOnlyDataset
 from components.dataset.mask_prefetch import collate_fn_with_masks
 from components.utils.config import load_yaml
@@ -16,7 +17,6 @@ from components.vit.i_jepa import I_JEPA
 from components.vit.i_jepa_defs import IJEPAConfig
 from torch import nn
 from torch.utils.data import DataLoader
-from torchvision import transforms
 
 
 class _TargetEncoderExport(nn.Module):
@@ -40,15 +40,7 @@ class _MaskCollate:
 
 
 def _build_transform(image_size: int):
-    # Reuse ImageNet-style normalization as in other vision trainers.
-    return transforms.Compose(
-        [
-            transforms.Resize(image_size),
-            transforms.CenterCrop(image_size),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-        ]
-    )
+    return center_crop_transform(image_size)
 
 
 def _compute_i_jepa_loss(outputs: dict[str, object]) -> torch.Tensor:

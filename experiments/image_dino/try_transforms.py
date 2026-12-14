@@ -4,10 +4,10 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 import torch
+from components.augmentation.dino import DINOTransform, dino_collate_fn
 from components.dataset.image_only_dataset import ImageOnlyDataset
 from components.utils.config import load_yaml
 from components.vit.dino_defs import DINOConfig
-from components.vit.dino_transform import DINOTransform, dino_collate_fn
 from torch.utils.data import DataLoader
 
 

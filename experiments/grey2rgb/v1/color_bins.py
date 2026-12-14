@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import torch
+from components.colorization.color import split_batch
 from components.colorization.color_bins import (
     BinnedColorizer,
     ColorBinLoss,
@@ -14,8 +15,6 @@ from components.dataset.crop_dataset import collate_skip_broken
 from components.utils.logger import logger
 from components.utils.train_utils import to_float
 from torch.utils.data import DataLoader
-
-from .color import split_batch
 
 LOSS_KINDS = ("regression", "color_bins")
 

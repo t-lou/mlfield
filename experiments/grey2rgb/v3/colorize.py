@@ -8,6 +8,7 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from components.colorization.color import AB_SCALE, grayscale_to_l, normalize_l
 from components.utils.color_space import lab_to_rgb
 from components.utils.diversity_metrics import uncertainty_map
 from components.utils.logger import configure_logger, logger
@@ -16,7 +17,6 @@ from components.utils.train_utils import autocast, get_device
 from PIL import Image, ImageOps
 from torchvision.transforms import functional as TF
 
-from experiments.grey2rgb.v1.color import AB_SCALE, grayscale_to_l, normalize_l
 from experiments.grey2rgb.v1.colorize import EXTS
 
 from .checkpoint import load_model

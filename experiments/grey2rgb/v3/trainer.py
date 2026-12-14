@@ -8,6 +8,8 @@ from dataclasses import replace
 from pathlib import Path
 
 import torch
+from components.augmentation.luminance import LuminanceAugment
+from components.colorization.color import AB_SCALE, normalize_l, split_batch
 from components.dataset.crop_dataset import ResumableBatchSampler
 from components.generative.flow_matching import interpolate, sample_times
 from components.utils.checkpoint_io import load_checkpoint
@@ -23,9 +25,7 @@ from components.utils.train_utils import (
 )
 from torch.utils.data import DataLoader
 
-from experiments.grey2rgb.v1.color import AB_SCALE, normalize_l, split_batch
 from experiments.grey2rgb.v1.data import build_datasets
-from experiments.grey2rgb.v2.augment import LuminanceAugment
 from experiments.grey2rgb.v2.trainer import Trainer as TrainerV2
 
 from .checkpoint import warm_start
