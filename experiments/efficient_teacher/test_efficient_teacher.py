@@ -14,9 +14,10 @@ from components.cnn.yolo import YOLOv8, YOLOVariant, _decode_scale
 from components.efficient_teacher.augmentation import drop_erased_boxes, flip_pseudo_boxes, strong_view
 from components.efficient_teacher.efficient_teacher import EfficientTeacher
 from components.efficient_teacher.efficient_teacher_defs import EfficientTeacherConfig
-from components.efficient_teacher.losses import unsupervised_loss
+from components.efficient_teacher.losses import ciou_loss, unsupervised_loss
 from components.efficient_teacher.pseudo_labels import generate_pseudo_labels
 from torch.utils.data import Dataset
+from torchvision.ops import complete_box_iou_loss
 
 from experiments.efficient_teacher.efficient_teacher_trainer import EfficientTeacherTrainer
 from experiments.efficient_teacher.train import load_initial_weights
@@ -56,6 +57,30 @@ def test_pseudo_labels_decode_one_confident_cell():
     assert (cx, cy, w, h) == pytest.approx(((x1 + x2) / 2, (y1 + y2) / 2, x2 - x1, y2 - y1))
     assert obj == pytest.approx(torch.tensor(4.0).sigmoid().item())
     assert score == pytest.approx(obj * obj)
+
+
+def test_ciou_matches_torchvision():
+    torch.manual_seed(0)
+    xy = torch.rand(2, 500, 2)
+    boxes, targets = torch.cat((xy, xy + torch.rand(2, 500, 2) * 0.5 + 1e-3), -1)
+    ours, reference = boxes.clone().requires_grad_(), boxes.clone().requires_grad_()
+    a = ciou_loss(ours, targets)
+    b = complete_box_iou_loss(reference, targets, reduction="none")
+    torch.testing.assert_close(a, b)
+    a.sum().backward()
+    b.sum().backward()
+    torch.testing.assert_close(ours.grad, reference.grad)
+
+
+def test_batched_nms_keeps_images_and_classes_apart():
+    predictions = heads(batch=3, logit=-20.0)
+    for image, cls in ((0, 0), (2, 0), (2, 1)):  # the same cell: must not suppress each other
+        predictions[1][image, 4, 3, 7] = 4.0
+    predictions[1][0, 5, 3, 7] = predictions[1][2, 5, 3, 7] = 4.0
+    predictions[1][2, 6, 3, 8] = predictions[1][2, 4, 3, 8] = 4.0  # neighbor cell, class 1
+    pseudo = generate_pseudo_labels(predictions, CLASSES, 0.1, 0.65)
+    assert sorted((int(r[0]), int(r[5])) for r in pseudo) == [(0, 0), (2, 0), (2, 1)]
+    assert generate_pseudo_labels(predictions, CLASSES, 0.1, 0.65, max_det=1)[:, 0].tolist() == [0, 2]
 
 
 def test_no_pseudo_labels_gives_zero_loss_with_graph():

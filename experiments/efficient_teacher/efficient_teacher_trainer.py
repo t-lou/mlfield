@@ -43,6 +43,8 @@ class EfficientTeacherTrainer:
         # color jitter and noise on the device, as in the YOLO script (hue jitter is slow on the CPU)
         self.preprocess = _ImagePreprocessor(self.device, channels_last=on_cuda)
         # the unlabeled loader only decodes and resizes: give it the smaller share of the workers
+        if cfg.burn_in_iters >= cfg.total_iters:
+            unlabeled_ds = None  # supervised baseline: all workers for the labeled images
         total = max(0, cfg.num_workers)
         unlabeled_workers = total // 3 if unlabeled_ds is not None else 0
         labeled_cfg = replace(cfg, num_workers=total - unlabeled_workers)
@@ -57,6 +59,7 @@ class EfficientTeacherTrainer:
         )
         self.opt = _build_optimizer(model.student, cfg)
         self.it = 0
+        self.data_wait = 0.0  # seconds spent waiting for the loaders since the last log line
         self.output_dir = Path(cfg.output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         if cfg.resume:
@@ -91,12 +94,14 @@ class EfficientTeacherTrainer:
         self.it = checkpoint["it"]
 
     def _train_step(self, stage: Stage) -> dict[str, torch.Tensor]:
+        waiting = time.perf_counter()
         images, targets, _ = next(self.lab_it)
+        unlabeled = next(self.unl_it) if stage == Stage.SSOD else None
+        self.data_wait += time.perf_counter() - waiting
         images = self.preprocess(images, augment=True)
         targets = targets.to(self.device, non_blocking=True)
-        unlabeled = None
-        if stage == Stage.SSOD:
-            unlabeled = next(self.unl_it).to(self.device, non_blocking=True)
+        if unlabeled is not None:
+            unlabeled = unlabeled.to(self.device, non_blocking=True)
 
         self.opt.zero_grad(set_to_none=True)
         with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.cfg.amp):
@@ -142,20 +147,28 @@ class EfficientTeacherTrainer:
 
             if logging:
                 values = " ".join(f"{k}={float(v) / counts[k]:.4f}" for k, v in sums.items())
+                elapsed = time.time() - started
+                memory = ""
+                if self.device.type == "cuda":
+                    memory = f" gpu_mem={torch.cuda.max_memory_reserved(self.device) / 2**30:.1f}GB"
                 logger.info(
-                    "[%d/%d] %s lr=%.2e %.2fit/s %s",
+                    "[%d/%d] %s lr=%.2e %.2fit/s data_wait=%.0f%%%s %s",
                     self.it,
                     cfg.total_iters,
                     stage.value,
                     self._lr(self.it),
-                    steps / (time.time() - started),
+                    steps / elapsed,
+                    100 * self.data_wait / elapsed,
+                    memory,
                     values,
                 )
                 sums.clear()
                 counts.clear()
-                started, steps = time.time(), 0
+                started, steps, self.data_wait = time.time(), 0, 0.0
             if self.it % cfg.ckpt_interval == 0:
                 self.save()
             if self.it % cfg.eval_interval == 0 or self.it == cfg.total_iters:
+                paused = time.time()
                 self._evaluate()
+                started += time.time() - paused
         self.save("final.pt")

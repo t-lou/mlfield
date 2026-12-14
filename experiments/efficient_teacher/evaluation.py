@@ -22,11 +22,12 @@ class APEvaluator:
             batch_size=cfg.eval_batch_size,
             shuffle=False,
             collate_fn=_collate_coco_detection,
-            num_workers=max(0, cfg.num_workers),
+            num_workers=max(0, min(cfg.num_workers, 8)),
             pin_memory=cfg.pin_memory,
         )
         self.num_classes = cfg.num_classes
         self.amp = cfg.amp
+        self.nms_on_cpu = cfg.nms_on_cpu
 
     @torch.inference_mode()
     def __call__(self, net: nn.Module) -> dict[str, float]:
@@ -36,7 +37,7 @@ class APEvaluator:
             images = weak_view(images.to(device, non_blocking=True))
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=self.amp):
                 predictions, _ = net(images, with_teacher=False)
-            detections.extend(decode_predictions(predictions, num_classes=self.num_classes))
+            detections.extend(decode_predictions(predictions, num_classes=self.num_classes, nms_on_cpu=self.nms_on_cpu))
             for image_targets in _split_flat_targets(targets, images.shape[0]):
                 ground_truths.append((xywh_to_xyxy(image_targets[:, :4]), image_targets[:, 4].long()))
         return average_precision(detections, ground_truths, num_classes=self.num_classes)

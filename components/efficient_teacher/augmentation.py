@@ -8,6 +8,8 @@ TODO (paper): Mosaic and large-scale jitter for the student view (both need pseu
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import torch
 import torch.nn.functional as F
 from torch import Tensor
@@ -16,10 +18,15 @@ from components.dataset.coco_like_detection_dataset import IMAGENET_MEAN, IMAGEN
 from components.semi_detr.semi_detr_transform import color_jitter, random_erase, to_unit_float
 
 
+@lru_cache
+def _imagenet_stats(device: torch.device) -> tuple[Tensor, Tensor]:
+    mean = torch.tensor(IMAGENET_MEAN, device=device).view(1, 3, 1, 1)
+    return mean, torch.tensor(IMAGENET_STD, device=device).view(1, 3, 1, 1)
+
+
 def normalize(images: Tensor) -> Tensor:
     """In place, float [0, 1] -> ImageNet normalized."""
-    mean = images.new_tensor(IMAGENET_MEAN).view(1, 3, 1, 1)
-    std = images.new_tensor(IMAGENET_STD).view(1, 3, 1, 1)
+    mean, std = _imagenet_stats(images.device)
     return images.sub_(mean).div_(std)
 
 

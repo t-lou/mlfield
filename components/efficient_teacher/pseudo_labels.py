@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import torch
 from torch import Tensor
-from torchvision.ops import batched_nms
+from torchvision.ops import nms
 
 from components.cnn.yolo import _decode_scale, _reshape_yolo_prediction
 
@@ -22,6 +22,7 @@ def generate_pseudo_labels(
     max_det: int = 100,
     pre_nms_top_k: int = 1000,
     min_size: float = 2e-3,
+    nms_on_cpu: bool = False,
 ) -> Tensor:
     """Raw head outputs of the three scales -> (N, 8) pseudo boxes (see ``efficient_teacher_defs``).
 
@@ -39,34 +40,34 @@ def generate_pseudo_labels(
     best_prob, labels = torch.cat(class_prob, 1).max(-1)
     scores = objectness * best_prob
 
+    batch_size = scores.shape[0]
     top_scores, top_index = scores.topk(min(pre_nms_top_k, scores.shape[1]), dim=1)
     top_boxes = boxes.gather(1, top_index.unsqueeze(-1).expand(-1, -1, 4))
-    top_labels = labels.gather(1, top_index)
+    top_labels = labels.gather(1, top_index).float()
     top_objectness = objectness.gather(1, top_index)
 
-    rows = []
-    for batch_index in range(top_scores.shape[0]):
-        sides = top_boxes[batch_index][:, 2:] - top_boxes[batch_index][:, :2]
-        keep = (top_scores[batch_index] > score_threshold) & (sides > min_size).all(-1)
-        image_boxes = top_boxes[batch_index][keep]
-        image_scores = top_scores[batch_index][keep]
-        image_labels = top_labels[batch_index][keep]
-        image_objectness = top_objectness[batch_index][keep]
-        kept = batched_nms(image_boxes, image_scores, image_labels, iou_threshold)[:max_det]
-        x1, y1, x2, y2 = image_boxes[kept].unbind(-1)
-        rows.append(
-            torch.stack(
-                (
-                    torch.full_like(x1, batch_index),
-                    (x1 + x2) / 2,
-                    (y1 + y2) / 2,
-                    x2 - x1,
-                    y2 - y1,
-                    image_labels[kept].float(),
-                    image_scores[kept],
-                    image_objectness[kept],
-                ),
-                dim=-1,
-            )
-        )
-    return torch.cat(rows)
+    keep = (top_scores > score_threshold) & (top_boxes[..., 2:] - top_boxes[..., :2] > min_size).all(-1)
+    image_index = torch.arange(batch_size, device=keep.device, dtype=top_boxes.dtype).view(-1, 1)
+    rows = torch.cat(
+        (
+            image_index.expand_as(top_scores).unsqueeze(-1),
+            top_boxes,
+            torch.stack((top_labels, top_scores, top_objectness), -1),
+        ),
+        dim=-1,
+    )[keep]  # (M, 8), boxes still xyxy: the only transfer of the whole batch
+    if nms_on_cpu:
+        rows = rows.cpu()
+
+    # one NMS call for all images and classes: boxes of different classes / images are shifted apart
+    offset = rows[:, [5, 0]].repeat(1, 2) * 2.0
+    kept = nms(rows[:, 1:5] + offset, rows[:, 6], iou_threshold)  # sorted by score
+    image = rows[kept, 0].long()
+    order = image.argsort(stable=True)  # by image, then by score
+    image = image[order]
+    rank = torch.arange(image.numel(), device=image.device) - torch.searchsorted(image, image)
+    rows = rows[kept[order][rank < max_det]].to(predictions[0].device)
+
+    x1, y1, x2, y2 = rows[:, 1:5].unbind(-1)
+    cxcywh = torch.stack(((x1 + x2) / 2, (y1 + y2) / 2, x2 - x1, y2 - y1), -1)
+    return torch.cat((rows[:, :1], cxcywh, rows[:, 5:]), dim=-1)

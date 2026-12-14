@@ -67,6 +67,7 @@ def build_datasets(cfg: EfficientTeacherConfig) -> tuple[Dataset, Dataset | None
     unlabeled = None
     if cfg.unlabeled_root:
         transform = Compose([Resize((cfg.image_size, cfg.image_size)), PILToTensor()])
+        transform.min_decode_size = cfg.image_size  # JPEG draft decoding (image_only_dataset)
         unlabeled = ImageOnlyFolderDataset([cfg.unlabeled_root], transform=transform)
     if cfg.labeled_ratio == 1:
         return labeled, unlabeled

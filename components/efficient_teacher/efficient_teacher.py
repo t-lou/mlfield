@@ -88,7 +88,12 @@ class EfficientTeacher(nn.Module):
         with torch.no_grad():
             teacher_predictions, _ = self.teacher(weak_view(unlabeled), with_teacher=False)
             pseudo = generate_pseudo_labels(
-                teacher_predictions, cfg.num_classes, cfg.tau_low, cfg.nms_iou_threshold, cfg.max_det
+                teacher_predictions,
+                cfg.num_classes,
+                cfg.tau_low,
+                cfg.nms_iou_threshold,
+                cfg.max_det,
+                nms_on_cpu=cfg.nms_on_cpu,
             )
             strong, flip, erased = strong_view(unlabeled)
             pseudo = flip_pseudo_boxes(drop_erased_boxes(pseudo, erased), flip)

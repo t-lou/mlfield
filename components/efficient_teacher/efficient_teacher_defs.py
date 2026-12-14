@@ -46,6 +46,7 @@ class EfficientTeacherConfig:
     ema_tau: float = 2000.0  # decay ramp: ema_decay * (1 - exp(-updates / ema_tau))
     nms_iou_threshold: float = 0.65
     max_det: int = 100
+    nms_on_cpu: bool = False  # if the torchvision CUDA NMS kernel does not support the GPU (also used by eval)
     tau_low: float = 0.1  # score <= tau_low: background
     tau_high: float = 0.6  # score >= tau_high: reliable; in between: uncertain
     obj_box_threshold: float = 0.99  # uncertain boxes with a higher objectness still train the box regression
