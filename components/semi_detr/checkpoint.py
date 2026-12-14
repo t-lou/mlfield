@@ -1,0 +1,71 @@
+"""Load the detector of a Semi-DETR / MixPL training checkpoint for inference."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+from components.semi_detr.detr_adapter import DeTrAdapter
+from components.utils.checkpoint_io import load_checkpoint
+from components.utils.logger import logger
+from components.vit.detr import DetrVariant
+
+
+@dataclass
+class LoadedDetector:
+    net: DeTrAdapter  # on CPU, in eval mode
+    role: str  # "teacher" or "student"
+    iteration: int
+    variant: str
+    config: dict  # the run's config.yaml, {} if there is none
+
+
+def read_run_config(checkpoint: Path, config: Path | None = None) -> dict:
+    """``config``, or the ``config.yaml`` the training run wrote next to its checkpoints."""
+    path = config or checkpoint.parent / "config.yaml"
+    if not path.exists():
+        if config is not None:
+            raise FileNotFoundError(path)
+        logger.warning("No %s: using command line values and defaults", path)
+        return {}
+    with path.open(encoding="utf-8") as f:
+        return yaml.safe_load(f) or {}
+
+
+def _infer_variant(state: dict) -> str:
+    queries, dim = state["decoder.query_embed.weight"].shape
+    matches = [v.name for v in DetrVariant if (v.num_queries, v.embed_dim) == (queries, dim)]
+    if len(matches) != 1:
+        raise ValueError(f"Cannot identify the DeTr variant from {queries} queries of width {dim}")
+    return matches[0]
+
+
+def load_detector(checkpoint: str | Path, role: str = "auto", config: str | Path | None = None) -> LoadedDetector:
+    """``role="auto"`` picks what the trainer evaluates: the EMA teacher once it exists, else the student.
+
+    Variant and class count are read from the weights, so no config file is required for them.
+    """
+    if role not in ("auto", "teacher", "student"):
+        raise ValueError(f"role must be auto, teacher or student, got {role!r}")
+    checkpoint = Path(checkpoint)
+    data = load_checkpoint(checkpoint, mmap=True)  # leaves the optimizer state on disk
+    if not isinstance(data, dict) or "model" not in data or "teacher_ready" not in data:
+        raise ValueError(f"{checkpoint} is not a Semi-DETR / MixPL training checkpoint")
+    teacher_ready = bool(data["teacher_ready"])
+    if role == "auto":
+        role = "teacher" if teacher_ready else "student"
+    elif role == "teacher" and not teacher_ready:
+        raise ValueError(f"{checkpoint} is from burn-in: its teacher is not initialized; use the student")
+
+    prefix = f"{role}.detr."
+    state = {k.removeprefix(prefix): v for k, v in data["model"].items() if k.startswith(prefix)}
+    if not state:
+        raise ValueError(f"{checkpoint} has no {prefix}* weights")
+    variant = _infer_variant(state)
+    net = DeTrAdapter.from_variant(variant, state["head.class_head.weight"].shape[0] - 1)
+    net.detr.load_state_dict(state)
+    net.eval()
+    run_config = read_run_config(checkpoint, None if config is None else Path(config))
+    return LoadedDetector(net, role, int(data.get("it", 0)), variant, run_config)

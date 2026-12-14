@@ -40,6 +40,7 @@ from components.semi_detr.semi_detr import SemiDETR
 from components.semi_detr.semi_detr_data import LabeledDataset, UnlabeledDataset
 from components.semi_detr.semi_detr_defs import SemiDETRConfig
 from components.semi_detr.semi_detr_transform import SemiTransform
+from components.semi_detr.split import split_indices
 from components.utils.config import dump_yaml, load_yaml
 from components.utils.logger import configure_logger, logger
 from experiments.semi_detr.evaluation import COCOEvaluator
@@ -116,13 +117,10 @@ def build_datasets(cfg: SemiDETRConfig) -> tuple[Dataset, Dataset | None]:
         raise ValueError("labeled_ratio must be greater than 0 and at most 1")
     if cfg.labeled_ratio == 1:
         return labeled, None
-    labeled_count = int(len(labeled) * cfg.labeled_ratio)
-    if labeled_count == 0 or labeled_count == len(labeled):
-        raise ValueError("labeled_ratio must produce non-empty labeled and unlabeled subsets")
-    indices = torch.randperm(len(labeled), generator=torch.Generator().manual_seed(cfg.split_seed)).tolist()
+    labeled_indices, unlabeled_indices = split_indices(len(labeled), cfg.labeled_ratio, cfg.split_seed)
     return (
-        Subset(labeled, indices[:labeled_count]),
-        Subset(_COCOImageOnlyBase(labeled.dataset), indices[labeled_count:]),
+        Subset(labeled, labeled_indices),
+        Subset(_COCOImageOnlyBase(labeled.dataset), unlabeled_indices),
     )
 
 

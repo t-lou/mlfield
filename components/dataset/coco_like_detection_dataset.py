@@ -227,10 +227,22 @@ class COCOLikeDetectionDataset(Dataset):
             img = TF.to_dtype(img, torch.float32, scale=True)
         return (img - self._mean) / self._std
 
+    def get_annotations(self, idx: int) -> dict[str, np.ndarray]:
+        """Raw annotations in original pixels (boxes are XYWH; label -1 = unknown category)."""
+        start, end = int(self._offsets[idx]), int(self._offsets[idx + 1])
+        return {
+            "boxes": self._ann_bbox[start:end],
+            "labels": self._ann_category_index[start:end],
+            "area": self._ann_area[start:end],
+            "iscrowd": self._ann_iscrowd[start:end].astype(bool),
+        }
+
+    def image_path(self, idx: int) -> str:
+        return os.path.join(self.image_dir, self._file_names[idx].decode("utf-8"))
+
     def load_image(self, idx: int) -> tuple[torch.Tensor, int, int]:
         """Load an image without reading its annotations, returning uint8 pixels and original size."""
-        file_name = self._file_names[idx].decode("utf-8")
-        return self._load_image(os.path.join(self.image_dir, file_name))
+        return self._load_image(self.image_path(idx))
 
     def __getitem__(self, idx):
         img_id = int(self.image_ids[idx])
