@@ -16,6 +16,6 @@ logs
 !.pre-commit-config.yaml
 **/.DS_Store
 local_changes.md
-run/*
-run_*/*
+runs/*
+runs_*/*
 launchers/*
