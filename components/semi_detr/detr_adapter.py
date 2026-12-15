@@ -14,9 +14,7 @@ from __future__ import annotations
 import warnings
 
 import torch
-from scipy.optimize import linear_sum_assignment
 from torch import Tensor, nn
-from torch.nn.utils.rnn import pad_sequence
 from torch.utils.checkpoint import checkpoint
 
 from components.semi_detr.semi_detr_defs import DETRAdapter, DETROutput, Target
@@ -26,8 +24,6 @@ from components.vit.detr import (
     DetrVariant,
     HungarianMatcher,
     SetCriterion,
-    box_cxcywh_to_xyxy,
-    generalized_box_iou,
 )
 
 
@@ -45,9 +41,16 @@ class _FixedMatcher(nn.Module):
 class DeTrAdapter(DETRAdapter):
     class_activation = "softmax"
 
-    def __init__(self, detr: DeTr, matcher: HungarianMatcher | None = None, criterion: SetCriterion | None = None):
+    def __init__(
+        self,
+        detr: DeTr,
+        matcher: HungarianMatcher | None = None,
+        criterion: SetCriterion | None = None,
+        *,
+        allow_teacher: bool = False,
+    ):
         super().__init__()
-        if detr.teacher_model is not None:
+        if detr.teacher_model is not None and not allow_teacher:
             raise ValueError("Build DeTr with teacher_model=None for Semi-DETR.")
         self.detr = detr
         self.num_classes = detr.num_classes
@@ -102,38 +105,9 @@ class DeTrAdapter(DETRAdapter):
     def hungarian_match(self, output: DETROutput, targets: list[Target], costs=None):
         """Same cost as HungarianMatcher, with one device->host and one host->device transfer per batch."""
         costs = self.matching_cost(output, targets) if costs is None else costs
-        dev = output.pred_logits.device
-        Q = output.pred_logits.shape[1]
-        flat = torch.cat([c.reshape(-1) for c in costs]).float().cpu()
-        rows, cols, sizes, off = [], [], [], 0
-        for c in costs:
-            n = c.shape[1]
-            if n:
-                i, j = linear_sum_assignment(flat[off : off + Q * n].view(Q, n).numpy())
-                off += Q * n
-                rows.append(torch.from_numpy(i))
-                cols.append(torch.from_numpy(j))
-            sizes.append(min(Q, n))
-        if not rows:
-            rows = cols = [torch.empty(0, dtype=torch.long)]
-        query_idx = torch.cat(rows).long().to(dev, non_blocking=True)
-        target_idx = torch.cat(cols).long().to(dev, non_blocking=True)
-        return list(zip(query_idx.split(sizes), target_idx.split(sizes)))
+        return self.matcher.solve(costs, output.pred_logits.device)
 
     @torch.no_grad()
     def matching_cost(self, output: DETROutput, targets: list[Target]) -> list[Tensor]:
         """HungarianMatcher's cost for the whole batch at once (targets padded to the largest count)."""
-        m = self.matcher
-        prob = output.pred_logits.float().softmax(-1)
-        boxes = output.pred_boxes.float()
-        counts = [t["labels"].numel() for t in targets]
-        if max(counts) == 0:
-            return [boxes.new_zeros(boxes.shape[1], 0) for _ in targets]
-        labels = pad_sequence([t["labels"] for t in targets], batch_first=True)  # [B,N]
-        tb = pad_sequence([t["boxes"].float() for t in targets], batch_first=True)  # [B,N,4]
-        cost = (
-            -m.class_cost * prob.gather(2, labels[:, None, :].expand(-1, prob.shape[1], -1))
-            + m.bbox_cost * torch.cdist(boxes, tb, p=1)
-            - m.giou_cost * generalized_box_iou(box_cxcywh_to_xyxy(boxes), box_cxcywh_to_xyxy(tb))
-        )
-        return [cost[b, :, :n] for b, n in enumerate(counts)]
+        return self.matcher.matching_cost(output.pred_logits, output.pred_boxes, targets)
