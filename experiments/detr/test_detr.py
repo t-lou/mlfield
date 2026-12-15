@@ -1,7 +1,11 @@
+import json
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
+import torch.nn.functional as F
+from components.semi_detr.detr_adapter import DeTrAdapter
 from components.vit.detr import (
     DeTr as SharedDeTr,
 )
@@ -24,6 +28,8 @@ from components.vit.dino_model import DINOModel
 from experiments.detr.detr import train
 from experiments.detr.detr_dino import FrozenDinoDetr
 from experiments.detr.detr_dino import main as frozen_dino_main
+from PIL import Image
+from scipy.optimize import linear_sum_assignment
 
 
 def test_detr_architecture_components_are_shared_with_frozen_dino_experiment():
@@ -68,6 +74,49 @@ def test_matching_disables_autograd_but_detection_loss_backpropagates():
     losses = SetCriterion(2, matcher)({"pred_logits": logits, "pred_boxes": boxes}, empty)
     assert losses["loss_bbox"] == 0 and losses["loss_giou"] == 0
     assert torch.isfinite(losses["loss"])
+
+
+def test_batched_matcher_matches_independent_per_image_costs():
+    torch.manual_seed(13)
+    logits = torch.randn(4, 5, 4)
+    boxes = torch.rand(4, 5, 4)
+    targets = [{"boxes": torch.rand(n, 4), "labels": torch.randint(0, 3, (n,))} for n in (0, 3, 8, 1)]
+    matcher = HungarianMatcher(class_cost=2, bbox_cost=3, giou_cost=4)
+    actual = matcher(logits, boxes, targets)
+    for batch, (pred_idx, target_idx) in enumerate(actual):
+        labels, target_boxes = targets[batch]["labels"], targets[batch]["boxes"]
+        if not len(labels):
+            assert pred_idx.numel() == target_idx.numel() == 0
+            continue
+        cost = (
+            -2 * logits[batch].softmax(-1)[:, labels]
+            + 3 * torch.cdist(boxes[batch], target_boxes, p=1)
+            - 4 * generalized_box_iou(box_cxcywh_to_xyxy(boxes[batch]), box_cxcywh_to_xyxy(target_boxes))
+        )
+        expected_pred, expected_target = linear_sum_assignment(cost.numpy())
+        assert pred_idx.tolist() == expected_pred.tolist()
+        assert target_idx.tolist() == expected_target.tolist()
+    empty = [{"boxes": torch.empty(0, 4), "labels": torch.empty(0, dtype=torch.long)}] * 4
+    assert all(not len(i) and not len(j) for i, j in matcher(logits, boxes, empty))
+
+
+def test_improved_criterion_weights_background_and_sums_box_coordinates():
+    logits = torch.tensor([[[2.0, -1.0, 0.0], [0.0, 0.0, 1.0]]], requires_grad=True)
+    boxes = torch.tensor([[[0.5, 0.5, 0.2, 0.2], [0.1, 0.1, 0.1, 0.1]]], requires_grad=True)
+    targets = [{"boxes": torch.tensor([[0.4, 0.5, 0.2, 0.3]]), "labels": torch.tensor([0])}]
+    matcher = HungarianMatcher()
+    criterion = SetCriterion(2, matcher, background_weight=0.1, bbox_coordinate_sum=True)
+    losses = criterion({"pred_logits": logits, "pred_boxes": boxes}, targets)
+    torch.testing.assert_close(
+        losses["loss_ce"], F.cross_entropy(logits.flatten(0, 1), torch.tensor([0, 2]), weight=torch.tensor([1, 1, 0.1]))
+    )
+    torch.testing.assert_close(losses["loss_bbox"], torch.tensor(0.2))
+    losses["loss"].backward()
+    assert torch.isfinite(logits.grad).all() and torch.isfinite(boxes.grad).all()
+    empty = [{"boxes": torch.empty(0, 4), "labels": torch.empty(0, dtype=torch.long)}]
+    assert torch.isfinite(criterion({"pred_logits": logits, "pred_boxes": boxes}, empty)["loss"])
+    with pytest.raises(ValueError, match="background_weight"):
+        SetCriterion(2, matcher, background_weight=0)
 
 
 def test_gradient_checkpointing_preserves_predictions_and_parameter_gradients():
@@ -145,6 +194,101 @@ def test_baseline_training_saves_scheduler_and_resumes_without_teacher(tmp_path)
     assert not list(tmp_path.glob("*.tmp"))
 
 
+@pytest.mark.parametrize("with_teacher", [False, True])
+def test_improved_recipe_evaluates_map_and_checks_resume(tmp_path, with_teacher):
+    images = torch.randn(1, 3, 32, 32)
+    targets = [{"boxes": torch.tensor([[8.0, 8, 8, 8]]), "labels": torch.tensor([0])}]
+
+    class Loader(list):
+        dataset = SimpleNamespace(category_ids=list(range(80)))
+        num_workers = 0
+        pin_memory = False
+        persistent_workers = False
+        prefetch_factor = None
+
+    loader = Loader([(images, targets, [0])])
+    metrics = {"map": 0.25, "map50": 0.5, "map75": 0.1}
+    teacher = _SpatialTeacher() if with_teacher else None
+
+    def evaluate(net):
+        assert not net.training and not net.detr.training
+        calls = teacher.calls if teacher is not None else None
+        assert net(images).pred_boxes.shape == (1, 50, 4)
+        if teacher is not None:
+            assert teacher.calls == calls
+        return metrics
+
+    with (
+        patch("experiments.detr.detr.get_device", return_value=torch.device("cpu")),
+        patch("experiments.detr.detr._create_detection_loaders", return_value=(loader, loader)),
+        patch("experiments.detr.detr._load_teacher_model", return_value=teacher),
+        patch("experiments.semi_detr.evaluation.COCOEvaluator", return_value=evaluate),
+    ):
+        train(
+            epochs=2,
+            batch_size=1,
+            image_size=32,
+            save_dir=str(tmp_path),
+            use_amp=False,
+            recipe="improved",
+            eval_map_every=1,
+        )
+        saved = torch.load(tmp_path / "epoch_001.pth", weights_only=True)
+        assert saved["training_recipe"] == "improved" and saved["coco_metrics"] == metrics
+        assert "exp_avg_sq" in next(iter(saved["optimizer_state_dict"]["state"].values()))
+        train(
+            epochs=1,
+            start_epoch=1,
+            batch_size=1,
+            image_size=32,
+            save_dir=str(tmp_path),
+            use_amp=False,
+            recipe="improved",
+        )
+        with pytest.raises(ValueError, match="same DETR training recipe"):
+            train(
+                epochs=1,
+                start_epoch=1,
+                batch_size=1,
+                image_size=32,
+                save_dir=str(tmp_path),
+                use_amp=False,
+                recipe="legacy",
+            )
+
+
+def test_improved_recipe_evaluates_real_coco_data(tmp_path):
+    root = tmp_path / "coco"
+    (root / "annotations").mkdir(parents=True)
+    for split in ("train", "val"):
+        image_dir = root / f"{split}2017"
+        image_dir.mkdir()
+        Image.new("RGB", (32, 24), color=(60, 120, 180)).save(image_dir / "1.png")
+        annotation = {
+            "info": {},
+            "images": [{"id": 1, "file_name": "1.png", "width": 32, "height": 24}],
+            "categories": [{"id": i, "name": str(i)} for i in range(1, 81)],
+            "annotations": [
+                {"id": 1, "image_id": 1, "category_id": 1, "bbox": [4, 4, 12, 12], "area": 144, "iscrowd": 0}
+            ],
+        }
+        (root / "annotations" / f"instances_{split}2017.json").write_text(json.dumps(annotation), encoding="utf-8")
+    with patch("experiments.detr.detr.get_device", return_value=torch.device("cpu")):
+        train(
+            data_root=str(root),
+            epochs=1,
+            batch_size=1,
+            image_size=32,
+            num_workers=0,
+            save_dir=str(tmp_path / "run"),
+            use_amp=False,
+            recipe="improved",
+            eval_map_every=1,
+        )
+    saved = torch.load(tmp_path / "run" / "epoch_001.pth", weights_only=True)
+    assert 0 <= saved["coco_metrics"]["map"] <= 1
+
+
 class _SpatialTeacher(torch.nn.Module):
     feature_dim = 24
     input_size = 48
@@ -188,6 +332,12 @@ def test_teacher_distillation_aligns_features_and_preserves_detection_outputs(ch
     detected, _ = detector(images)
     for key in detected:
         torch.testing.assert_close(detected[key], out[key])
+    with pytest.raises(ValueError, match="teacher_model=None"):
+        DeTrAdapter(model)
+    calls = teacher.calls
+    evaluated = DeTrAdapter(model, allow_teacher=True).eval()(images)
+    assert teacher.calls == calls
+    torch.testing.assert_close(evaluated.pred_boxes, out["pred_boxes"])
 
 
 @pytest.mark.parametrize(

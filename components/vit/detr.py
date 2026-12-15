@@ -1,5 +1,6 @@
 """Reusable transformer architecture components for DETR experiments."""
 
+import math
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -8,6 +9,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from scipy.optimize import linear_sum_assignment
+from torch.nn.utils.rnn import pad_sequence
 from torch.utils.checkpoint import checkpoint
 from torch.utils.data import DataLoader
 
@@ -376,52 +378,73 @@ class HungarianMatcher(nn.Module):
         self.giou_cost = giou_cost
 
     @torch.no_grad()
+    def matching_cost(self, pred_logits, pred_boxes, targets):
+        counts = [target["labels"].numel() for target in targets]
+        if not counts:
+            return []
+        boxes = pred_boxes.float()
+        if max(counts) == 0:
+            return [boxes.new_zeros(boxes.shape[1], 0) for _ in targets]
+        probs = pred_logits.float().softmax(-1)
+        labels = pad_sequence([target["labels"] for target in targets], batch_first=True)
+        target_boxes = pad_sequence([target["boxes"].float() for target in targets], batch_first=True)
+        cost = (
+            -self.class_cost * probs.gather(2, labels[:, None, :].expand(-1, probs.shape[1], -1))
+            + self.bbox_cost * torch.cdist(boxes, target_boxes, p=1)
+            - self.giou_cost * generalized_box_iou(box_cxcywh_to_xyxy(boxes), box_cxcywh_to_xyxy(target_boxes))
+        )
+        return [cost[b, :, :count] for b, count in enumerate(counts)]
+
+    @staticmethod
+    @torch.no_grad()
+    def solve(costs, device):
+        if not costs:
+            return []
+        queries = costs[0].shape[0]
+        flat = torch.cat([cost.reshape(-1) for cost in costs]).float().cpu()
+        rows, cols, sizes, offset = [], [], [], 0
+        for cost in costs:
+            count = cost.shape[1]
+            if count:
+                i, j = linear_sum_assignment(flat[offset : offset + queries * count].view(queries, count).numpy())
+                offset += queries * count
+                rows.append(torch.from_numpy(i))
+                cols.append(torch.from_numpy(j))
+            sizes.append(min(queries, count))
+        if not rows:
+            rows = cols = [torch.empty(0, dtype=torch.long)]
+        query_idx = torch.cat(rows).long().to(device, non_blocking=True)
+        target_idx = torch.cat(cols).long().to(device, non_blocking=True)
+        return list(zip(query_idx.split(sizes), target_idx.split(sizes)))
+
+    @torch.no_grad()
     def forward(self, pred_logits, pred_boxes, targets):
-        # Convert to CPU numpy for scipy
-        bs, num_queries = pred_logits.shape[:2]
-        indices = []
-
-        for b in range(bs):
-            tgt_boxes = targets[b]["boxes"]
-            tgt_labels = targets[b]["labels"]
-
-            if tgt_boxes.numel() == 0:
-                indices.append((torch.as_tensor([], dtype=torch.int64), torch.as_tensor([], dtype=torch.int64)))
-                continue
-
-            out_prob = pred_logits[b].softmax(-1)
-            out_bbox = pred_boxes[b]
-
-            # classification cost
-            class_cost = -out_prob[:, tgt_labels]
-
-            # bbox L1 cost
-            bbox_cost = torch.cdist(out_bbox, tgt_boxes, p=1)
-
-            # giou cost
-            giou_cost = -generalized_box_iou(
-                box_cxcywh_to_xyxy(out_bbox),
-                box_cxcywh_to_xyxy(tgt_boxes),
-            )
-
-            cost = self.class_cost * class_cost + self.bbox_cost * bbox_cost + self.giou_cost * giou_cost
-
-            i, j = linear_sum_assignment(cost.detach().float().cpu())
-            indices.append((torch.as_tensor(i), torch.as_tensor(j)))
-
-        return indices
+        return self.solve(self.matching_cost(pred_logits, pred_boxes, targets), torch.device("cpu"))
 
 
 class SetCriterion(nn.Module):
     """Set loss, averaged per image and then over the batch; computed for all matches at once."""
 
-    def __init__(self, num_classes, matcher, ce_weight=1.0, bbox_weight=5.0, giou_weight=2.0):
+    def __init__(
+        self,
+        num_classes,
+        matcher,
+        ce_weight=1.0,
+        bbox_weight=5.0,
+        giou_weight=2.0,
+        background_weight=1.0,
+        bbox_coordinate_sum=False,
+    ):
         super().__init__()
+        if not math.isfinite(background_weight) or background_weight <= 0:
+            raise ValueError("background_weight must be finite and positive")
         self.num_classes = num_classes
         self.matcher = matcher
         self.ce_weight = ce_weight
         self.bbox_weight = bbox_weight
         self.giou_weight = giou_weight
+        self.background_weight = background_weight
+        self.bbox_coordinate_sum = bbox_coordinate_sum
 
     def forward(self, outputs, targets):
         pred_logits = outputs["pred_logits"]
@@ -448,9 +471,15 @@ class SetCriterion(nn.Module):
             boxes = torch.cat([t["boxes"] for t in targets]).to(device)[idx_tgt]
             target_classes[batch_idx, idx_pred] = labels[idx_tgt]
             matched = pred_boxes[batch_idx, idx_pred]
-            loss_bbox = ((matched - boxes).abs().mean(-1) * weights).sum() / bs
+            box_error = (matched - boxes).abs()
+            box_error = box_error.sum(-1) if self.bbox_coordinate_sum else box_error.mean(-1)
+            loss_bbox = (box_error * weights).sum() / bs
             loss_giou = (_paired_giou_loss(matched, boxes) * weights).sum() / bs
-        loss_ce = F.cross_entropy(pred_logits.flatten(0, 1), target_classes.flatten())
+        class_weights = None
+        if self.background_weight != 1.0:
+            class_weights = pred_logits.new_ones(self.num_classes + 1)
+            class_weights[-1] = self.background_weight
+        loss_ce = F.cross_entropy(pred_logits.flatten(0, 1), target_classes.flatten(), weight=class_weights)
         loss = self.ce_weight * loss_ce + self.bbox_weight * loss_bbox + self.giou_weight * loss_giou
 
         return {

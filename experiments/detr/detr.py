@@ -1,7 +1,18 @@
+"""Train DETR; use --recipe improved --eval-map-every 1 to evaluate the alternative recipe.
+
+The legacy recipe remains the default for existing runs. The improved recipe uses
+AdamW, a downweighted no-object class, summed coordinate L1 and gradient clipping.
+Compare COCO AP with a separately trained legacy baseline; improvement is not
+guaranteed. The detector starts from random weights, including with distillation.
+Resume with the same recipe; the evaluator runs a separate validation pass.
+"""
+
 import argparse
 from pathlib import Path
 
 import torch
+from components.semi_detr.detr_adapter import DeTrAdapter
+from components.semi_detr.semi_detr_defs import SemiDETRConfig
 from components.utils.device import get_device
 from components.utils.logger import configure_logger, logger
 from components.vit.detr import (
@@ -41,7 +52,7 @@ def train(  # noqa: C901
     epochs: int = 100,
     start_epoch: int = 0,
     batch_size: int = 32,
-    learning_rate: float = 1e-3,
+    learning_rate: float | None = None,
     save_dir: str = "detr_checkpoints",
     distill_weight: float = 0.1,
     num_workers: int | None = None,
@@ -53,6 +64,8 @@ def train(  # noqa: C901
     teacher_input_norm: str | None = None,
     teacher_random_init: bool = False,
     eval_with_teacher: bool = True,
+    recipe: str = "legacy",
+    eval_map_every: int = 0,
 ):
     """Train flexible DETR with optional knowledge distillation.
 
@@ -70,7 +83,7 @@ def train(  # noqa: C901
         epochs: Number of training epochs
         start_epoch: Starting epoch for training (useful for resuming)
         batch_size: Batch size (32-64 for 30GB GPU, 4-8 for 4GB testing)
-        learning_rate: Initial learning rate for SGD optimizer
+        learning_rate: Initial learning rate; defaults to 1e-3 for legacy or 2e-4 for improved.
         save_dir: Directory to save model checkpoints
         distill_weight: Weight for the distillation loss term
         num_workers: Number of DataLoader workers
@@ -85,9 +98,19 @@ def train(  # noqa: C901
             and passes ImageNet-normalized inputs unchanged for other teachers.
         teacher_random_init: Explicit random-teacher control experiment.
         eval_with_teacher: Compute distillation loss during validation (False skips the teacher).
+        recipe: "legacy" or the opt-in AdamW / reweighted-loss "improved" recipe.
+        eval_map_every: Evaluate COCO AP every N epochs and at the end; 0 disables it.
     """
 
     torch.manual_seed(seed)
+    if recipe not in ("legacy", "improved"):
+        raise ValueError("recipe must be 'legacy' or 'improved'")
+    if learning_rate is None:
+        learning_rate = 2e-4 if recipe == "improved" else 1e-3
+    if not 0 < learning_rate < float("inf"):
+        raise ValueError("learning_rate must be finite and positive")
+    if eval_map_every < 0:
+        raise ValueError("eval_map_every must be non-negative")
     if epochs < 1 or start_epoch < 0 or batch_size < 1:
         raise ValueError("epochs and batch_size must be positive; start_epoch must be non-negative")
     if not 0 <= distill_weight < float("inf"):
@@ -145,9 +168,35 @@ def train(  # noqa: C901
     ).to(device)
 
     matcher = HungarianMatcher()
-    criterion = SetCriterion(num_classes=num_classes, matcher=matcher).to(device)
+    criterion = SetCriterion(
+        num_classes=num_classes,
+        matcher=matcher,
+        background_weight=0.1 if recipe == "improved" else 1.0,
+        bbox_coordinate_sum=recipe == "improved",
+    ).to(device)
 
-    optimizer = torch.optim.SGD(model.parameters(), lr=learning_rate, momentum=0.937, weight_decay=weight_decay)
+    if recipe == "improved":
+        optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
+    else:
+        optimizer = torch.optim.SGD(model.parameters(), lr=learning_rate, momentum=0.937, weight_decay=weight_decay)
+
+    evaluator = None
+    if eval_map_every:
+        from experiments.semi_detr.evaluation import COCOEvaluator
+
+        eval_cfg = SemiDETRConfig(
+            data_root=data_root,
+            num_classes=num_classes,
+            image_size=image_size,
+            eval_batch_size=batch_size,
+            num_workers=val_loader.num_workers,
+            pin_memory=val_loader.pin_memory,
+            persistent_workers=val_loader.persistent_workers,
+            prefetch_factor=val_loader.prefetch_factor or 2,
+            amp=amp_enabled and amp_dtype == torch.bfloat16,
+        )
+        evaluator = COCOEvaluator(eval_cfg, train_loader.dataset.category_ids)
+        eval_model = DeTrAdapter(model, allow_teacher=True).to(device)
 
     if teacher_model is None:
         logger.info(f"Training DETR-{variant} (no teacher) - baseline")
@@ -155,7 +204,14 @@ def train(  # noqa: C901
         logger.info(f"Training DETR-{variant} with {teacher_model.model_name} teacher")
         logger.info("  Distillation enabled; compare against the no-teacher baseline to measure its benefit")
 
+    logger.info("Training recipe: %s; learning rate: %.2g", recipe, learning_rate)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=start_epoch + epochs)
+    resume_path = Path(save_dir) / f"epoch_{start_epoch:03d}.pth"
+    if start_epoch and resume_path.is_file():
+        checkpoint = torch.load(resume_path, map_location="cpu", weights_only=True)
+        if checkpoint.get("training_recipe", "legacy") != recipe:
+            raise ValueError("Resume requires the same DETR training recipe")
+        del checkpoint
     _restore_training_state(model, optimizer, scaler, save_dir, start_epoch, device, scheduler)
     if start_epoch + epochs > scheduler.T_max:
         raise ValueError(
@@ -191,6 +247,9 @@ def train(  # noqa: C901
             loss = detection_loss + distill_weight * distill_loss.float()
 
             scaler.scale(loss).backward()
+            if recipe == "improved":
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 0.1)
             scaler.step(optimizer)
             scaler.update()
             totals += torch.stack((loss.detach(), detection_loss.detach(), distill_loss.detach()))
@@ -218,6 +277,18 @@ def train(  # noqa: C901
             f"val_match_rate_proxy={val_match_rate:.4f}"
         )
 
+        metrics = None
+        if evaluator is not None and ((epoch + 1) % eval_map_every == 0 or epoch_rel + 1 == epochs):
+            eval_model.eval()
+            metrics = evaluator(eval_model)
+            logger.info(
+                "COCO validation epoch %d | map=%.4f map50=%.4f map75=%.4f",
+                epoch + 1,
+                metrics["map"],
+                metrics["map50"],
+                metrics["map75"],
+            )
+
         checkpoint_path = Path(save_dir) / f"epoch_{epoch + 1:03d}.pth"
         temporary_path = checkpoint_path.with_name(checkpoint_path.name + ".tmp")
         torch.save(
@@ -237,6 +308,8 @@ def train(  # noqa: C901
                 or ("denormalize" if teacher_model_name.lower() == "dino" else "none"),
                 "teacher_random_init": teacher_random_init,
                 "distill_weight": distill_weight,
+                "training_recipe": recipe,
+                "coco_metrics": metrics,
             },
             temporary_path,
         )
@@ -291,7 +364,9 @@ def main():
         action="store_true",
         help="Reduce activation memory by recomputing backbone/transformer layers during backward",
     )
-    parser.add_argument("--learning-rate", type=float, default=1e-3, help="Initial learning rate")
+    parser.add_argument("--learning-rate", type=float, help="Initial learning rate (default depends on recipe)")
+    parser.add_argument("--recipe", choices=("legacy", "improved"), default="legacy")
+    parser.add_argument("--eval-map-every", type=int, default=0, help="Evaluate COCO AP every N epochs; 0 disables")
     parser.add_argument(
         "--save-dir", type=str, default="detr_checkpoints", help="Directory to save checkpoints and logs"
     )
@@ -324,6 +399,8 @@ def main():
         teacher_input_norm=args.teacher_input_norm,
         teacher_random_init=args.teacher_random_init,
         eval_with_teacher=not args.no_eval_teacher,
+        recipe=args.recipe,
+        eval_map_every=args.eval_map_every,
     )
 
 
