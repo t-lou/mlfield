@@ -13,6 +13,7 @@ Inputs use the common sample format of ``components.dataset.gaze_dataset``. uint
 
 import torch
 import torch.nn as nn
+
 from components.dataset.coco_like_detection_dataset import IMAGENET_MEAN, IMAGENET_STD
 from components.gaze.itracker_config import ITrackerConfig
 

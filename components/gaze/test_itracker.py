@@ -2,6 +2,7 @@
 
 import pytest
 import torch
+
 from components.gaze.itracker import ITracker, euclidean_loss, feature_map_size, mean_error_cm
 from components.gaze.itracker_config import ITrackerConfig
 
