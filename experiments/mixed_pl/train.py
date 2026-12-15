@@ -3,9 +3,9 @@
 The default method uses pseudo Mixup with the previous iteration's strong views,
 four-image pseudo Mosaic, and category-frequency labeled resampling.
 
-python experiments/mixed_pl/train.py --method mixpl --labeled-ratio 0.1
-python experiments/mixed_pl/train.py --method supervised --labeled-ratio 0.1
-python experiments/mixed_pl/train.py --method mean-teacher --labeled-ratio 0.1
+python experiments/mixed_pl/train.py --path-config experiments/mixed_pl/mixed_pl_10.yaml --method mixpl
+python experiments/mixed_pl/train.py --path-config experiments/mixed_pl/mixed_pl_10.yaml --method supervised
+python experiments/mixed_pl/train.py --path-config experiments/mixed_pl/mixed_pl_10.yaml --method mean-teacher
 
 Data splitting, external unlabeled folders, checkpointing and COCO val2017 mAP
 are shared with the Semi-DETR experiment. Both teacher methods filter images
@@ -19,11 +19,30 @@ erase_dropped counts pseudo boxes removed per iteration because more than 70% of
 them was covered by random erasing (both teacher methods).
 Labeled sampling uses replacement with weights max_c (1/f(c))**resample_power;
 f(c) counts images in the labeled subset, not instances or the full train split.
-Set --resample-power 0 to disable resampling. Other methods never resample.
-Set the same ratio, seed, training budget and detector in both baselines.
+Set --resample-power 0 to disable resampling. Use --resample-baselines true to
+match MixPL's labeled sampling in supervised and mean-teacher baselines.
+Set the same ratio, split seed, training seed, training budget and detector in
+both baselines. The split seed alone does not seed training.
+For example, compare the longer-burn-in configuration with a supervised run:
+
+python experiments/mixed_pl/train.py --path-config experiments/mixed_pl/mixed_pl_10.yaml
+python experiments/mixed_pl/train.py --path-config experiments/mixed_pl/mixed_pl_10.yaml --burn-in-iters 30000 --output-dir runs/mixed_pl_10_short_burn_in
+python experiments/mixed_pl/train.py --path-config experiments/mixed_pl/mixed_pl_10.yaml --method supervised --resample-baselines true --output-dir runs/mixed_pl_10_supervised
+
+The 60k burn-in and 90k MixPL iterations are an experiment, not a guarantee of
+improvement. The 30k control and supervised baseline above share the same 150k
+total budget and learning-rate schedule. Compare their validation curves and
+pseudo-label quality; do not initialize the 10% run from the 90% labeled model.
+Use the corresponding 90% config and separate output directories for that split.
+The experimental --detr-loss-recipe improved changes both supervised and
+pseudo-label set losses (background class weight 0.1 and summed L1 coordinates).
+Compare it with legacy at the same seed and budget, including a supervised-only
+baseline. It is not a validated AP improvement. Do not select thresholds using
+hidden annotations from the unlabeled training subset for model training.
 For teacher training, --burn-in-iters must be smaller than --total-iters.
 When resuming, keep the same method, dataset and split options; checkpoints do
-not verify the dataset or split. Raise the open-file limit (e.g. ulimit -Sn 65536)
+not verify the dataset or split or restore random-number-generator state.
+Raise the open-file limit (e.g. ulimit -Sn 65536)
 when using large detection batches with worker prefetching.
 """
 
@@ -36,10 +55,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import argparse
 import math
+import random
 from collections import Counter
 from dataclasses import dataclass, fields
 
+import numpy as np
 import torch
+from components.semi_detr.checkpoint import read_run_config
+from components.semi_detr.detr_adapter import DeTrAdapter
 from components.semi_detr.semi_detr_data import LabeledDataset, UnlabeledDataset
 from components.semi_detr.semi_detr_defs import SemiDETRConfig, Stage
 from components.semi_detr.semi_detr_transform import SemiTransform
@@ -61,7 +84,10 @@ from torch.utils.data import Dataset, Subset, WeightedRandomSampler
 @dataclass
 class MixPLConfig(SemiDETRConfig):
     method: str = "mixpl"
+    detr_loss_recipe: str = "legacy"
     resample_power: float = 0.5
+    resample_baselines: bool = False
+    train_seed: int | None = None
     unsup_weight: float = 2.0
     output_dir: str = "runs/mixed_pl"
 
@@ -100,7 +126,7 @@ def parse_args() -> MixPLConfig:
         "--path-config",
         type=Path,
         default=Path("experiments/mixed_pl/default_mixed_pl.yaml"),
-        help="Path to YAML configuration (missing files are created with defaults).",
+        help="Path to an existing YAML configuration.",
     )
     parser.add_argument(
         "--method",
@@ -116,6 +142,9 @@ def parse_args() -> MixPLConfig:
         "eval_interval": "Evaluate on COCO val2017 every N iterations and at the end.",
         "unsup_weight": "Weight of pseudo-label loss; 0 disables its contribution.",
         "resample_power": "Labeled inverse-frequency sampling exponent in [0, 1]; 0 disables it (default: 0.5).",
+        "resample_baselines": "Apply the same labeled resampling to supervised and mean-teacher baselines.",
+        "train_seed": "Seed training randomness separately from the dataset split (default: unset).",
+        "detr_loss_recipe": "Set loss recipe: legacy or experimental improved.",
     }
     names = {
         "detr_variant",
@@ -151,6 +180,9 @@ def parse_args() -> MixPLConfig:
         "output_dir",
         "resume",
         "resample_power",
+        "resample_baselines",
+        "train_seed",
+        "detr_loss_recipe",
     }
     for f in fields(MixPLConfig):
         if f.name not in names:
@@ -161,7 +193,8 @@ def parse_args() -> MixPLConfig:
         parser.add_argument(flag, type=value_type, default=None, help=help_text.get(f.name))
     args = vars(parser.parse_args())
     config_path = args.pop("path_config")
-    config_path.parent.mkdir(parents=True, exist_ok=True)
+    if not config_path.is_file():
+        parser.error(f"configuration file not found: {config_path}")
     cfg = load_yaml(config_path, MixPLConfig)
     for name, value in args.items():
         if value is not None:
@@ -176,29 +209,55 @@ def _validate_teacher_config(cfg: MixPLConfig) -> None:
         raise ValueError("score_thr and ema_decay must be between 0 and 1")
     if not math.isfinite(cfg.unsup_weight) or cfg.unsup_weight < 0:
         raise ValueError("unsup_weight must be finite and non-negative")
-    if cfg.method == "mixpl":
-        if cfg.image_size < 2:
-            raise ValueError("MixPL requires image_size of at least two pixels")
-        if not 0 <= cfg.resample_power <= 1:
-            raise ValueError("resample_power must be between 0 and 1")
+    if cfg.method == "mixpl" and cfg.image_size < 2:
+        raise ValueError("MixPL requires image_size of at least two pixels")
 
 
 def validate_config(cfg: MixPLConfig) -> None:
     if cfg.method not in ("mixpl", "supervised", "mean-teacher"):
         raise ValueError(f"Unknown method {cfg.method!r}")
+    if cfg.detr_loss_recipe not in ("legacy", "improved"):
+        raise ValueError("detr_loss_recipe must be 'legacy' or 'improved'")
     if cfg.image_size < 1:
         raise ValueError("image_size must be positive")
     if cfg.total_iters < 1 or cfg.burn_in_iters < 0:
         raise ValueError("total_iters must be positive and burn_in_iters must be non-negative")
     if min(cfg.log_interval, cfg.ckpt_interval, cfg.eval_interval) <= 0:
         raise ValueError("log_interval, ckpt_interval and eval_interval must be positive")
+    if (cfg.method == "mixpl" or cfg.resample_baselines) and not 0 <= cfg.resample_power <= 1:
+        raise ValueError("resample_power must be between 0 and 1")
+    if cfg.train_seed is not None and not 0 <= cfg.train_seed < 2**32:
+        raise ValueError("train_seed must be between 0 and 2**32 - 1")
     if cfg.method != "supervised":
         _validate_teacher_config(cfg)
+
+
+def validate_resume_loss(cfg: MixPLConfig) -> None:
+    if not cfg.resume:
+        return
+    saved = read_run_config(Path(cfg.resume))
+    if not saved and cfg.detr_loss_recipe != "legacy":
+        raise ValueError("Resume with an improved DETR loss requires the checkpoint's run config")
+    if saved.get("detr_loss_recipe", "legacy") != cfg.detr_loss_recipe:
+        raise ValueError("Resume requires the same DETR loss recipe as the checkpoint's run config")
+
+
+def build_mixpl_detector(cfg: MixPLConfig) -> DeTrAdapter:
+    detector = build_detr(cfg)
+    if cfg.detr_loss_recipe == "improved":
+        detector.criterion_impl.background_weight = 0.1
+        detector.criterion_impl.bbox_coordinate_sum = True
+    return detector
 
 
 def main() -> None:
     cfg = parse_args()
     validate_config(cfg)
+    validate_resume_loss(cfg)
+    if cfg.train_seed is not None:
+        random.seed(cfg.train_seed)
+        np.random.seed(cfg.train_seed)
+        torch.manual_seed(cfg.train_seed)
     configure_logger("mixed_pl", log_dir=cfg.output_dir)
     dump_yaml(cfg, Path(cfg.output_dir) / "config.yaml")
     logger.info("Config: %s", cfg)
@@ -223,15 +282,17 @@ def main() -> None:
         ),
     )
     sampler = None
-    if cfg.method == "mixpl" and cfg.resample_power > 0:
+    if (cfg.method == "mixpl" or cfg.resample_baselines) and cfg.resample_power > 0:
         factors = labeled_repeat_factors(labeled, cfg.resample_power)
         sampler = WeightedRandomSampler(factors, num_samples=len(labeled), replacement=True)
         logger.info("Labeled resampling: power=%.2f repeat_factor_max=%.3f", cfg.resample_power, factors.max())
     # MixPL strong views (paper appendix): 1-20 erased patches, each side 0-10% of the image
     transform = SemiTransform(n=(1, 20), side=(0.0, 0.1), p=1.0)
     model_type = MixedPseudoLabels if cfg.method == "mixpl" else MeanTeacher
+    detector = build_mixpl_detector(cfg)
+    logger.info("DETR loss recipe: %s", cfg.detr_loss_recipe)
     trainer = MeanTeacherTrainer(
-        model_type(build_detr(cfg), cfg),
+        model_type(detector, cfg),
         cfg,
         LabeledDataset(labeled, transform),
         UnlabeledDataset(unlabeled, transform, two_strong_views=False) if unlabeled is not None else None,

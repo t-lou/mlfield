@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import random
 import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 from components.semi_detr.detr_adapter import DeTrAdapter
@@ -300,6 +302,7 @@ def test_baseline_training_and_evaluation(tmp_path, caplog, method, split_backwa
 
 
 def test_cli_exposes_relevant_options(tmp_path):
+    dump_yaml(MixPLConfig(), tmp_path / "mixed.yaml")
     with patch.object(
         sys,
         "argv",
@@ -313,13 +316,177 @@ def test_cli_exposes_relevant_options(tmp_path):
             "10",
             "--resample-power",
             "0.75",
+            "--resample-baselines",
+            "true",
+            "--train-seed",
+            "123",
+            "--detr-loss-recipe",
+            "improved",
             "--path-config",
             str(tmp_path / "mixed.yaml"),
         ],
     ):
         cfg = parse_args()
     assert cfg.method == "mean-teacher" and cfg.labeled_ratio == 0.2 and cfg.eval_interval == 10
-    assert cfg.resample_power == 0.75
+    assert cfg.resample_power == 0.75 and cfg.resample_baselines and cfg.train_seed == 123
+    assert cfg.detr_loss_recipe == "improved"
+
+
+def test_missing_config_fails_instead_of_creating_defaults(tmp_path, capsys):
+    path = tmp_path / "missing.yaml"
+    with patch.object(sys, "argv", ["train.py", "--path-config", str(path)]), pytest.raises(SystemExit) as exc:
+        parse_args()
+    assert exc.value.code == 2 and "configuration file not found" in capsys.readouterr().err
+    assert not path.exists()
+
+
+def test_improved_detr_loss_applies_to_student_and_teacher(tmp_path):
+    cfg = MixPLConfig(
+        method="mixpl",
+        detr_loss_recipe="improved",
+        num_classes=C,
+        batch_labeled=2,
+        batch_unlabeled=2,
+        num_workers=0,
+        pin_memory=False,
+        amp=False,
+        burn_in_iters=1,
+        total_iters=2,
+        resample_power=0,
+        output_dir=str(tmp_path),
+        score_thr=0.0,
+    )
+    arch = SimpleNamespace(vit_base_res=64, vit_patch_size=16, embed_dim=32, num_layers=1, num_heads=4, num_queries=4)
+    detector = DeTrAdapter(DeTr(num_classes=C, arch=arch))
+    trainers = []
+    train = MeanTeacherTrainer.train
+
+    def capture(trainer):
+        trainers.append(trainer)
+        train(trainer)
+
+    with (
+        patch("experiments.mixed_pl.train.parse_args", return_value=cfg),
+        patch("experiments.mixed_pl.train.build_datasets", return_value=(FakeBase(True), FakeBase(False))),
+        patch("experiments.mixed_pl.train.build_detr", return_value=detector),
+        patch("experiments.mixed_pl.train.build_evaluator", return_value=None),
+        patch.object(MeanTeacherTrainer, "train", capture),
+        patch("torch.cuda.is_available", return_value=False),
+    ):
+        main()
+    assert detector.criterion_impl.background_weight == 0.1
+    assert detector.criterion_impl.bbox_coordinate_sum
+    assert trainers[0].model.teacher.criterion_impl.background_weight == 0.1
+    assert trainers[0].model.teacher.criterion_impl.bbox_coordinate_sum
+    assert torch.load(tmp_path / "final.pt", map_location="cpu", weights_only=False)["teacher_ready"]
+
+
+@pytest.mark.parametrize("old,new", [("legacy", "improved"), ("improved", "legacy")])
+def test_resume_rejects_changed_detr_loss_before_overwriting_config(tmp_path, old, new):
+    checkpoint = tmp_path / "iter.pt"
+    config = tmp_path / "config.yaml"
+    dump_yaml(MixPLConfig(detr_loss_recipe=old), config)
+    cfg = MixPLConfig(resume=str(checkpoint), output_dir=str(tmp_path), detr_loss_recipe=new)
+    with (
+        patch("experiments.mixed_pl.train.parse_args", return_value=cfg),
+        patch("experiments.mixed_pl.train.build_datasets", side_effect=AssertionError("must fail before loading data")),
+        pytest.raises(ValueError, match="same DETR loss recipe"),
+    ):
+        main()
+    assert f"detr_loss_recipe: {old}" in config.read_text()
+
+
+def test_unknown_detr_loss_recipe_fails_before_loading_data():
+    with (
+        patch("experiments.mixed_pl.train.parse_args", return_value=MixPLConfig(detr_loss_recipe="unknown")),
+        patch("experiments.mixed_pl.train.build_datasets", side_effect=AssertionError("must fail before loading data")),
+        pytest.raises(ValueError, match="detr_loss_recipe"),
+    ):
+        main()
+
+
+@pytest.mark.parametrize("method", ["supervised", "mean-teacher"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_baseline_resampling_is_opt_in(tmp_path, method, enabled):
+    cfg = MixPLConfig(
+        method=method,
+        resample_baselines=enabled,
+        num_classes=C,
+        batch_labeled=2,
+        batch_unlabeled=2,
+        num_workers=0,
+        pin_memory=False,
+        amp=False,
+        burn_in_iters=1,
+        total_iters=2,
+        output_dir=str(tmp_path),
+    )
+    labeled = FakeBase(True)
+    with (
+        patch("experiments.mixed_pl.train.parse_args", return_value=cfg),
+        patch("experiments.mixed_pl.train.build_datasets", return_value=(labeled, FakeBase(False))),
+        patch("experiments.mixed_pl.train.build_detr", return_value=DummyDETR()),
+        patch("experiments.mixed_pl.train.build_evaluator", return_value=None),
+        patch("experiments.mixed_pl.train.labeled_repeat_factors", return_value=torch.ones(len(labeled))) as factors,
+        patch("torch.cuda.is_available", return_value=False),
+    ):
+        main()
+    assert factors.call_count == int(enabled)
+    if enabled:
+        factors.assert_called_once_with(labeled, cfg.resample_power)
+
+
+def test_train_seed_controls_model_initialization_and_training_randomness(tmp_path):
+    cfg = MixPLConfig(
+        method="supervised",
+        train_seed=123,
+        num_classes=C,
+        batch_labeled=2,
+        num_workers=0,
+        pin_memory=False,
+        amp=False,
+        total_iters=1,
+        output_dir=str(tmp_path),
+    )
+    draws = []
+
+    def build(_):
+        draws.append((random.random(), np.random.random(), torch.rand(()).item()))
+        return DummyDETR()
+
+    with (
+        patch("experiments.mixed_pl.train.parse_args", return_value=cfg),
+        patch("experiments.mixed_pl.train.build_datasets", return_value=(FakeBase(True), FakeBase(False))),
+        patch("experiments.mixed_pl.train.build_detr", side_effect=build),
+        patch("experiments.mixed_pl.train.build_evaluator", return_value=None),
+        patch("torch.cuda.is_available", return_value=False),
+    ):
+        main()
+        first = torch.load(tmp_path / "final.pt", map_location="cpu", weights_only=False)
+        main()
+        second = torch.load(tmp_path / "final.pt", map_location="cpu", weights_only=False)
+    assert draws[0] == draws[1]
+    torch.testing.assert_close(first["model"]["student.cls.weight"], second["model"]["student.cls.weight"])
+
+
+@pytest.mark.parametrize("seed", [-1, 2**32])
+def test_invalid_train_seed_fails_before_loading_data(seed):
+    with (
+        patch("experiments.mixed_pl.train.parse_args", return_value=MixPLConfig(train_seed=seed)),
+        patch("experiments.mixed_pl.train.build_datasets", side_effect=AssertionError("must fail before data loading")),
+        pytest.raises(ValueError, match="train_seed"),
+    ):
+        main()
+
+
+def test_invalid_baseline_resampling_power_fails_before_loading_data():
+    cfg = MixPLConfig(method="supervised", resample_baselines=True, resample_power=-1)
+    with (
+        patch("experiments.mixed_pl.train.parse_args", return_value=cfg),
+        patch("experiments.mixed_pl.train.build_datasets", side_effect=AssertionError("must fail before data loading")),
+        pytest.raises(ValueError, match="resample_power"),
+    ):
+        main()
 
 
 def test_yaml_config_values_and_cli_overrides(tmp_path):
