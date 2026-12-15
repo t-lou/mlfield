@@ -5,15 +5,16 @@
   "student_variant": "S",
   "student_patch_size": 14,
   "image_size": 224,
-  "batch_size": 32,
-  "num_workers": 8,
+  "batch_size": 128,
   "num_epochs": 100,
-  "lr": 0.0001,
-  "weight_decay": 0.04,
   "warmup_epochs": 5,
+  "base_lr": 5e-4,
+  "weight_decay": 0.05,
+  "token_weight": 1.0,
+  "feature_weight": 1.0,
   "patch_weight": 1.0,
-  "global_weight": 0.5,
+  "loss": "mse",
+  "augmentation": "deit",
   "amp": "bf16",
-  "output_dir": "experiments/unlabeled_distillation/runs",
-  "data_dirs": ["data"]
+  "output_dir": "experiments/unlabeled_distillation/runs/proteus_s14_from_l14"
 }

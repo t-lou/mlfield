@@ -74,7 +74,7 @@ def test_ciou_matches_torchvision():
 
 def test_batched_nms_keeps_images_and_classes_apart():
     predictions = heads(batch=3, logit=-20.0)
-    for image, cls in ((0, 0), (2, 0), (2, 1)):  # the same cell: must not suppress each other
+    for image, _cls in ((0, 0), (2, 0), (2, 1)):  # the same cell: must not suppress each other
         predictions[1][image, 4, 3, 7] = 4.0
     predictions[1][0, 5, 3, 7] = predictions[1][2, 5, 3, 7] = 4.0
     predictions[1][2, 6, 3, 8] = predictions[1][2, 4, 3, 8] = 4.0  # neighbor cell, class 1

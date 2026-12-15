@@ -127,7 +127,7 @@ def _fmt(value) -> str:
     return "  n/a" if value is None else f"{value:.3f}"
 
 
-def eval_pseudo_main(description: str, argv: list[str] | None = None) -> dict:
+def eval_pseudo_main(description: str, argv: list[str] | None = None) -> dict:  # noqa: C901
     p = argparse.ArgumentParser(description=description)
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument("--checkpoint", type=Path, help="Training checkpoint")

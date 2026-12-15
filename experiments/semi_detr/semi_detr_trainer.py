@@ -153,7 +153,7 @@ class SemiDETRTrainer:
         logger.info("[eval @ %d model=%s] %s", self.it, "teacher" if teacher_ready else "student", values)
 
     # ------------------------------------------------------------------ loop
-    def train(self) -> None:
+    def train(self) -> None:  # noqa: C901
         cfg, m = self.cfg, self.model
         m.train()
         acc: dict[str, torch.Tensor | float] = defaultdict(float)

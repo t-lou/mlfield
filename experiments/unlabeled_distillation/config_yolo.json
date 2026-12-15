@@ -4,13 +4,11 @@
   "teacher_input_size": 224,
   "student_variant": "S",
   "image_size": 224,
-  "batch_size": 32,
-  "num_workers": 8,
+  "batch_size": 128,
   "num_epochs": 100,
-  "lr": 0.0001,
-  "weight_decay": 0.04,
+  "warmup_epochs": 5,
+  "base_lr": 5e-4,
+  "weights": {"p3": 0.5, "p4": 1.0, "p5": 0.5, "token": 0.5},
   "amp": "bf16",
-  "output_dir": "experiments/unlabeled_distillation/runs_yolo",
-  "data_dirs": ["data"],
-  "weights": {"p3": 0.5, "p4": 1.0, "p5": 0.5, "global": 0.5}
+  "output_dir": "experiments/unlabeled_distillation/runs_yolo/s_from_l14"
 }

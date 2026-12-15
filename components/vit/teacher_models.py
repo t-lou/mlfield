@@ -379,6 +379,43 @@ class _VitTeacher(TeacherModel):
         tokens = self.encoder.forward_full(x)
         return tokens[:, 1:] if self.encoder.add_cls_token else tokens
 
+    def _cls_and_patch_tokens(self, x: torch.Tensor) -> tuple[torch.Tensor | None, torch.Tensor]:
+        tokens = self.encoder.forward_full(x)
+        if self.encoder.add_cls_token:
+            return tokens[:, 0], tokens[:, 1:]
+        return None, tokens
+
+    @torch.no_grad()
+    def extract_tokens(self, x: torch.Tensor) -> tuple[torch.Tensor | None, torch.Tensor]:
+        """
+        Like ``extract_features`` but also returns the (final-norm) CLS token.
+
+        Same preprocessing (resize to ``input_size``, ``input_norm``) and the same bfloat16 autocast.
+
+        Returns:
+            (cls (B, C) float32 or None if the encoder has no CLS token (I-JEPA),
+             patch features (B, C, H', W') float32)
+        """
+        size = self._input_size
+        if x.shape[2] != size or x.shape[3] != size:
+            x = F.interpolate(x, size=(size, size), mode="bilinear", align_corners=False, antialias=True)
+        if self._normalize:
+            x = (x - self._mean) / self._std
+        elif self._denormalize:
+            x = x * self._std + self._mean
+
+        patch = self.config.patch_size
+        use_amp = self._use_amp and x.device.type == "cuda"
+        with torch.autocast(device_type=x.device.type, dtype=torch.bfloat16, enabled=use_amp):
+            cls, tokens = self._cls_and_patch_tokens(x)
+
+        batch, num_tokens, channels = tokens.shape
+        grid_h, grid_w = x.shape[2] // patch, x.shape[3] // patch
+        if num_tokens != grid_h * grid_w:
+            raise RuntimeError(f"Teacher produced {num_tokens} tokens for a {grid_h}x{grid_w} patch grid")
+        features = tokens.float().reshape(batch, grid_h, grid_w, channels).permute(0, 3, 1, 2).contiguous()
+        return (None if cls is None else cls.float()), features
+
 
 class MAETeacher(_VitTeacher):
     """
@@ -413,7 +450,7 @@ class DINOTeacher(_VitTeacher):
 class OfficialDINOTeacher(_VitTeacher):
     """Official frozen DINOv1/v2 Hub backbones, without projection heads."""
 
-    def __init__(
+    def __init__(  # noqa: C901
         self,
         version: str,
         checkpoint_path: str | None = None,
@@ -422,9 +459,14 @@ class OfficialDINOTeacher(_VitTeacher):
         input_norm: str = "none",
         use_amp: bool = True,
         random_init: bool = False,
+        registers: bool = False,
     ):
+        """``registers=True`` (v2 only) loads the ``*_reg`` models, whose patch tokens are free of the high-norm
+        artifact tokens of the plain DINOv2 L/g backbones (cleaner distillation targets)."""
         if version not in ("v1", "v2"):
             raise ValueError("Official DINO version must be 'v1' or 'v2'")
+        if registers and version != "v2":
+            raise ValueError("registers=True is only available for DINOv2")
         if input_norm not in ("imagenet", "none", "denormalize"):
             raise ValueError("input_norm must be 'imagenet', 'none' or 'denormalize'")
         variant_key = str(variant).strip().lower()
@@ -440,6 +482,8 @@ class OfficialDINOTeacher(_VitTeacher):
             raise ValueError(f"Official DINO {version} input_size must be a positive multiple of {patch}, got {size}")
         repository = "facebookresearch/dino:main" if version == "v1" else "facebookresearch/dinov2:main"
         hub_name = f"dino_vit{selected}16" if version == "v1" else f"dinov2_vit{selected}14"
+        if registers:
+            hub_name += "_reg"
         path = Path(checkpoint_path) if checkpoint_path else None
         if path is not None and not path.is_file():
             raise FileNotFoundError(f"Official backbone checkpoint not found: {path}")
@@ -480,6 +524,14 @@ class OfficialDINOTeacher(_VitTeacher):
         if self.version == "v2":
             return self.encoder.forward_features(x)["x_norm_patchtokens"]
         return self.encoder.get_intermediate_layers(x, n=1)[0][:, 1:]
+
+    def _cls_and_patch_tokens(self, x: torch.Tensor) -> tuple[torch.Tensor | None, torch.Tensor]:
+        # both variants return the tokens after the final LayerNorm (v1: get_intermediate_layers applies ``norm``)
+        if self.version == "v2":
+            out = self.encoder.forward_features(x)
+            return out["x_norm_clstoken"], out["x_norm_patchtokens"]
+        tokens = self.encoder.get_intermediate_layers(x, n=1)[0]
+        return tokens[:, 0], tokens[:, 1:]
 
 
 class IJEPATeacher(_VitTeacher):
