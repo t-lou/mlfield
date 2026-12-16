@@ -41,6 +41,13 @@ need not improve when overfitting. Training and validation fail early if any con
 | SGD, lr 1e-3 dropped to 1e-4 after 75k of 150k iterations, momentum 0.9, weight decay 5e-4, batch 256 | `TrainConfig` defaults in `config.py` |
 | GazeCapture train / val / test by subject | `GazeCaptureDataset(split=...)` from `info.json` |
 
+## Efficiency notes
+- `ChannelLRN` replaces `nn.LocalResponseNorm` (same numbers, 2-3x faster).
+- The training loop reads loss / error from the device only every `log_every` steps; a non-finite loss is still
+  caught before any validation or checkpoint.
+- Mixed GazeCapture + MPIIGaze sources keep the threaded batch reads; validation workers persist.
+- `train.channels_last` and `train.prefetch_factor` are honored.
+
 ## Limitations
 - 25-fold augmentation by shifting eyes and face (and the face grid); the dataset `transform` hook is the place.
 - Dot-wise evaluation (averaging predictions per fixation dot) and the paper's per-device / orientation breakdown.

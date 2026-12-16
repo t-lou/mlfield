@@ -53,3 +53,12 @@ def test_loss_and_error():
     pred, target = torch.tensor([[3.0, 4.0]]), torch.zeros(1, 2)
     assert euclidean_loss(pred, target).item() == pytest.approx(12.5)
     assert mean_error_cm(pred, target).item() == pytest.approx(5.0)
+
+
+def test_channel_lrn_matches_torch_local_response_norm():
+    import torch
+    from components.gaze.itracker import ChannelLRN
+
+    x = torch.rand(3, 24, 7, 7)
+    expected = torch.nn.LocalResponseNorm(5, alpha=1e-4, beta=0.75, k=1.0)(x * 50)
+    torch.testing.assert_close(ChannelLRN(24)(x * 50), expected, atol=1e-5, rtol=1e-5)

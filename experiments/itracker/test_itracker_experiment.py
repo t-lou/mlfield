@@ -190,3 +190,22 @@ def test_evaluate_reuses_training_dataset_options():
     assert source == {"eye_scale": 1.2, "name": "gazecapture", "root": "/other", "split": "test"}  # train wins
     cli = [{"name": "mpiigaze", "root": "/m", "split": "test", "held_out": ["p00"]}]
     assert inherit_dataset_options(cli, cfg) == cli  # nothing trained on that dataset: unchanged
+
+
+def test_concat_dataset_batched_reads_match_single_reads(gazecapture_root, tmp_path):
+    from components.dataset.test_gaze_datasets import make_mpiigaze
+
+    from .data import ConcatGazeDataset, build_source
+
+    mpii_root = tmp_path / "MPIIGaze"
+    make_mpiigaze(mpii_root, {"p00/day01": 3})
+    cfg = _cfg(gazecapture_root, tmp_path / "run").data
+    parts = [
+        build_source({"name": "gazecapture", "root": str(gazecapture_root), "split": "all"}, cfg),
+        build_source({"name": "mpiigaze", "root": str(mpii_root), "split": "all"}, cfg),
+    ]
+    both = ConcatGazeDataset(parts)
+    indices = [len(parts[0]) + 1, 0, len(both) - 1, 3]  # mixed members, not sorted
+    batched = both.__getitems__(indices)
+    for item, index in zip(batched, indices):
+        assert item["meta"] == both[index]["meta"]

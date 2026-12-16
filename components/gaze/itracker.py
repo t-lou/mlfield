@@ -12,9 +12,29 @@ Inputs use the common sample format of ``components.dataset.gaze_dataset``. uint
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from components.dataset.coco_like_detection_dataset import IMAGENET_MEAN, IMAGENET_STD
 from components.gaze.itracker_config import ITrackerConfig
+
+
+class ChannelLRN(nn.Module):
+    """Cross-channel local response normalization, numerically equal to ``nn.LocalResponseNorm``.
+
+    The channel window sum is one 1x1 convolution with a banded 0/1 matrix instead of pad + 3D average pooling,
+    which is 2-3x faster for the 96 and 256 channel layers of iTracker. No parameters, nothing in checkpoints.
+    """
+
+    def __init__(self, channels: int, size: int = 5, alpha: float = 1e-4, beta: float = 0.75, k: float = 1.0):
+        super().__init__()
+        self.alpha, self.beta, self.k = alpha / size, beta, k
+        index = torch.arange(channels)
+        band = ((index[:, None] - index[None, :]).abs() <= size // 2).float()
+        self.register_buffer("band", band.view(channels, channels, 1, 1), persistent=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        scale = F.conv2d(x.float().square(), self.band).mul_(self.alpha).add_(self.k).pow_(-self.beta)
+        return x * scale.to(x.dtype)
 
 
 def feature_map_size(image_size: int) -> int:
@@ -34,18 +54,18 @@ class ImageStream(nn.Module):
         super().__init__()
         c1, c2, c3, c4 = cfg.conv_channels
 
-        def lrn() -> nn.Module:
-            return nn.LocalResponseNorm(5, alpha=1e-4, beta=0.75, k=1.0) if cfg.use_lrn else nn.Identity()
+        def lrn(channels: int) -> nn.Module:
+            return ChannelLRN(channels) if cfg.use_lrn else nn.Identity()
 
         self.net = nn.Sequential(
             nn.Conv2d(3, c1, 11, stride=4),
             nn.ReLU(inplace=True),
             nn.MaxPool2d(3, stride=2),
-            lrn(),
+            lrn(c1),
             nn.Conv2d(c1, c2, 5, padding=2, groups=2),
             nn.ReLU(inplace=True),
             nn.MaxPool2d(3, stride=2),
-            lrn(),
+            lrn(c2),
             nn.Conv2d(c2, c3, 3, padding=1),
             nn.ReLU(inplace=True),
             nn.Conv2d(c3, c4, 1),

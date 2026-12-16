@@ -45,9 +45,11 @@ class Trainer:
             raise FileExistsError(f"{self.output_dir} already has last.pt: use --resume or a new train.output_dir")
 
         self.train_set, val_set = build_datasets(cfg.data)
-        self.val_loader = build_val_loader(val_set, t.batch_size, t.num_workers)
+        self.val_loader = build_val_loader(val_set, t.batch_size, t.num_workers, t.prefetch_factor)
 
         self.model = build_model(cfg).to(self.device)
+        if t.channels_last:
+            self.model = self.model.to(memory_format=torch.channels_last)
         self.forward_model = torch.compile(self.model) if t.compile else self.model
         self.optimizer = torch.optim.SGD(
             self.model.parameters(), lr=t.lr, momentum=t.momentum, weight_decay=t.weight_decay
@@ -98,7 +100,7 @@ class Trainer:
             f.write(json.dumps({"step": self.step, **record}) + "\n")
 
     def validate(self):
-        metrics = evaluate(self.model, self.val_loader, self.device, self.amp)
+        metrics = evaluate(self.model, self.val_loader, self.device, self.amp, self.cfg.train.channels_last)
         self._log_record({"split": "val", **metrics})
         logger.info(f"[val step {self.step}] " + " ".join(f"{k}={v:.4f}" for k, v in metrics.items()))
         key = self.cfg.train.best_metric
@@ -115,18 +117,20 @@ class Trainer:
             num_workers=t.num_workers,
             pin_memory=True,
             persistent_workers=t.num_workers > 0,
+            prefetch_factor=t.prefetch_factor if t.num_workers > 0 else None,
             collate_fn=gaze_collate,
             generator=torch.Generator().manual_seed(t.seed),
         )
         self.model.train()
-        start, running, running_error, since = time.time(), 0.0, 0.0, 0
+        start, since = time.time(), 0
+        # running sums stay on the device: reading them every step would stall the GPU pipeline
+        running = torch.zeros(2, device=self.device)
         for batch in loader:
-            batch = batch_to_device(batch, self.device)
+            batch = batch_to_device(batch, self.device, t.channels_last)
             with autocast(self.device, self.amp):
                 pred = self.forward_model(batch["face"], batch["left_eye"], batch["right_eye"], batch["face_grid"])
-            loss = euclidean_loss(pred.float(), batch["gaze"])
-            if not torch.isfinite(loss):
-                raise FloatingPointError(f"Non-finite loss at step {self.step}")
+            pred = pred.float()
+            loss = euclidean_loss(pred, batch["gaze"])
 
             self.optimizer.zero_grad(set_to_none=True)
             self.scaler.scale(loss).backward()
@@ -137,21 +141,27 @@ class Trainer:
             self.scaler.update()
             self.scheduler.step()
             self.step += 1
-            running += loss.item()
-            running_error += mean_error_cm(pred.detach().float(), batch["gaze"]).item()
+            running += torch.stack([loss.detach(), mean_error_cm(pred.detach(), batch["gaze"])])
             since += 1
 
+            saving = self.step % t.val_every == 0 or self.step % t.save_every == 0 or self.step == t.max_steps
+            if saving and not self.step % t.log_every == 0 and not torch.isfinite(running).all():
+                raise FloatingPointError(f"Non-finite loss in steps {self.step - since + 1}-{self.step}")
             if self.step % t.log_every == 0:
+                loss_avg, error_avg = (running / since).tolist()  # the only host sync of the interval
+                if not math.isfinite(loss_avg):
+                    raise FloatingPointError(f"Non-finite loss in steps {self.step - since + 1}-{self.step}")
                 record = {
                     "split": "train",
-                    "loss": running / since,
-                    "error_cm": running_error / since,
+                    "loss": loss_avg,
+                    "error_cm": error_avg,
                     "lr": self.scheduler.get_last_lr()[0],
                     "samples_per_s": since * t.batch_size / (time.time() - start),
                 }
                 self._log_record(record)
                 logger.info(f"step {self.step}/{t.max_steps} loss={record['loss']:.4f} lr={record['lr']:.2e}")
-                start, running, running_error, since = time.time(), 0.0, 0.0, 0
+                start, since = time.time(), 0
+                running.zero_()
             if self.step % t.val_every == 0 or self.step == t.max_steps:
                 self.validate()
             if self.step % t.save_every == 0 or self.step == t.max_steps:
