@@ -6,6 +6,7 @@ from typing import get_args, get_type_hints
 
 import yaml
 from components.definitions.train_config import TrainConfig as BaseTrainConfig
+from components.gaze.gazetr_config import GazeTRConfig
 from components.gaze.itracker_config import ITrackerConfig
 from components.utils.config import dump_yaml, load_yaml
 
@@ -41,13 +42,35 @@ class TrainConfig(BaseTrainConfig):
     log_every: int = 50
     best_metric: str = "error_cm"  # lower is better
     output_dir: str = "runs/itracker"
+    optimizer: str = "sgd"  # "sgd" (momentum) or "adamw" (no weight decay on biases, norms, tokens, positions)
+    loss: str = "euclidean"  # training loss: "euclidean" (paper, 1/2 squared distance) or "l1" (mean abs. error)
+    warmup_steps: int = 0  # linear LR warmup (the base default of 1000 is not used by the paper setup)
 
 
 @dataclass
 class ITrackerExperimentConfig:
+    arch: str = "itracker"  # "itracker" or "gazetr": which of ``model`` / ``gazetr`` is trained
     data: DataConfig = field(default_factory=DataConfig)
     model: ITrackerConfig = field(default_factory=ITrackerConfig)
+    gazetr: GazeTRConfig = field(default_factory=GazeTRConfig)
     train: TrainConfig = field(default_factory=TrainConfig)
+
+
+ARCHS = ("itracker", "gazetr")
+
+
+def default_config(arch: str = "itracker") -> ITrackerExperimentConfig:
+    """Defaults per architecture. The GazeTR values are untuned starting points: AdamW as in the paper
+    (lr 5e-4), plus warmup, one LR drop, gradient clipping and a smaller batch than its 512."""
+    if arch not in ARCHS:
+        raise ValueError(f"Unknown arch {arch!r}; expected one of {ARCHS}")
+    cfg = ITrackerExperimentConfig(arch=arch)
+    if arch == "gazetr":
+        t = cfg.train
+        t.optimizer, t.loss = "adamw", "l1"
+        t.lr, t.weight_decay, t.warmup_steps, t.grad_clip = 5e-4, 0.05, 2000, 1.0
+        t.batch_size, t.output_dir = 128, "runs/gazetr"
+    return cfg
 
 
 def _coerce(value, hint, name: str):
@@ -117,9 +140,13 @@ def parse_overrides(cfg: ITrackerExperimentConfig, overrides: list[str] | None):
     _normalize(cfg)
 
 
-def load_experiment_config(path: str | Path) -> ITrackerExperimentConfig:
-    """YAML file (created with defaults if missing) as a normalized config."""
-    return _normalize(load_yaml(Path(path), ITrackerExperimentConfig))
+def load_experiment_config(path: str | Path, arch: str = "itracker") -> ITrackerExperimentConfig:
+    """YAML file (created with the defaults of ``arch`` if missing) as a normalized config."""
+    path = Path(path)
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        dump_yaml(default_config(arch), path)
+    return _normalize(load_yaml(path, ITrackerExperimentConfig))
 
 
 def load_config(
@@ -131,7 +158,7 @@ def load_config(
     elif path:
         cfg = load_experiment_config(path)
     else:
-        cfg = ITrackerExperimentConfig()
+        cfg = default_config()
     parse_overrides(cfg, overrides)
     return cfg
 

@@ -1,4 +1,4 @@
-"""Training entry point: python -m experiments.itracker.train --gazecapture /path/to/GazeCapture"""
+"""Training entry point: python -m experiments.itracker.train --gazecapture /path/to/GazeCapture [--arch gazetr]"""
 
 import argparse
 from dataclasses import asdict
@@ -8,10 +8,12 @@ import yaml
 from components.utils.checkpoint_io import load_checkpoint
 from components.utils.logger import configure_logger, logger
 
-from .config import config_from_dict, load_experiment_config, parse_overrides
+from .config import ARCHS, config_from_dict, load_experiment_config, parse_overrides
 from .trainer import Trainer
 
-DEFAULT_CONFIG = Path("experiments/itracker/default_itracker.yaml")
+
+def default_config_path(arch: str) -> Path:
+    return Path(f"experiments/itracker/default_{arch}.yaml")
 
 
 def add_source_arguments(parser: argparse.ArgumentParser):
@@ -31,8 +33,11 @@ def sources_from_args(args, gazecapture_split: str, mpii_split: str) -> list[dic
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arch", choices=ARCHS, help="model to train (default: the one in the config, else itracker)")
     parser.add_argument(
-        "--path-config", type=Path, default=DEFAULT_CONFIG, help="YAML (created with defaults if missing)"
+        "--path-config",
+        type=Path,
+        help="YAML (created with the defaults of --arch if missing); default: experiments/itracker/default_<arch>.yaml",
     )
     add_source_arguments(parser)
     parser.add_argument("--output-dir")
@@ -40,12 +45,15 @@ def main():
     parser.add_argument("--set", nargs="*", default=[], metavar="section.key=value", dest="overrides")
     args = parser.parse_args()
 
-    if args.resume and args.path_config != DEFAULT_CONFIG:
+    if args.resume and args.path_config:
         parser.error("--resume uses the stored config; change single values with --set")
     if args.resume:
         cfg = config_from_dict(load_checkpoint(args.resume)["config"])
     else:
-        cfg = load_experiment_config(args.path_config)
+        arch = args.arch or "itracker"
+        cfg = load_experiment_config(args.path_config or default_config_path(arch), arch)
+    if args.arch and cfg.arch != args.arch:
+        parser.error(f"--arch {args.arch} does not match arch {cfg.arch!r} of the config / checkpoint")
     if args.gazecapture or args.mpiigaze:
         cfg.data.train_sources = sources_from_args(args, "train", "train")
         cfg.data.val_sources = sources_from_args(args, "val", "test")

@@ -1,4 +1,4 @@
-"""Step-based trainer: SGD with momentum and one LR drop (paper setup), AMP, exact-step resume."""
+"""Step-based trainer for iTracker (SGD + one LR drop, paper setup) and GazeTR (AdamW + warmup), AMP, exact resume."""
 
 import json
 import math
@@ -20,6 +20,21 @@ from .data import build_datasets, build_val_loader
 from .engine import batch_to_device, evaluate
 from .model import build_model
 
+LOSSES = {
+    "euclidean": euclidean_loss,
+    "l1": lambda pred, target: (pred - target).abs().mean(),
+}
+
+
+def build_optimizer(model: torch.nn.Module, t) -> torch.optim.Optimizer:
+    if t.optimizer == "sgd":  # paper: the same weight decay on every parameter
+        return torch.optim.SGD(model.parameters(), lr=t.lr, momentum=t.momentum, weight_decay=t.weight_decay)
+    decay, no_decay = [], []
+    for name, p in model.named_parameters():
+        (no_decay if p.ndim < 2 or name.endswith(("cls_token", "pos_embed")) else decay).append(p)
+    groups = [{"params": decay, "weight_decay": t.weight_decay}, {"params": no_decay, "weight_decay": 0.0}]
+    return torch.optim.AdamW(groups, lr=t.lr, betas=(0.9, 0.999))
+
 
 class Trainer:
     def __init__(self, cfg: ITrackerExperimentConfig, resume: str | None = None):
@@ -30,6 +45,10 @@ class Trainer:
             raise ValueError("batch_size, max_steps, log_every, val_every and save_every must be positive")
         if t.best_metric not in ("loss", "error_cm"):
             raise ValueError(f"Unknown best_metric {t.best_metric!r}; expected 'loss' or 'error_cm'")
+        if t.optimizer not in ("sgd", "adamw"):
+            raise ValueError(f"Unknown optimizer {t.optimizer!r}; expected 'sgd' or 'adamw'")
+        if t.loss not in LOSSES:
+            raise ValueError(f"Unknown loss {t.loss!r}; expected one of {tuple(LOSSES)}")
         if t.lr_drop_step >= t.max_steps:
             logger.warning(
                 f"train.lr_drop_step={t.lr_drop_step} >= train.max_steps={t.max_steps}: the LR drop never happens "
@@ -47,15 +66,17 @@ class Trainer:
         self.train_set, val_set = build_datasets(cfg.data)
         self.val_loader = build_val_loader(val_set, t.batch_size, t.num_workers, t.prefetch_factor)
 
-        self.model = build_model(cfg).to(self.device)
+        self.model = build_model(cfg, init_pretrained=not resume).to(self.device)
+        self.loss_fn = LOSSES[t.loss]
         if t.channels_last:
             self.model = self.model.to(memory_format=torch.channels_last)
         self.forward_model = torch.compile(self.model) if t.compile else self.model
-        self.optimizer = torch.optim.SGD(
-            self.model.parameters(), lr=t.lr, momentum=t.momentum, weight_decay=t.weight_decay
-        )
+        self.optimizer = build_optimizer(self.model, t)
         self.scheduler = torch.optim.lr_scheduler.LambdaLR(
-            self.optimizer, lambda step: t.lr_drop_factor if step >= t.lr_drop_step else 1.0
+            self.optimizer,
+            lambda step: (
+                (t.lr_drop_factor if step >= t.lr_drop_step else 1.0) * min(1.0, (step + 1) / (t.warmup_steps + 1))
+            ),
         )
         self.scaler = torch.amp.GradScaler(self.device.type, enabled=self.amp == "fp16")
 
@@ -130,7 +151,7 @@ class Trainer:
             with autocast(self.device, self.amp):
                 pred = self.forward_model(batch["face"], batch["left_eye"], batch["right_eye"], batch["face_grid"])
             pred = pred.float()
-            loss = euclidean_loss(pred, batch["gaze"])
+            loss = self.loss_fn(pred, batch["gaze"])
 
             self.optimizer.zero_grad(set_to_none=True)
             self.scaler.scale(loss).backward()

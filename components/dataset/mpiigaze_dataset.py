@@ -32,10 +32,10 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
 from components.dataset.gaze_dataset import GazeDataset, GazeIndex, SampleFormat, file_name_array, scale_boxes
 from components.dataset.image_only_dataset import DEFAULT_PREFETCH_THREAD
 from components.utils.logger import logger
+from PIL import Image
 
 ANNOTATION_COLUMNS = 41
 LANDMARKS = slice(0, 24)

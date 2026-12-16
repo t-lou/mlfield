@@ -41,6 +41,24 @@ need not improve when overfitting. Training and validation fail early if any con
 | SGD, lr 1e-3 dropped to 1e-4 after 75k of 150k iterations, momentum 0.9, weight decay 5e-4, batch 256 | `TrainConfig` defaults in `config.py` |
 | GazeCapture train / val / test by subject | `GazeCaptureDataset(split=...)` from `info.json` |
 
+## Two models: iTracker and GazeTR (transformer)
+`arch` in the config (or `--arch`) selects the model; both use the same datasets, trainer, metrics and checkpoints.
+```
+python -m experiments.itracker.train --arch itracker --gazecapture ROOT   # SGD, paper setup  -> runs/itracker
+python -m experiments.itracker.train --arch gazetr   --gazecapture ROOT   # AdamW, warmup     -> runs/gazetr
+python -m experiments.itracker.compare --checkpoints runs/itracker/best.pt runs/gazetr/best.pt \
+    --gazecapture ROOT --split test                                      # table + runs/compare/comparison.json
+```
+The two runs are independent processes (separate output dirs), so they can run side by side.
+- GazeTR is the hybrid model of "Gaze Estimation using Transformer" (arXiv:2105.14424), `components/gaze/gazetr.py`:
+  ResNet-18 trunk, 49 tokens of dim 32, extra token, learnable positions, 6 layers, 8 heads, MLP 512, dropout 0.1.
+- Adaptations (see the module docstring): screen gaze point in cm instead of angles, face grid as one extra token
+  (`gazetr.use_grid`), pre-norm `VitBlock`, eye crops unused (they are still loaded and transferred).
+- `gazetr.pretrained` downloads ImageNet ResNet-18 weights when a run starts (not on resume / evaluate).
+- GazeTR defaults (`default_config("gazetr")`: AdamW lr 5e-4, wd 0.05, warmup 2000, L1 loss, clip 1.0, batch 128)
+  are untuned starting points. The logged train `loss` differs between the two (Euclidean vs L1); compare
+  `error_cm`, and `evaluate` / `compare` always report the Euclidean loss.
+
 ## Efficiency notes
 - `ChannelLRN` replaces `nn.LocalResponseNorm` (same numbers, 2-3x faster).
 - The training loop reads loss / error from the device only every `log_every` steps; a non-finite loss is still

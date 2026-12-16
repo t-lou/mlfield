@@ -57,8 +57,29 @@ def test_loss_and_error():
 
 def test_channel_lrn_matches_torch_local_response_norm():
     import torch
+
     from components.gaze.itracker import ChannelLRN
 
     x = torch.rand(3, 24, 7, 7)
     expected = torch.nn.LocalResponseNorm(5, alpha=1e-4, beta=0.75, k=1.0)(x * 50)
     torch.testing.assert_close(ChannelLRN(24)(x * 50), expected, atol=1e-5, rtol=1e-5)
+
+
+def test_gazetr_shapes_grid_token_and_eyes_ignored():
+    from components.gaze.gazetr import GazeTR, trunk_side
+    from components.gaze.gazetr_config import GazeTRConfig
+
+    assert trunk_side(224) == 7 and trunk_side(64) == 2
+    cfg = GazeTRConfig(image_size=64, depth=2, pretrained=False)
+    model = GazeTR(cfg).eval()
+    face = torch.randint(0, 255, (3, 3, 64, 64), dtype=torch.uint8)
+    grid = torch.rand(3, 25, 25)
+    out = model(face, None, None, grid)
+    assert out.shape == (3, 2) and model.pos_embed.shape[1] == 1 + 1 + 4  # extra + grid + 2x2 tokens
+    torch.testing.assert_close(out, model(face, torch.zeros(1), torch.zeros(1), grid))  # eyes do not matter
+    out[0].sum().backward()
+    assert all(p.grad is not None for p in model.parameters())
+    no_grid = GazeTR(GazeTRConfig(image_size=64, depth=1, use_grid=False, pretrained=False)).eval()
+    assert no_grid(face).shape == (3, 2)
+    with pytest.raises(ValueError, match="face_grid"):
+        model(face)

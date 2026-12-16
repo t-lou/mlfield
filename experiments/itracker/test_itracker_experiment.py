@@ -209,3 +209,63 @@ def test_concat_dataset_batched_reads_match_single_reads(gazecapture_root, tmp_p
     batched = both.__getitems__(indices)
     for item, index in zip(batched, indices):
         assert item["meta"] == both[index]["meta"]
+
+
+def _gazetr_cfg(root, out):
+    cfg = _cfg(root, out)
+    cfg.arch = "gazetr"
+    cfg.gazetr.depth, cfg.gazetr.pretrained = 2, False  # no download in tests
+    t = cfg.train
+    t.optimizer, t.loss, t.warmup_steps, t.lr, t.weight_decay, t.grad_clip = "adamw", "l1", 2, 5e-4, 0.05, 1.0
+    return cfg
+
+
+def test_gazetr_trains_resumes_and_is_compared_with_itracker(gazecapture_root, tmp_path):
+    from .compare import format_table
+    from .evaluate import evaluate_checkpoint
+
+    sources = [{"name": "gazecapture", "root": str(gazecapture_root), "split": "val"}]
+    cfg = _gazetr_cfg(gazecapture_root, tmp_path / "gazetr")
+    Trainer(cfg).fit()
+    best = tmp_path / "gazetr" / "best.pt"
+    assert best.exists() and (tmp_path / "gazetr" / "last.pt").exists()
+
+    # AdamW groups: no weight decay on tokens / norms / biases; warmup then one LR drop
+    trainer = Trainer(_gazetr_cfg(gazecapture_root, tmp_path / "gazetr2"))
+    decays = [g["weight_decay"] for g in trainer.optimizer.param_groups]
+    assert decays == [0.05, 0.0]
+    assert sum(len(g["params"]) for g in trainer.optimizer.param_groups) == len(list(trainer.model.parameters()))
+    lrs = [trainer.scheduler.get_last_lr()[0]]
+    for _ in range(3):
+        trainer.optimizer.step()
+        trainer.scheduler.step()
+        lrs.append(trainer.scheduler.get_last_lr()[0])
+    assert lrs[0] < lrs[1] < lrs[2] and lrs[2] == pytest.approx(5e-4)  # warmup over 2 steps
+
+    resumed_cfg = config_from_dict(json.loads(json.dumps(__import__("dataclasses").asdict(cfg))))
+    resumed_cfg.train.max_steps = 6
+    Trainer(resumed_cfg, resume=str(tmp_path / "gazetr" / "last.pt")).fit()
+
+    Trainer(_cfg(gazecapture_root, tmp_path / "itracker")).fit()
+    cache: dict = {}
+    reports = [
+        evaluate_checkpoint(str(tmp_path / name / "best.pt"), sources, dataset_cache=cache)
+        for name in ("itracker", "gazetr")
+    ]
+    assert [r["arch"] for r in reports] == ["itracker", "gazetr"] and len(cache) == 1  # dataset built once
+    table = format_table(reports)
+    assert "itracker" in table and "gazetr" in table and all(r["metrics"]["error_cm"] > 0 for r in reports)
+
+
+def test_arch_defaults_and_cli_mismatch(tmp_path):
+    from .config import default_config
+
+    assert default_config("itracker").train.optimizer == "sgd"
+    g = default_config("gazetr")
+    assert g.train.optimizer == "adamw" and g.train.output_dir == "runs/gazetr"
+    with pytest.raises(ValueError, match="Unknown arch"):
+        default_config("resnet")
+    cfg = _cfg(tmp_path, tmp_path / "x")
+    cfg.train.optimizer = "lion"
+    with pytest.raises(ValueError, match="optimizer"):
+        Trainer(cfg)

@@ -31,6 +31,38 @@ def inherit_dataset_options(sources: list[dict], cfg) -> list[dict]:
     return [{**trained.get(_key(s["name"]), {}), **s} for s in sources]
 
 
+def evaluate_checkpoint(
+    path: str, sources: list[dict], batch_size: int | None = None, dataset_cache: dict | None = None
+):
+    """Evaluate one checkpoint on ``sources`` (dataset options of its training run are inherited).
+
+    ``dataset_cache`` lets several checkpoints share one (slowly indexed) dataset when their options agree.
+    """
+    device = get_device()
+    model, cfg = load_model(path, device)
+    sources = inherit_dataset_options(sources, cfg)
+    key = json.dumps([sources, cfg.data.image_size, cfg.data.grid_size, cfg.data.return_uint8], sort_keys=True)
+    if dataset_cache is not None and key in dataset_cache:
+        dataset = dataset_cache[key]
+    else:
+        dataset = build_concat(sources, cfg.data)
+        if dataset_cache is not None:
+            dataset_cache[key] = dataset
+    loader = build_val_loader(
+        dataset, batch_size or cfg.train.batch_size, cfg.train.num_workers, cfg.train.prefetch_factor
+    )
+    metrics = evaluate(model, loader, device, resolve_amp(device, cfg.train.amp), cfg.train.channels_last)
+    params = sum(p.numel() for p in model.parameters())
+    return {
+        "checkpoint": str(path),
+        "arch": cfg.arch,
+        "parameters": params,
+        "sources": sources,
+        "samples": len(dataset),
+        "metrics": metrics,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", required=True)
@@ -43,17 +75,10 @@ def main():
     output = Path(args.output_dir)
     output.mkdir(parents=True, exist_ok=True)
     configure_logger("itracker evaluate", log_dir=output)
-    device = get_device()
-    model, cfg = load_model(args.checkpoint, device)
     sources = sources_from_args(args, args.split, "test")
     if not sources:
         parser.error("give --gazecapture and/or --mpiigaze (with --held-out)")
-    sources = inherit_dataset_options(sources, cfg)
-    dataset = build_concat(sources, cfg.data)
-    loader = build_val_loader(dataset, args.batch_size or cfg.train.batch_size, cfg.train.num_workers)
-
-    metrics = evaluate(model, loader, device, resolve_amp(device, cfg.train.amp))
-    report = {"checkpoint": args.checkpoint, "sources": sources, "samples": len(dataset), "metrics": metrics}
+    report = evaluate_checkpoint(args.checkpoint, sources, args.batch_size)
     (output / "report.json").write_text(json.dumps(report, indent=2))
     logger.info(json.dumps(report, indent=2))
 
