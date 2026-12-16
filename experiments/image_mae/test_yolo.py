@@ -17,6 +17,7 @@ from experiments.image_mae.yolo import (
     YOLOv8,
     YOLOVariant,
     _create_detection_loaders,
+    _evaluate,
     _foreground_mask,
     _load_teacher_model,
     _should_save_checkpoint,
@@ -184,7 +185,7 @@ def test_augmentation_is_opt_in_and_only_used_for_training(tmp_path):
     train_image, train_targets, _ = next(iter(augmented))
     assert train_image.shape == baseline_image.shape
     assert not torch.equal(train_image, baseline_image)
-    boxes = train_targets[0][:, :4]
+    boxes = train_targets[:, 1:5]
     assert ((boxes[:, :2] - boxes[:, 2:] / 2) >= -1e-6).all()
     assert ((boxes[:, :2] + boxes[:, 2:] / 2) <= 1 + 1e-6).all()
 
@@ -292,7 +293,7 @@ def test_augmented_dataset_boxes_and_teacher_share_the_image(tmp_path, input_nor
     foreground_pixels = torch.nonzero(raw_image[0] > 0.5)
     torch.testing.assert_close(foreground_pixels.amin(0).float(), torch.tensor([7.0, 7.0]), atol=1, rtol=0)
     torch.testing.assert_close(foreground_pixels.amax(0).float(), torch.tensor([48.0, 48.0]), atol=1, rtol=0)
-    mask = _foreground_mask([targets], 4, 4, "cpu")
+    mask = _foreground_mask([targets], 1, 4, 4, "cpu")
     expected_mask = torch.zeros(1, 1, 4, 4)
     expected_mask[:, :, :3, :3] = 1
     torch.testing.assert_close(mask, expected_mask)
@@ -428,3 +429,52 @@ def test_inference_and_draw_forwards_requested_resolution():
     with patch("experiments.image_mae.yolo_inference.YOLOInference") as inference:
         inference_and_draw("checkpoint.pth", "input.png", "out.png", image_size=320)
     inference.return_value.infer.assert_called_once_with("input.png", image_size=320)
+
+
+@pytest.mark.parametrize("flat_targets", [False, True])
+@pytest.mark.parametrize("has_detection", [False, True])
+def test_evaluate_ap_with_both_collations_and_uint8_images(flat_targets, has_detection):
+    class FixedDetector(torch.nn.Module):
+        def forward(self, images, with_teacher=True):
+            mean = images.new_tensor(IMAGENET_MEAN).view(1, 3, 1, 1)
+            std = images.new_tensor(IMAGENET_STD).view(1, 3, 1, 1)
+            torch.testing.assert_close(images, ((torch.full_like(images, 128 / 255) - mean) / std))
+            assert not with_teacher and not torch.is_grad_enabled()
+            prediction = torch.full((1, 8, 2, 2), -30.0)
+            if has_detection:
+                prediction[0, :4, 0, 1] = torch.tensor([0, 0, -math.log(4), -math.log(4)])
+                prediction[0, 4, 0, 1] = 10
+                prediction[0, 7, 0, 1] = 10
+            return [prediction], torch.tensor(0.0)
+
+    targets = torch.tensor([[0.75, 0.25, 0.5, 0.5, 2]])
+    targets = torch.cat((torch.zeros(1, 1), targets), dim=1) if flat_targets else [targets]
+    loader = [(torch.full((1, 3, 32, 32), 128, dtype=torch.uint8), targets, [1])]
+    result = _evaluate(
+        FixedDetector(),
+        loader,
+        torch.device("cpu"),
+        distill_weight=0,
+        num_classes=3,
+        with_teacher=False,
+        nms_on_cpu=True,
+    )
+    assert math.isfinite(result["loss"])
+    assert result["ap50"] == pytest.approx(float(has_detection))
+    assert result["ap"] == pytest.approx(float(has_detection))
+
+
+def test_yolo_draw_saves_image_and_reports_write_failure(tmp_path):
+    image = tmp_path / "input.png"
+    Image.new("RGB", (200, 100)).save(image)
+    detections = [{"bbox": (50, 25, 150, 75), "class_id": 1, "class_name": "object", "confidence": 0.9}]
+    output = tmp_path / "nested" / "output.png"
+    YOLOInference.draw_detections(str(image), detections, str(output))
+    with Image.open(output) as drawn:
+        assert drawn.size == (200, 100)
+        assert drawn.getpixel((50, 25)) != (0, 0, 0)
+    with (
+        patch("experiments.image_mae.yolo_inference.cv2.imwrite", return_value=False),
+        pytest.raises(OSError, match="Could not save"),
+    ):
+        YOLOInference.draw_detections(str(image), detections, str(output))

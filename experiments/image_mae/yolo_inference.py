@@ -437,7 +437,9 @@ class YOLOInference:
             )
 
         # Save output image
-        cv2.imwrite(output_path, img)
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        if not cv2.imwrite(output_path, img):
+            raise OSError(f"Could not save output image: {output_path}")
         logger.info(f"✓ Output saved to: {output_path}")
 
 

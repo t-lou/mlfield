@@ -1,4 +1,4 @@
-"""Train DETR; use --recipe improved --eval-map-every 1 to evaluate the alternative recipe.
+"""Train DETR with COCO mAP/AP50 every epoch (disable with --eval-map-every 0).
 
 The legacy recipe remains the default for existing runs. The improved recipe uses
 AdamW, a downweighted no-object class, summed coordinate L1 and gradient clipping.
@@ -11,8 +11,6 @@ import argparse
 from pathlib import Path
 
 import torch
-from components.semi_detr.detr_adapter import DeTrAdapter
-from components.semi_detr.semi_detr_defs import SemiDETRConfig
 from components.utils.device import get_device
 from components.utils.logger import configure_logger, logger
 from components.vit.detr import (
@@ -30,6 +28,7 @@ from components.vit.detr import (
     _load_teacher_model as _component_load_teacher_model,
 )
 from components.vit.teacher_models import create_teacher_model
+from experiments.detr.evaluation import EvaluationDetector, build_evaluator
 
 
 def _load_teacher_model(teacher_model_name, teacher_checkpoint_path, teacher_variant, device, **teacher_kwargs):
@@ -65,7 +64,7 @@ def train(  # noqa: C901
     teacher_random_init: bool = False,
     eval_with_teacher: bool = True,
     recipe: str = "legacy",
-    eval_map_every: int = 0,
+    eval_map_every: int = 1,
 ):
     """Train flexible DETR with optional knowledge distillation.
 
@@ -182,21 +181,14 @@ def train(  # noqa: C901
 
     evaluator = None
     if eval_map_every:
-        from experiments.semi_detr.evaluation import COCOEvaluator
-
-        eval_cfg = SemiDETRConfig(
-            data_root=data_root,
-            num_classes=num_classes,
-            image_size=image_size,
-            eval_batch_size=batch_size,
-            num_workers=val_loader.num_workers,
-            pin_memory=val_loader.pin_memory,
-            persistent_workers=val_loader.persistent_workers,
-            prefetch_factor=val_loader.prefetch_factor or 2,
-            amp=amp_enabled and amp_dtype == torch.bfloat16,
+        evaluator = build_evaluator(
+            val_loader,
+            train_loader.dataset.category_ids,
+            num_classes,
+            image_size,
+            amp_enabled and amp_dtype == torch.bfloat16,
         )
-        evaluator = COCOEvaluator(eval_cfg, train_loader.dataset.category_ids)
-        eval_model = DeTrAdapter(model, allow_teacher=True).to(device)
+        eval_model = EvaluationDetector(model)
 
     if teacher_model is None:
         logger.info(f"Training DETR-{variant} (no teacher) - baseline")
@@ -270,24 +262,17 @@ def train(  # noqa: C901
             eval_with_teacher=eval_with_teacher,
         )
 
-        logger.info(
-            f"Epoch {epoch + 1}/{epochs} | "
-            f"train_loss={train_loss:.4f} (det={train_detection_loss:.4f}, dist={train_distill_loss:.4f}) | "
-            f"val_loss={val_loss:.4f} (det={val_detection_loss:.4f}, dist={val_distill_loss:.4f}) | "
-            f"val_match_rate_proxy={val_match_rate:.4f}"
-        )
-
         metrics = None
         if evaluator is not None and ((epoch + 1) % eval_map_every == 0 or epoch_rel + 1 == epochs):
             eval_model.eval()
             metrics = evaluator(eval_model)
-            logger.info(
-                "COCO validation epoch %d | map=%.4f map50=%.4f map75=%.4f",
-                epoch + 1,
-                metrics["map"],
-                metrics["map50"],
-                metrics["map75"],
-            )
+        ap_text = f" | AP50={metrics['map50']:.4f} AP={metrics['map']:.4f}" if metrics is not None else ""
+        logger.info(
+            f"Epoch {epoch + 1}/{epochs} | "
+            f"train_loss={train_loss:.4f} (det={train_detection_loss:.4f}, dist={train_distill_loss:.4f}) | "
+            f"val_loss={val_loss:.4f} (det={val_detection_loss:.4f}, dist={val_distill_loss:.4f}) | "
+            f"val_foreground_rate_proxy={val_match_rate:.4f}{ap_text}"
+        )
 
         checkpoint_path = Path(save_dir) / f"epoch_{epoch + 1:03d}.pth"
         temporary_path = checkpoint_path.with_name(checkpoint_path.name + ".tmp")
@@ -310,6 +295,14 @@ def train(  # noqa: C901
                 "distill_weight": distill_weight,
                 "training_recipe": recipe,
                 "coco_metrics": metrics,
+                "val_ap": metrics["map"] if metrics is not None else None,
+                "val_ap50": metrics["map50"] if metrics is not None else None,
+                "detector_config": {
+                    "variant": variant,
+                    "image_size": image_size,
+                    "num_classes": num_classes,
+                    "category_ids": train_loader.dataset.category_ids,
+                },
             },
             temporary_path,
         )
@@ -366,7 +359,7 @@ def main():
     )
     parser.add_argument("--learning-rate", type=float, help="Initial learning rate (default depends on recipe)")
     parser.add_argument("--recipe", choices=("legacy", "improved"), default="legacy")
-    parser.add_argument("--eval-map-every", type=int, default=0, help="Evaluate COCO AP every N epochs; 0 disables")
+    parser.add_argument("--eval-map-every", type=int, default=1, help="Evaluate COCO AP every N epochs; 0 disables")
     parser.add_argument(
         "--save-dir", type=str, default="detr_checkpoints", help="Directory to save checkpoints and logs"
     )

@@ -105,6 +105,48 @@ Use one of these patterns:
 python3 -m experiments.image_dino.dino
 ```
 
+### DETR Evaluation and Inference
+
+Both DETR trainers (`experiments.detr.detr` and `experiments.detr.detr_dino`)
+report COCO mAP (IoU 0.50:0.95) and AP50 every epoch by default, alongside loss
+and the separately named foreground-rate proxy. Metrics are fractions, not
+percentages. COCO evaluation runs an additional validation pass without a
+distillation teacher; frozen-DINO still uses its required backbone. Set
+`--eval-map-every N` to change the interval, or `0` to disable AP. New checkpoints
+save input resolution, category IDs, and `coco_metrics`, `val_ap`, `val_ap50`.
+This change does not alter the training recipe or improve weights by itself.
+Already-running processes must be restarted/resumed to pick up the new code.
+
+```bash
+python -m experiments.detr.detr_eval --checkpoint detr_checkpoints/epoch_100.pth \
+    --data-root data/kaggle/coco/coco2017 --output metrics.json
+python -m experiments.detr.detr_inference --checkpoint detr_checkpoints/epoch_100.pth \
+    -i input.jpg -o detections.png --json-output detections.json \
+    --data-root data/kaggle/coco/coco2017 --conf-threshold 0.5
+```
+
+These tools also accept MixPL/Semi-DETR checkpoints (automatically selecting the
+EMA teacher after burn-in) and frozen-DINO checkpoints. Frozen-DINO needs its
+original backbone; `--backbone-checkpoint` overrides the saved location.
+Old standalone checkpoints default to 640px with a warning; supply
+`--image-size` if they used a different resolution. Category names are optional
+for inference (`--data-root`); without them, numeric category IDs are displayed.
+Old checkpoints without a saved mapping assume sorted annotation category IDs.
+Inference uses original-image XYXY coordinates, confidence filtering and no NMS.
+COCO evaluation uses all predictions, independent of the visualization threshold.
+
+YOLO training validation still computes its COCO-style AP/AP50 for `v2` loss
+(not official COCO crowd/area evaluation); legacy loss does not report AP.
+Image inference remains available with the checkpoint's matching decoder:
+
+```bash
+python -m experiments.image_mae.yolo_inference --checkpoint yolo_checkpoints/epoch_100.pth \
+    -i input.jpg -o detections.png --image-size 640
+```
+
+Use `--loss-type v2` for metadata-free checkpoints trained with the v2 loss;
+otherwise such old checkpoints default to the legacy decoder with a warning.
+
 ### ONNX Encoder Exports
 
 Sonata reads its model, optimizer schedule, data, checkpoint, and export settings from

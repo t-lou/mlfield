@@ -27,6 +27,7 @@ from components.vit.detr import (
     _restore_training_state,
 )
 from components.vit.teacher_models import TeacherModel
+from experiments.detr.evaluation import EvaluationDetector, build_evaluator
 
 
 class FrozenDinoDetr(nn.Module):
@@ -88,6 +89,8 @@ def train(args: argparse.Namespace) -> None:  # noqa: C901
         raise ValueError("backbone-input-size must be positive")
     if not 0 < args.learning_rate < float("inf"):
         raise ValueError("learning-rate must be finite and positive")
+    if args.eval_map_every < 0:
+        raise ValueError("eval-map-every must be non-negative")
     torch.manual_seed(args.seed)
     device = get_device()
     amp_enabled = not args.disable_amp and device.type == "cuda"
@@ -114,6 +117,18 @@ def train(args: argparse.Namespace) -> None:  # noqa: C901
     train_loader, val_loader = _create_detection_loaders(
         args.data_root, args.batch_size, args.num_workers, args.seed, args.image_size
     )
+    evaluator = (
+        build_evaluator(
+            val_loader,
+            train_loader.dataset.category_ids,
+            args.num_classes,
+            args.image_size,
+            amp_enabled and amp_dtype == torch.bfloat16,
+        )
+        if args.eval_map_every
+        else None
+    )
+    eval_model = EvaluationDetector(model)
     optimizer = torch.optim.SGD(model.parameters(), lr=args.learning_rate, momentum=0.937, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.start_epoch + args.epochs)
     save_dir = Path(args.save_dir)
@@ -169,13 +184,21 @@ def train(args: argparse.Namespace) -> None:  # noqa: C901
         val_loss, foreground_rate, _, _ = _evaluate_validation_proxy(
             model, val_loader, criterion, device, 0.0, args.image_size, amp_enabled, amp_dtype
         )
+        metrics = None
+        if evaluator is not None and (
+            (epoch + 1) % args.eval_map_every == 0 or epoch + 1 == args.start_epoch + args.epochs
+        ):
+            eval_model.eval()
+            metrics = evaluator(eval_model)
+        ap_text = f" | AP50={metrics['map50']:.4f} AP={metrics['map']:.4f}" if metrics is not None else ""
         logger.info(
-            "Epoch %d/%d | train_loss=%.4f | val_loss=%.4f | val_foreground_rate_proxy=%.4f",
+            "Epoch %d/%d | train_loss=%.4f | val_loss=%.4f | val_foreground_rate_proxy=%.4f%s",
             epoch + 1,
             args.start_epoch + args.epochs,
             train_loss,
             val_loss,
             foreground_rate,
+            ap_text,
         )
         path = save_dir / f"epoch_{epoch + 1:03d}.pth"
         temporary = path.with_name(path.name + ".tmp")
@@ -189,6 +212,13 @@ def train(args: argparse.Namespace) -> None:  # noqa: C901
                 "frozen_dino_settings": settings,
                 "train_loss": train_loss,
                 "val_loss": val_loss,
+                "coco_metrics": metrics,
+                "val_ap": metrics["map"] if metrics is not None else None,
+                "val_ap50": metrics["map50"] if metrics is not None else None,
+                "detector_config": {
+                    "image_size": args.image_size,
+                    "category_ids": train_loader.dataset.category_ids,
+                },
             },
             temporary,
         )
@@ -214,6 +244,7 @@ def main() -> None:
     parser.add_argument("--num-workers", type=int)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--disable-amp", action="store_true")
+    parser.add_argument("--eval-map-every", type=int, default=1, help="Evaluate COCO AP every N epochs; 0 disables")
     parser.add_argument("--gradient-checkpointing", action="store_true", help="Checkpoint trainable DETR layers only")
     train(parser.parse_args())
 

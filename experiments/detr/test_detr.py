@@ -176,18 +176,35 @@ def test_absolute_box_conversion_and_empty_annotations():
     assert _abs_xywh_to_norm_cxcywh(torch.empty(0), 640).shape == (0, 4)
 
 
+class _DetectionLoader(list):
+    dataset = SimpleNamespace(category_ids=list(range(80)), image_dir="/unused/val2017")
+    batch_size = 1
+    num_workers = 0
+    pin_memory = False
+    persistent_workers = False
+    prefetch_factor = None
+
+
 def test_baseline_training_saves_scheduler_and_resumes_without_teacher(tmp_path):
     images = torch.randn(1, 3, 32, 32)
     targets = [{"boxes": torch.tensor([[8.0, 8, 8, 8]]), "labels": torch.tensor([0])}]
-    loader = [(images, targets, [0])]
+    loader = _DetectionLoader([(images, targets, [0])])
     with (
         patch("experiments.detr.detr.get_device", return_value=torch.device("cpu")),
         patch("experiments.detr.detr._create_detection_loaders", return_value=(loader, loader)),
     ):
-        train(epochs=2, batch_size=1, image_size=32, save_dir=str(tmp_path), use_amp=False)
+        train(epochs=2, batch_size=1, image_size=32, save_dir=str(tmp_path), use_amp=False, eval_map_every=0)
         state = torch.load(tmp_path / "epoch_001.pth", weights_only=True)
         assert state["scheduler_state_dict"]["last_epoch"] == 1
-        train(epochs=1, start_epoch=1, batch_size=1, image_size=32, save_dir=str(tmp_path), use_amp=False)
+        train(
+            epochs=1,
+            start_epoch=1,
+            batch_size=1,
+            image_size=32,
+            save_dir=str(tmp_path),
+            use_amp=False,
+            eval_map_every=0,
+        )
     resumed = torch.load(tmp_path / "epoch_002.pth", weights_only=True)
     assert resumed["scheduler_state_dict"]["last_epoch"] == 2
     assert resumed["optimizer_state_dict"]["param_groups"][0]["lr"] == pytest.approx(0)
@@ -199,19 +216,12 @@ def test_improved_recipe_evaluates_map_and_checks_resume(tmp_path, with_teacher)
     images = torch.randn(1, 3, 32, 32)
     targets = [{"boxes": torch.tensor([[8.0, 8, 8, 8]]), "labels": torch.tensor([0])}]
 
-    class Loader(list):
-        dataset = SimpleNamespace(category_ids=list(range(80)))
-        num_workers = 0
-        pin_memory = False
-        persistent_workers = False
-        prefetch_factor = None
-
-    loader = Loader([(images, targets, [0])])
+    loader = _DetectionLoader([(images, targets, [0])])
     metrics = {"map": 0.25, "map50": 0.5, "map75": 0.1}
     teacher = _SpatialTeacher() if with_teacher else None
 
     def evaluate(net):
-        assert not net.training and not net.detr.training
+        assert not net.training and not net.model.training
         calls = teacher.calls if teacher is not None else None
         assert net(images).pred_boxes.shape == (1, 50, 4)
         if teacher is not None:
@@ -222,7 +232,7 @@ def test_improved_recipe_evaluates_map_and_checks_resume(tmp_path, with_teacher)
         patch("experiments.detr.detr.get_device", return_value=torch.device("cpu")),
         patch("experiments.detr.detr._create_detection_loaders", return_value=(loader, loader)),
         patch("experiments.detr.detr._load_teacher_model", return_value=teacher),
-        patch("experiments.semi_detr.evaluation.COCOEvaluator", return_value=evaluate),
+        patch("experiments.detr.evaluation.COCOEvaluator", return_value=evaluate) as evaluator_factory,
     ):
         train(
             epochs=2,
@@ -231,10 +241,12 @@ def test_improved_recipe_evaluates_map_and_checks_resume(tmp_path, with_teacher)
             save_dir=str(tmp_path),
             use_amp=False,
             recipe="improved",
-            eval_map_every=1,
         )
+        assert evaluator_factory.call_count == 1
         saved = torch.load(tmp_path / "epoch_001.pth", weights_only=True)
         assert saved["training_recipe"] == "improved" and saved["coco_metrics"] == metrics
+        assert saved["val_ap"] == 0.25 and saved["val_ap50"] == 0.5
+        assert saved["detector_config"]["image_size"] == 32
         assert "exp_avg_sq" in next(iter(saved["optimizer_state_dict"]["state"].values()))
         train(
             epochs=1,
@@ -399,7 +411,7 @@ def test_detr_with_inhouse_dino_checkpoint_and_teacher_free_validation(tmp_path)
 def test_teacher_training_saves_only_detector_weights_and_resumes(tmp_path):
     images = torch.randn(1, 3, 32, 32)
     targets = [{"boxes": torch.tensor([[8.0, 8, 8, 8]]), "labels": torch.tensor([0])}]
-    loader = [(images, targets, [0])]
+    loader = _DetectionLoader([(images, targets, [0])])
     with (
         patch("experiments.detr.detr.get_device", return_value=torch.device("cpu")),
         patch("experiments.detr.detr._create_detection_loaders", return_value=(loader, loader)),
@@ -413,6 +425,7 @@ def test_teacher_training_saves_only_detector_weights_and_resumes(tmp_path):
             use_amp=False,
             teacher_model_name="dino-v2",
             teacher_input_size=28,
+            eval_map_every=0,
         )
         state = torch.load(tmp_path / "epoch_001.pth", weights_only=True)
         assert "teacher_adapter.weight" in state["model_state_dict"]
@@ -427,6 +440,7 @@ def test_teacher_training_saves_only_detector_weights_and_resumes(tmp_path):
             use_amp=False,
             teacher_model_name="dino-v2",
             teacher_input_size=28,
+            eval_map_every=0,
         )
 
 
@@ -471,7 +485,7 @@ def test_frozen_dino_replaces_backbone_and_trains_only_detector(checkpointing):
 def test_frozen_dino_script_saves_and_resumes_detector_without_refactoring(tmp_path, monkeypatch):
     images = torch.randn(1, 3, 32, 32)
     targets = [{"boxes": torch.tensor([[8.0, 8, 8, 8]]), "labels": torch.tensor([0])}]
-    loader = [(images, targets, [0])]
+    loader = _DetectionLoader([(images, targets, [0])])
     common = [
         "detr_dino",
         "--save-dir",
@@ -488,6 +502,10 @@ def test_frozen_dino_script_saves_and_resumes_detector_without_refactoring(tmp_p
         patch("experiments.detr.detr_dino.get_device", return_value=torch.device("cpu")),
         patch("experiments.detr.detr_dino._create_detection_loaders", return_value=(loader, loader)),
         patch("experiments.detr.detr_dino._load_teacher_model", side_effect=lambda *args, **kwargs: _SpatialTeacher()),
+        patch(
+            "experiments.detr.evaluation.COCOEvaluator",
+            return_value=lambda model: {"map": 0.2, "map50": 0.4, "map75": 0.1},
+        ),
     ):
         monkeypatch.setattr("sys.argv", common + ["--epochs", "2"])
         frozen_dino_main()
@@ -495,6 +513,7 @@ def test_frozen_dino_script_saves_and_resumes_detector_without_refactoring(tmp_p
         assert "input_projection.weight" in saved["model_state_dict"]
         assert not any(key.startswith("backbone.") for key in saved["model_state_dict"])
         assert saved["frozen_dino_settings"]["backbone"] == "dino-v2"
+        assert saved["val_ap"] == 0.2 and saved["val_ap50"] == 0.4
         monkeypatch.setattr("sys.argv", common + ["--epochs", "1", "--start-epoch", "1"])
         frozen_dino_main()
         monkeypatch.setattr("sys.argv", common + ["--epochs", "1", "--start-epoch", "1", "--backbone", "dino-v1"])
@@ -503,3 +522,174 @@ def test_frozen_dino_script_saves_and_resumes_detector_without_refactoring(tmp_p
     resumed = torch.load(tmp_path / "epoch_002.pth", weights_only=True)
     assert resumed["scheduler_state_dict"]["last_epoch"] == 2
     assert not list(tmp_path.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("with_teacher", [False, True])
+def test_inference_loads_legacy_detector_without_distillation_teacher(tmp_path, with_teacher):
+    from experiments.detr.evaluation import load_model
+
+    model = SharedDeTr(num_classes=2, teacher_model=_SpatialTeacher() if with_teacher else None).eval()
+    path = tmp_path / "detector.pth"
+    torch.save({"model_state_dict": model.state_dict()}, path)
+    loaded, image_size, _ = load_model(path, image_size=32)
+    images = torch.randn(1, 3, 32, 32)
+    with torch.inference_mode():
+        expected, _ = model(images, with_teacher=False)
+        actual = loaded(images)
+    torch.testing.assert_close(actual.pred_logits, expected["pred_logits"])
+    torch.testing.assert_close(actual.pred_boxes, expected["pred_boxes"])
+    assert image_size == 32
+    state = model.state_dict()
+    del state["head.class_head.bias"]
+    torch.save({"model_state_dict": state}, path)
+    with pytest.raises(RuntimeError, match="Missing key"):
+        load_model(path, image_size=32)
+
+
+def test_frozen_dino_inference_reconstructs_required_backbone(tmp_path):
+    from experiments.detr.evaluation import load_model
+
+    backbone = _SpatialTeacher()
+    model = FrozenDinoDetr(backbone, num_classes=2).eval()
+    path = tmp_path / "frozen.pth"
+    torch.save(
+        {
+            "model_state_dict": model.state_dict(),
+            "frozen_dino_settings": {
+                "backbone": "dino",
+                "backbone_checkpoint": "old.pth",
+                "backbone_variant": "auto",
+                "backbone_input_size": 48,
+                "backbone_input_norm": "none",
+                "variant": "s",
+                "num_classes": 2,
+                "image_size": 32,
+            },
+        },
+        path,
+    )
+    with patch("components.vit.detr._load_teacher_model", return_value=backbone) as load_backbone:
+        loaded, size, _ = load_model(path, backbone_checkpoint="relocated.pth")
+    assert load_backbone.call_args.args[1] == "relocated.pth" and size == 32
+    images = torch.randn(1, 3, 32, 32)
+    with torch.inference_mode():
+        expected, _ = model(images)
+        actual = loaded(images)
+    assert backbone.calls == 2
+    torch.testing.assert_close(actual.pred_boxes, expected["pred_boxes"])
+
+
+@pytest.mark.parametrize("teacher_ready", [False, True])
+def test_inference_selects_same_mixpl_role_as_training(tmp_path, teacher_ready):
+    from experiments.detr.evaluation import load_model
+
+    model = SharedDeTr(num_classes=2)
+    student_state = model.state_dict()
+    teacher_state = {**student_state, "head.class_head.bias": student_state["head.class_head.bias"] + 2}
+    path = tmp_path / "mixpl.pt"
+    torch.save(
+        {
+            "teacher_ready": teacher_ready,
+            "it": 123,
+            "model": {
+                **{f"student.detr.{key}": value for key, value in student_state.items()},
+                **{f"teacher.detr.{key}": value for key, value in teacher_state.items()},
+            },
+        },
+        path,
+    )
+    (tmp_path / "config.yaml").write_text(json.dumps({"image_size": 32}))
+    loaded, image_size, _ = load_model(path)
+    expected_state = teacher_state if teacher_ready else student_state
+    torch.testing.assert_close(loaded.detr.head.class_head.bias, expected_state["head.class_head.bias"])
+    assert image_size == 32
+
+
+def test_checkpoint_evaluation_and_inference_cli_with_sparse_categories(tmp_path, monkeypatch):
+    from experiments.detr.detr_eval import evaluate
+    from experiments.detr.detr_eval import main as eval_main
+    from experiments.detr.detr_inference import DETRInference
+    from experiments.detr.detr_inference import main as inference_main
+
+    (tmp_path / "annotations").mkdir()
+    (tmp_path / "val2017").mkdir()
+    image_path = tmp_path / "val2017" / "1.png"
+    Image.new("RGB", (200, 100), color=(60, 120, 180)).save(image_path)
+    annotation = {
+        "info": {},
+        "images": [{"id": 1, "file_name": "1.png", "width": 200, "height": 100}],
+        "categories": [{"id": 17, "name": "animal"}, {"id": 3, "name": "object"}],
+        "annotations": [
+            {"id": 1, "image_id": 1, "category_id": 17, "bbox": [50, 25, 100, 50], "area": 5000, "iscrowd": 0}
+        ],
+    }
+    annotations = tmp_path / "annotations" / "instances_val2017.json"
+    annotations.write_text(json.dumps(annotation))
+    model = SharedDeTr(num_classes=2)
+    with torch.no_grad():
+        for parameter in model.head.parameters():
+            parameter.zero_()
+        model.head.class_head.bias.copy_(torch.tensor([-10.0, 10.0, -10.0]))
+    path = tmp_path / "detector.pth"
+    torch.save(
+        {
+            "model_state_dict": model.state_dict(),
+            "detector_config": {"image_size": 32, "category_ids": [3, 17]},
+        },
+        path,
+    )
+    output = tmp_path / "metrics.json"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "detr_eval",
+            "--checkpoint",
+            str(path),
+            "--data-root",
+            str(tmp_path),
+            "--device",
+            "cpu",
+            "--num-workers",
+            "0",
+            "--output",
+            str(output),
+        ],
+    )
+    eval_main()
+    metrics = json.loads(output.read_text())
+    assert metrics == pytest.approx({"map": 1.0, "map50": 1.0, "map75": 1.0})
+    engine = DETRInference(path, device="cpu", data_root=tmp_path)
+    detections = engine.infer(image_path)
+    assert len(detections) == 50
+    assert detections[0]["bbox"] == pytest.approx([50, 25, 150, 75])
+    assert detections[0]["category_id"] == 17 and detections[0]["class_name"] == "animal"
+    engine.conf_threshold = 1
+    assert engine.infer(image_path) == []
+    drawn = tmp_path / "out" / "detections.png"
+    json_output = tmp_path / "out" / "detections.json"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "detr_inference",
+            "--checkpoint",
+            str(path),
+            "-i",
+            str(image_path),
+            "-o",
+            str(drawn),
+            "--device",
+            "cpu",
+            "--data-root",
+            str(tmp_path),
+            "--json-output",
+            str(json_output),
+        ],
+    )
+    inference_main()
+    with Image.open(drawn) as image:
+        assert image.size == (200, 100)
+    assert json.loads(json_output.read_text()) == detections
+    annotation["categories"][0]["id"] = 18
+    annotations.write_text(json.dumps(annotation))
+    with pytest.raises(ValueError, match="category IDs"):
+        evaluate(path, tmp_path, num_workers=0, device="cpu")
