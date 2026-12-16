@@ -25,6 +25,16 @@ class Trainer:
     def __init__(self, cfg: ITrackerExperimentConfig, resume: str | None = None):
         self.cfg = cfg
         t = cfg.train
+        # validate before the (slow) dataset indexing
+        if t.batch_size <= 0 or t.max_steps <= 0 or min(t.log_every, t.val_every, t.save_every) <= 0:
+            raise ValueError("batch_size, max_steps, log_every, val_every and save_every must be positive")
+        if t.best_metric not in ("loss", "error_cm"):
+            raise ValueError(f"Unknown best_metric {t.best_metric!r}; expected 'loss' or 'error_cm'")
+        if t.lr_drop_step >= t.max_steps:
+            logger.warning(
+                f"train.lr_drop_step={t.lr_drop_step} >= train.max_steps={t.max_steps}: the LR drop never happens "
+                "(the paper drops after half of the steps; set both when shortening a run)"
+            )
         seed_everything(t.seed, t.deterministic)
         self.device = torch.device(t.device)
         self.amp = resolve_amp(self.device, t.amp)
@@ -35,10 +45,6 @@ class Trainer:
             raise FileExistsError(f"{self.output_dir} already has last.pt: use --resume or a new train.output_dir")
 
         self.train_set, val_set = build_datasets(cfg.data)
-        if t.batch_size <= 0 or t.max_steps <= 0 or min(t.log_every, t.val_every, t.save_every) <= 0:
-            raise ValueError("batch_size, max_steps, log_every, val_every and save_every must be positive")
-        if t.best_metric not in ("loss", "error_cm"):
-            raise ValueError(f"Unknown best_metric {t.best_metric!r}; expected 'loss' or 'error_cm'")
         self.val_loader = build_val_loader(val_set, t.batch_size, t.num_workers)
 
         self.model = build_model(cfg).to(self.device)

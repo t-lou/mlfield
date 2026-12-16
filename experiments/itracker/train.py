@@ -6,10 +6,9 @@ from pathlib import Path
 
 import yaml
 from components.utils.checkpoint_io import load_checkpoint
-from components.utils.config import load_yaml
 from components.utils.logger import configure_logger, logger
 
-from .config import ITrackerExperimentConfig, config_from_dict, parse_overrides
+from .config import config_from_dict, load_experiment_config, parse_overrides
 from .trainer import Trainer
 
 DEFAULT_CONFIG = Path("experiments/itracker/default_itracker.yaml")
@@ -46,7 +45,7 @@ def main():
     if args.resume:
         cfg = config_from_dict(load_checkpoint(args.resume)["config"])
     else:
-        cfg = load_yaml(args.path_config, ITrackerExperimentConfig)
+        cfg = load_experiment_config(args.path_config)
     if args.gazecapture or args.mpiigaze:
         cfg.data.train_sources = sources_from_args(args, "train", "train")
         cfg.data.val_sources = sources_from_args(args, "val", "test")

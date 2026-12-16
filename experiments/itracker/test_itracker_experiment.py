@@ -12,6 +12,7 @@ from .checkpoint import load_model
 from .config import config_from_dict, load_config, save_config
 from .data import build_concat, build_val_loader
 from .engine import evaluate
+from .evaluate import inherit_dataset_options
 from .trainer import Trainer
 
 SIZE = 64
@@ -157,3 +158,35 @@ def test_cli_train_and_evaluate(gazecapture_root, tmp_path):
     )
     report = json.loads((tmp_path / "eval" / "report.json").read_text())
     assert report["samples"] == 6 and report["metrics"]["error_cm"] > 0
+
+
+def test_numbers_in_scientific_notation_are_numbers(tmp_path):
+    # PyYAML reads 1e-3 (no dot) as a string; that used to reach SGD as lr="1e-3"
+    cfg = load_config(
+        overrides=["train.lr=1e-4", "train.weight_decay=5e-4", "train.max_steps=1e5", "train.num_workers=null"]
+    )
+    assert cfg.train.lr == 1e-4 and cfg.train.weight_decay == 5e-4
+    assert cfg.train.max_steps == 100_000 and isinstance(cfg.train.max_steps, int)
+    assert isinstance(cfg.train.num_workers, int)  # null = automatic, not the string "null"
+    path = tmp_path / "cfg.yaml"
+    path.write_text("train:\n  lr: 1e-3\n  momentum: 0.9\n  max_steps: 5\n  val_every: 5\nmodel:\n  dropout: 1e-1\n")
+    cfg = load_config(path)
+    assert cfg.train.lr == 1e-3 and isinstance(cfg.train.lr, float) and cfg.model.dropout == 0.1
+    with pytest.raises(ValueError, match="expects a number"):
+        load_config(overrides=["train.lr=fast"])
+    with pytest.raises(ValueError, match="section.key=value"):
+        load_config(overrides=["train.lr"])
+
+
+def test_evaluate_reuses_training_dataset_options():
+    cfg = load_config(
+        overrides=[
+            "data.train_sources=[{name: gazecapture, root: /train, split: train, eye_scale: 1.2}]",
+            "data.val_sources=[{name: gazecapture, root: /train, split: val, eye_scale: 1.2, face_scale: 1.1}]",
+        ]
+    )
+    cli = [{"name": "gazecapture", "root": "/other", "split": "test"}]
+    (source,) = inherit_dataset_options(cli, cfg)
+    assert source == {"eye_scale": 1.2, "name": "gazecapture", "root": "/other", "split": "test"}  # train wins
+    cli = [{"name": "mpiigaze", "root": "/m", "split": "test", "held_out": ["p00"]}]
+    assert inherit_dataset_options(cli, cfg) == cli  # nothing trained on that dataset: unchanged

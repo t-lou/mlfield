@@ -19,8 +19,10 @@ MPIIGaze has no face box and the standard release no mouth landmarks, so the iTr
   plane relative to the camera, see ``camera_target_to_screen_cm``.
 
 The 24 landmark values are 12 ``(x, y)`` pairs, six for each eye. The 3D target is in millimetres.
-Images and annotation rows are paired through sorted file names. A day whose
-image count differs from its row count is skipped with a warning. The "Normalized" 36x60 eye patches
+Images and annotation rows are paired through file names sorted by their number. A day whose
+image count differs from its row count is skipped with a warning, and so is a day whose landmarks lie outside
+the images (the release page calls the images "cropped" but gives the landmarks in "whole image" coordinates;
+cropping with such landmarks would silently produce black patches). The "Normalized" 36x60 eye patches
 contain no face and no frame, so they cannot provide the full iTracker input and are not supported.
 """
 
@@ -30,6 +32,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 from components.dataset.gaze_dataset import GazeDataset, GazeIndex, SampleFormat, file_name_array, scale_boxes
 from components.dataset.image_only_dataset import DEFAULT_PREFETCH_THREAD
 from components.utils.logger import logger
@@ -88,6 +91,28 @@ def face_boxes_from_eyes(
     return boxes, distance > 1.0
 
 
+def _image_order(name: str) -> tuple[int, str]:
+    """Sort key: numeric file names by number (``2.jpg`` < ``10.jpg``), others after them by name."""
+    stem = Path(name).stem
+    return (int(stem), name) if stem.isdigit() else (2**62, name)
+
+
+def landmarks_fit_images(day_dir: Path, names: list[str], landmarks: np.ndarray, valid: np.ndarray) -> bool:
+    """True if the eye landmarks lie inside the image for most of up to three sampled valid images.
+
+    Only image headers are read. Small tolerance: landmark detectors may land a pixel outside the frame.
+    """
+    rows = np.flatnonzero(valid)
+    picks = sorted({int(rows[0]), int(rows[len(rows) // 2]), int(rows[-1])})
+    fits = 0
+    for i in picks:
+        with Image.open(day_dir / names[i]) as image:
+            width, height = image.size
+        x, y = landmarks[i, :, 0], landmarks[i, :, 1]
+        fits += bool(x.min() >= -2 and y.min() >= -2 and x.max() <= width + 2 and y.max() <= height + 2)
+    return fits * 2 > len(picks)
+
+
 def _read_annotation(path: Path) -> np.ndarray:
     return np.loadtxt(io.StringIO(path.read_text().replace(",", " ")), ndmin=2)
 
@@ -101,7 +126,7 @@ def index_day(
     unit_to_cm: float,
     project: str,
 ) -> GazeIndex | None:
-    images = sorted(p.name for p in day_dir.glob("*.jpg"))
+    images = sorted((p.name for p in day_dir.glob("*.jpg")), key=_image_order)
     try:
         annotation = _read_annotation(day_dir / "annotation.txt")
     except (OSError, ValueError) as error:
@@ -118,6 +143,9 @@ def index_day(
     face, apart = face_boxes_from_eyes(image_left, image_right, face_scale, face_center_offset)
     valid &= apart & np.isfinite(annotation[:, SCREEN_TARGET.start : GAZE_TARGET_3D.stop]).all(1)
     if not valid.any():
+        return None
+    if not landmarks_fit_images(day_dir, images, landmarks, valid):
+        logger.warning(f"Skipping MPIIGaze {subject}/{day_dir.name}: eye landmarks lie outside the images")
         return None
 
     n = len(images)
@@ -188,6 +216,8 @@ class MPIIGazeDataset(GazeDataset):
         _validate_geometry(eye_scale, face_scale, face_center_offset, target_unit_to_cm, project)
         original = _original_dir(Path(root))
         subjects = sorted(c.name for c in original.iterdir() if c.is_dir() and _SUBJECT.fullmatch(c.name))
+        if isinstance(held_out, str):  # a bare "p00" in a YAML file would otherwise become a set of characters
+            held_out = [held_out]
         held = set(held_out or ())
         unknown = held - set(subjects)
         if unknown:

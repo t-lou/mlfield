@@ -49,6 +49,8 @@ def build_concat(sources: list[dict], cfg: DataConfig) -> torch.utils.data.Datas
 def build_datasets(cfg: DataConfig) -> tuple[torch.utils.data.Dataset, torch.utils.data.Dataset]:
     if cfg.max_train_samples < 0 or cfg.max_val_samples < 0:
         raise ValueError("max_train_samples and max_val_samples must be non-negative")
+    if cfg.prefetch_threads < 1:
+        raise ValueError("data.prefetch_threads must be at least 1")
     train_set = build_concat(cfg.train_sources, cfg)
     val_set = build_concat(cfg.val_sources, cfg)
     if cfg.max_train_samples and len(train_set) > cfg.max_train_samples:

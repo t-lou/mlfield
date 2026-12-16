@@ -52,6 +52,9 @@ need not improve when overfitting. Training and validation fail early if any con
   coordinates using `hypot(y, z)` and is only an approximation: it does not use monitor calibration and is not
   guaranteed to match GazeCapture's screen-coordinate convention. Its cm error is not the standard MPIIGaze
   angular metric. Do not mix datasets or compare reported errors as equivalent without validating calibration.
+- `evaluate` reuses the preprocessing options (`eye_scale`, `face_scale`, ...) of the checkpoint's training sources.
+- MPIIGaze days whose eye landmarks lie outside the images are skipped with a warning (the release page calls the
+  images "cropped" but gives landmarks in "whole image" coordinates; unchecked on the real data).
 - Real GazeCapture / MPIIGaze files have not been tried; pairing MPIIGaze annotations with sorted image
   filenames and the approximate target conversion need verification on a real release.
 

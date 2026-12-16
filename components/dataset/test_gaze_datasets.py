@@ -17,7 +17,12 @@ from components.dataset.gaze_dataset import (
     scale_boxes,
 )
 from components.dataset.gazecapture_dataset import GazeCaptureDataset
-from components.dataset.mpiigaze_dataset import MPIIGazeDataset, camera_target_to_screen_cm, eye_boxes_from_landmarks
+from components.dataset.mpiigaze_dataset import (
+    MPIIGazeDataset,
+    _image_order,
+    camera_target_to_screen_cm,
+    eye_boxes_from_landmarks,
+)
 from components.gaze.itracker import ITracker, euclidean_loss
 from components.gaze.itracker_config import ITrackerConfig
 from PIL import Image
@@ -256,6 +261,26 @@ def test_mpiigaze_skips_mismatching_day(tmp_path):
     make_mpiigaze(root, {"p00/day01": 3, "p00/day02": 2})
     (root / "Data" / "Original" / "p00" / "day02" / "0002.jpg").unlink()  # 1 image, 2 annotation rows
     assert len(MPIIGazeDataset(str(root))) == 3
+
+
+def test_mpiigaze_image_order_is_numeric():
+    names = ["10.jpg", "2.jpg", "0001.jpg", "b.jpg"]
+    assert sorted(names, key=_image_order) == ["0001.jpg", "2.jpg", "10.jpg", "b.jpg"]
+
+
+def test_mpiigaze_skips_day_with_landmarks_outside_images(tmp_path):
+    root = tmp_path / "MPIIGaze"
+    make_mpiigaze(root, {"p00/day01": 3, "p00/day02": 2})
+    for path in (root / "Data" / "Original" / "p00" / "day02").glob("*.jpg"):
+        Image.new("RGB", (30, 20)).save(path)  # crops: the landmarks (x ~ 50..80) do not fit
+    ds = MPIIGazeDataset(str(root))
+    assert len(ds) == 3 and set(ds.index.file_names.tolist()) == {b"0001.jpg", b"0002.jpg", b"0003.jpg"}
+    assert ds.index.sources == [str(root / "Data" / "Original" / "p00" / "day01")]
+
+
+def test_mpiigaze_held_out_may_be_a_single_name(mpiigaze_root):
+    ds = MPIIGazeDataset(str(mpiigaze_root), "test", held_out="p01")
+    assert ds.index.subjects == ["p01"] and len(ds) == 5
 
 
 # --------------------------------------------------------------------------------------------------
