@@ -14,6 +14,6 @@ class ITrackerConfig:
     fc_grid: tuple[int, int] = (256, 128)
     fc_joint: int = 128
     out_dim: int = 2  # gaze x, y in cm relative to the camera
-    # Not given in the paper text (it only says "similar to AlexNet"): strides, pooling, LRN, dropout.
+    # The released PyTorch implementation uses LRN and no dropout.
     use_lrn: bool = True
     dropout: float = 0.0

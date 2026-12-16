@@ -20,6 +20,12 @@ class KeyedDataset(torch.utils.data.Dataset):
     def __getitem__(self, key):
         return self.base[key[1] if isinstance(key, tuple) else key]
 
+    def __getitems__(self, keys):
+        indices = [key[1] if isinstance(key, tuple) else key for key in keys]
+        if hasattr(self.base, "__getitems__"):
+            return self.base.__getitems__(indices)
+        return [self.base[index] for index in indices]
+
 
 def build_source(source: dict, cfg: DataConfig) -> GazeDataset:
     kwargs = dict(source)
@@ -34,12 +40,19 @@ def build_concat(sources: list[dict], cfg: DataConfig) -> torch.utils.data.Datas
     if not sources:
         raise ValueError("No data sources configured (data.train_sources / data.val_sources)")
     datasets = [build_source(source, cfg) for source in sources]
+    for source, dataset in zip(sources, datasets):
+        if not len(dataset):
+            raise ValueError(f"Data source contains no usable gaze samples: {source}")
     return datasets[0] if len(datasets) == 1 else torch.utils.data.ConcatDataset(datasets)
 
 
 def build_datasets(cfg: DataConfig) -> tuple[torch.utils.data.Dataset, torch.utils.data.Dataset]:
+    if cfg.max_train_samples < 0 or cfg.max_val_samples < 0:
+        raise ValueError("max_train_samples and max_val_samples must be non-negative")
     train_set = build_concat(cfg.train_sources, cfg)
     val_set = build_concat(cfg.val_sources, cfg)
+    if cfg.max_train_samples and len(train_set) > cfg.max_train_samples:
+        train_set = torch.utils.data.Subset(train_set, range(cfg.max_train_samples))
     if cfg.max_val_samples and len(val_set) > cfg.max_val_samples:
         # fixed, evenly spread subset so that validation numbers are comparable between steps
         step = len(val_set) / cfg.max_val_samples

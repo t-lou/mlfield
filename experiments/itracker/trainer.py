@@ -12,7 +12,7 @@ from components.dataset.gaze_dataset import gaze_collate
 from components.gaze.itracker import euclidean_loss, mean_error_cm
 from components.utils.checkpoint_io import load_checkpoint, save_checkpoint
 from components.utils.logger import logger
-from components.utils.train_utils import autocast, get_device, resolve_amp, seed_everything
+from components.utils.train_utils import autocast, resolve_amp, seed_everything
 from torch.utils.data import DataLoader
 
 from .config import ITrackerExperimentConfig
@@ -26,7 +26,7 @@ class Trainer:
         self.cfg = cfg
         t = cfg.train
         seed_everything(t.seed, t.deterministic)
-        self.device = get_device()
+        self.device = torch.device(t.device)
         self.amp = resolve_amp(self.device, t.amp)
 
         self.output_dir = Path(t.output_dir)
@@ -35,6 +35,10 @@ class Trainer:
             raise FileExistsError(f"{self.output_dir} already has last.pt: use --resume or a new train.output_dir")
 
         self.train_set, val_set = build_datasets(cfg.data)
+        if t.batch_size <= 0 or t.max_steps <= 0 or min(t.log_every, t.val_every, t.save_every) <= 0:
+            raise ValueError("batch_size, max_steps, log_every, val_every and save_every must be positive")
+        if t.best_metric not in ("loss", "error_cm"):
+            raise ValueError(f"Unknown best_metric {t.best_metric!r}; expected 'loss' or 'error_cm'")
         self.val_loader = build_val_loader(val_set, t.batch_size, t.num_workers)
 
         self.model = build_model(cfg).to(self.device)
@@ -115,7 +119,7 @@ class Trainer:
             with autocast(self.device, self.amp):
                 pred = self.forward_model(batch["face"], batch["left_eye"], batch["right_eye"], batch["face_grid"])
             loss = euclidean_loss(pred.float(), batch["gaze"])
-            if not torch.isfinite(loss) and self.amp != "fp16":
+            if not torch.isfinite(loss):
                 raise FloatingPointError(f"Non-finite loss at step {self.step}")
 
             self.optimizer.zero_grad(set_to_none=True)

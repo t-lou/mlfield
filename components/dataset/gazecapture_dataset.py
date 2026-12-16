@@ -67,22 +67,43 @@ def index_subject(
     screen_path = subject_dir / "screen.json"
     screen = _read_json(screen_path) if screen_path.exists() else None
 
-    n = min(len(frames), len(face["X"]), len(left["X"]), len(right["X"]), len(grid["X"]), len(dots["XCam"]))
+    n = len(frames)
+    fields = {
+        **{
+            f"{name}.{key}": values[key]
+            for name, values in (("face", face), ("left", left), ("right", right), ("grid", grid))
+            for key in ("X", "Y", "W", "H", "IsValid")
+        },
+        "dots.XCam": dots["XCam"],
+        "dots.YCam": dots["YCam"],
+    }
+    if "DotNum" in dots:
+        fields["dots.DotNum"] = dots["DotNum"]
+    if screen:
+        fields["screen.Orientation"] = screen["Orientation"]
+    mismatch = [f"{name}={len(values)}" for name, values in fields.items() if len(values) != n]
+    if mismatch:
+        raise ValueError(f"{subject_dir}: expected {n} entries per field, got {', '.join(mismatch)}")
     face_box, grid_box = _box(face, n), _box(grid, n)
     left_box, right_box = _box(left, n), _box(right, n)
     left_box[:, :2] += face_box[:, :2]  # eye boxes are relative to the face box
     right_box[:, :2] += face_box[:, :2]
     grid_box[:, :2] -= 1  # 1-indexed in the files
 
-    keep = np.ones(n, dtype=bool)
+    gaze = np.stack([np.asarray(dots["XCam"][:n]), np.asarray(dots["YCam"][:n])], axis=1).astype(np.float32)
+    keep = np.isfinite(gaze).all(1)
+    for box in (face_box, left_box, right_box):
+        keep &= np.isfinite(box).all(1) & (box[:, 2:] > 0).all(1)
     if only_valid:
-        keep = _valid(face, n) & _valid(left, n) & _valid(right, n) & _valid(grid, n)
-        keep &= (face_box[:, 2:] > 0).all(1) & (left_box[:, 2:] > 0).all(1) & (right_box[:, 2:] > 0).all(1)
+        keep &= _valid(face, n) & _valid(left, n) & _valid(right, n) & _valid(grid, n)
+    grid_usable = np.isfinite(grid_box).all(1) & (grid_box[:, 2:] > 0).all(1)
+    grid_box[~grid_usable] = -1
     if not keep.any():
         return None
 
     orientation = np.asarray(screen["Orientation"][:n], dtype=np.int8) if screen else np.zeros(n, np.int8)
-    gaze = np.stack([np.asarray(dots["XCam"][:n]), np.asarray(dots["YCam"][:n])], axis=1).astype(np.float32)
+    if face_scale != 1.0:
+        grid_box[:] = -1  # the released grid describes the unscaled face box
     index = GazeIndex(
         sources=[str(subject_dir / "frames")],
         subjects=[subject_dir.name],
@@ -135,7 +156,8 @@ class GazeCaptureDataset(GazeDataset):
                 try:
                     if _read_json(subject_dir / "info.json").get("Dataset") != split:
                         continue
-                except (OSError, json.JSONDecodeError):
+                except (OSError, json.JSONDecodeError) as error:
+                    logger.warning(f"Skipping GazeCapture subject {subject_dir.name}: {error}")
                     continue
             part = index_subject(subject_dir, only_valid, eye_scale, face_scale, square_eyes)
             if part is not None:

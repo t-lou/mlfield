@@ -19,6 +19,7 @@ def _inputs(batch: int, size: int, grid: int = 25, dtype=torch.float32):
 def test_paper_geometry():
     assert feature_map_size(224) == 12  # 12x12x64 feature map per image stream
     model = ITracker()
+    assert model.eye_stream.net[4].groups == model.face_stream.net[4].groups == 2
     assert model.eye_fc[1].in_features == 2 * 64 * 12 * 12
     assert model.face_fc[1].in_features == 64 * 12 * 12
     assert model.grid_fc[1].in_features == 25 * 25

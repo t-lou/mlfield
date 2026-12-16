@@ -17,7 +17,7 @@ from components.dataset.gaze_dataset import (
     scale_boxes,
 )
 from components.dataset.gazecapture_dataset import GazeCaptureDataset
-from components.dataset.mpiigaze_dataset import MPIIGazeDataset, camera_target_to_screen_cm
+from components.dataset.mpiigaze_dataset import MPIIGazeDataset, camera_target_to_screen_cm, eye_boxes_from_landmarks
 from components.gaze.itracker import ITracker, euclidean_loss
 from components.gaze.itracker_config import ITrackerConfig
 from PIL import Image
@@ -138,6 +138,15 @@ def test_mpii_unfold_target():
     np.testing.assert_allclose(camera_target_to_screen_cm(np.array([MPII_TARGET_MM]), project="xy"), [[6.0, -3.0]])
 
 
+def test_mpii_eye_landmarks_keep_their_annotated_groups():
+    right = np.array([[0, 0], [1, 1], [2, 0], [8, 1], [9, 0], [10, 1]])
+    left = right + [5, 2]
+    a, b, valid = eye_boxes_from_landmarks(np.array([np.concatenate([right, left])]))
+    np.testing.assert_array_equal(a[0], [0, 0, 10, 1])
+    np.testing.assert_array_equal(b[0], [5, 2, 10, 1])
+    assert valid[0]
+
+
 # --------------------------------------------------------------------------------------------------
 # GazeCapture
 # --------------------------------------------------------------------------------------------------
@@ -178,6 +187,24 @@ def test_gazecapture_sample(gazecapture_root):
         "orientation": 1,
         "dot_num": 2,
     }
+
+
+def test_gazecapture_grid_follows_scaled_face_and_custom_grid(gazecapture_root):
+    ds = GazeCaptureDataset(str(gazecapture_root), "val", SampleFormat(image_size=SIZE), face_scale=1.5)
+    expected = face_grid_from_box(ds.index.face_box[0], W, H, 25)
+    np.testing.assert_array_equal(ds[0]["face_grid"].numpy(), expected)
+    ds = GazeCaptureDataset(str(gazecapture_root), "val", SampleFormat(image_size=SIZE, grid_size=10))
+    expected = face_grid_from_box(ds.index.face_box[0], W, H, 10)
+    np.testing.assert_array_equal(ds[0]["face_grid"].numpy(), expected)
+
+
+def test_gazecapture_rejects_misaligned_annotations(gazecapture_root):
+    path = gazecapture_root / "00003" / "dotInfo.json"
+    data = json.loads(path.read_text())
+    data["YCam"].pop()
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="dots.YCam"):
+        GazeCaptureDataset(str(gazecapture_root), "val")
 
 
 def test_float_format_is_normalized(gazecapture_root):

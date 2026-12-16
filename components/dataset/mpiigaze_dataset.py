@@ -18,9 +18,8 @@ MPIIGaze has no face box and the standard release no mouth landmarks, so the iTr
 * Target: the 3D gaze target (assumed mm, camera x right / y down / z forward) converted to cm in the screen
   plane relative to the camera, see ``camera_target_to_screen_cm``.
 
-Assumptions that could not be checked against the real files (all isolated in this module): that the 24
-landmark values are 12 ``(x, y)`` pairs, that the two eyes are separated horizontally, that the 3D target
-is in millimetres, and that images and annotation rows pair up through sorted file names. A day whose
+The 24 landmark values are 12 ``(x, y)`` pairs, six for each eye. The 3D target is in millimetres.
+Images and annotation rows are paired through sorted file names. A day whose
 image count differs from its row count is skipped with a warning. The "Normalized" 36x60 eye patches
 contain no face and no frame, so they cannot provide the full iTracker input and are not supported.
 """
@@ -59,22 +58,19 @@ def camera_target_to_screen_cm(target: np.ndarray, unit_to_cm: float = 0.1, proj
 
 
 def eye_boxes_from_landmarks(landmarks: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Split ``(N, K, 2)`` landmarks into the image-left and image-right eye cluster (by x, midway between
-    the extremes) and return both bounding boxes ``(N, 4)`` plus a validity mask."""
-    xs, ys = landmarks[..., 0], landmarks[..., 1]
-    middle = (xs.min(1) + xs.max(1)) / 2
-    on_left = xs < middle[:, None]
+    """Return physical right and left eye boxes from their six ordered landmarks."""
+    if landmarks.ndim != 3 or landmarks.shape[1:] != (12, 2):
+        raise ValueError(f"Expected (N, 12, 2) eye landmarks, got {landmarks.shape}")
 
-    def bounding_box(mask: np.ndarray) -> np.ndarray:
-        x0 = np.where(mask, xs, np.inf).min(1)
-        x1 = np.where(mask, xs, -np.inf).max(1)
-        y0 = np.where(mask, ys, np.inf).min(1)
-        y1 = np.where(mask, ys, -np.inf).max(1)
+    def bounding_box(points: np.ndarray) -> np.ndarray:
+        x0, y0 = points.min(axis=1).T
+        x1, y1 = points.max(axis=1).T
         return np.stack([x0, y0, x1 - x0, y1 - y0], axis=1)
 
-    with np.errstate(invalid="ignore"):
-        image_left, image_right = bounding_box(on_left), bounding_box(~on_left)
-    valid = on_left.any(1) & (~on_left).any(1) & np.isfinite(image_left).all(1) & np.isfinite(image_right).all(1)
+    image_left = bounding_box(landmarks[:, :6])
+    image_right = bounding_box(landmarks[:, 6:])
+    valid = np.isfinite(landmarks).all((1, 2))
+    valid &= (image_left[:, 2:] > 0).all(1) & (image_right[:, 2:] > 0).all(1)
     return image_left, image_right, valid
 
 
@@ -153,6 +149,15 @@ def _original_dir(root: Path) -> Path:
     raise FileNotFoundError(f"No MPIIGaze participant folders (p00, p01, ...) found under {root}")
 
 
+def _validate_geometry(eye_scale, face_scale, face_center_offset, target_unit_to_cm, project):
+    if any(not np.isfinite(value) or value <= 0 for value in (eye_scale, face_scale, target_unit_to_cm)):
+        raise ValueError("eye_scale, face_scale and target_unit_to_cm must be finite and positive")
+    if not np.isfinite(face_center_offset):
+        raise ValueError("face_center_offset must be finite")
+    if project not in ("unfold", "xy"):
+        raise ValueError(f"project must be 'unfold' or 'xy', got {project!r}")
+
+
 class MPIIGazeDataset(GazeDataset):
     """MPIIGaze ``Original`` images of all participants, or a leave-out split by participant.
 
@@ -180,6 +185,7 @@ class MPIIGazeDataset(GazeDataset):
             raise ValueError(f"split must be one of {_SPLITS}, got {split!r}")
         if split != "all" and not held_out:
             raise ValueError("MPIIGaze has no official split: pass held_out=[...] for split 'train' or 'test'")
+        _validate_geometry(eye_scale, face_scale, face_center_offset, target_unit_to_cm, project)
         original = _original_dir(Path(root))
         subjects = sorted(c.name for c in original.iterdir() if c.is_dir() and _SUBJECT.fullmatch(c.name))
         held = set(held_out or ())

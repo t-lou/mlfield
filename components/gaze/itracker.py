@@ -1,11 +1,10 @@
-"""iTracker: face, both eyes and a face grid to an on-screen gaze point (first structural draft).
+"""iTracker: face, both eyes and a face grid to an on-screen gaze point.
 
 Layer widths follow the paper ("Eye Tracking for Everyone", CVPR 2016, Fig. 5): the eye and face streams
 use CONV 11x11x96, 5x5x256, 3x3x384, 1x1x64; FC-E1 128, FC-F1 128, FC-F2 64, FC-FG1 256, FC-FG2 128,
-FC1 128 and FC2 2. The paper text does not state strides, padding, pooling or normalization; this draft
-assumes AlexNet-like ones (stride 4 first conv, 3x3/2 max pooling, local response normalization), which
-give a 12x12 feature map for 224x224 inputs. Both eyes go through one shared stream, as in the paper.
-This file is not checked against the paper's numbers.
+FC1 128 and FC2 2. Strides, pooling and grouped convolutions follow the authors' PyTorch implementation,
+which gives a 12x12 feature map for 224x224 inputs. Both eyes share the entire eye stream, as in that
+implementation; the original Caffe model has separate final eye convolutions.
 
 Inputs use the common sample format of ``components.dataset.gaze_dataset``. uint8 images are scaled to
 [0, 1] and ImageNet-normalized inside the model; float images are assumed to be normalized already.
@@ -43,7 +42,7 @@ class ImageStream(nn.Module):
             nn.ReLU(inplace=True),
             nn.MaxPool2d(3, stride=2),
             lrn(),
-            nn.Conv2d(c1, c2, 5, padding=2),
+            nn.Conv2d(c1, c2, 5, padding=2, groups=2),
             nn.ReLU(inplace=True),
             nn.MaxPool2d(3, stride=2),
             lrn(),

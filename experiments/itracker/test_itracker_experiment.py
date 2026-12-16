@@ -1,10 +1,12 @@
 """Smoke tests of the experiment on a tiny synthetic GazeCapture copy (a few CPU steps, no quality claims)."""
 
 import json
+import subprocess
+import sys
 
 import pytest
 import torch
-from components.dataset.test_gaze_datasets import make_gazecapture
+from components.dataset.test_gaze_datasets import make_gazecapture, make_mpiigaze
 
 from .checkpoint import load_model
 from .config import config_from_dict, load_config, save_config
@@ -86,3 +88,72 @@ def test_model_sizes_follow_data_config():
 
     model = build_model(cfg)
     assert model.cfg.image_size == 96 and model.cfg.grid_size == 13
+
+
+def test_empty_source_is_rejected(gazecapture_root, tmp_path):
+    cfg = _cfg(gazecapture_root, tmp_path / "run")
+    cfg.data.val_sources[0]["split"] = "test"
+    with pytest.raises(ValueError, match="no usable gaze samples"):
+        Trainer(cfg)
+
+
+def test_mpiigaze_training_with_held_out_person(tmp_path):
+    root = tmp_path / "MPIIGaze"
+    make_mpiigaze(root, {"p00/day01": 2, "p01/day01": 2})
+    cfg = _cfg(root, tmp_path / "run")
+    cfg.data.train_sources = [{"name": "mpiigaze", "root": str(root), "split": "train", "held_out": ["p00"]}]
+    cfg.data.val_sources = [{"name": "mpiigaze", "root": str(root), "split": "test", "held_out": ["p00"]}]
+    cfg.model.conv_channels = (8, 16, 24, 8)
+    cfg.train.max_steps = cfg.train.val_every = cfg.train.save_every = cfg.train.log_every = 1
+    trainer = Trainer(cfg)
+    trainer.fit()
+    assert trainer.step == 1
+    assert (tmp_path / "run" / "best.pt").exists()
+
+
+def test_cli_train_and_evaluate(gazecapture_root, tmp_path):
+    out = tmp_path / "run"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "experiments.itracker.train",
+            "--path-config",
+            str(tmp_path / "config.yaml"),
+            "--gazecapture",
+            str(gazecapture_root),
+            "--output-dir",
+            str(out),
+            "--set",
+            "data.image_size=64",
+            "data.max_train_samples=2",
+            "data.prefetch_threads=1",
+            "model.conv_channels=[8,16,24,8]",
+            "train.batch_size=2",
+            "train.num_workers=0",
+            "train.max_steps=1",
+            "train.val_every=1",
+            "train.save_every=1",
+            "train.log_every=1",
+            "train.amp=off",
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "experiments.itracker.evaluate",
+            "--checkpoint",
+            str(out / "best.pt"),
+            "--gazecapture",
+            str(gazecapture_root),
+            "--split",
+            "val",
+            "--output-dir",
+            str(tmp_path / "eval"),
+        ],
+        check=True,
+    )
+    report = json.loads((tmp_path / "eval" / "report.json").read_text())
+    assert report["samples"] == 6 and report["metrics"]["error_cm"] > 0

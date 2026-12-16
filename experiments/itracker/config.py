@@ -19,6 +19,7 @@ class DataConfig:
     grid_size: int = 25  # face grid; also sets model.grid_size
     return_uint8: bool = True  # the model normalizes uint8 images itself
     prefetch_threads: int = 8
+    max_train_samples: int = 0  # 0 = all; useful for a small overfit check
     max_val_samples: int = 0  # 0 = all
 
 

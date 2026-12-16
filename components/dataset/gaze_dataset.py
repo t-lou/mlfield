@@ -44,6 +44,10 @@ class SampleFormat:
     grid_size: int = 25  # face grid resolution
     return_uint8: bool = True  # False: /255 and ImageNet normalization on the CPU
 
+    def __post_init__(self):
+        if self.image_size <= 0 or self.grid_size <= 0:
+            raise ValueError("image_size and grid_size must be positive")
+
 
 # --------------------------------------------------------------------------------------------------
 # geometry helpers
@@ -52,6 +56,8 @@ class SampleFormat:
 
 def scale_boxes(boxes: np.ndarray, scale: float = 1.0, square: bool = False) -> np.ndarray:
     """Enlarge ``(N, 4)`` ``(x, y, w, h)`` boxes around their centers, optionally to the longer side."""
+    if not np.isfinite(scale) or scale <= 0:
+        raise ValueError(f"box scale must be finite and positive, got {scale}")
     boxes = np.asarray(boxes, dtype=np.float32).reshape(-1, 4)
     if scale == 1.0 and not square:
         return boxes.copy()
@@ -248,7 +254,7 @@ class GazeDataset(_ThreadedBatchMixin, torch.utils.data.Dataset):
         with Image.open(path) as image:
             frame = to_rgb(image)
         grid_params = idx.face_grid[i]
-        if grid_params[2] > 0:
+        if grid_params[2] > 0 and fmt.grid_size == 25:
             grid = face_grid_from_params(grid_params, fmt.grid_size)
         else:
             grid = face_grid_from_box(idx.face_box[i], frame.width, frame.height, fmt.grid_size)
