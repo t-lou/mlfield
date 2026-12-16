@@ -1,6 +1,6 @@
 """Train DETR with COCO mAP/AP50 every epoch (disable with --eval-map-every 0).
 
-The legacy recipe remains the default for existing runs. The improved recipe uses
+New runs use the improved recipe; resumes retain the saved recipe. It uses
 AdamW, a downweighted no-object class, summed coordinate L1 and gradient clipping.
 Compare COCO AP with a separately trained legacy baseline; improvement is not
 guaranteed. The detector starts from random weights, including with distillation.
@@ -17,11 +17,11 @@ from components.vit.detr import (
     DeTr,
     DetrArchConfig,
     DetrVariant,
-    HungarianMatcher,
-    SetCriterion,
     _abs_xywh_to_norm_cxcywh,
     _create_detection_loaders,
+    _create_detr_optimization,
     _evaluate_validation_proxy,
+    _resolve_training_recipe,
     _restore_training_state,
 )
 from components.vit.detr import (
@@ -63,7 +63,7 @@ def train(  # noqa: C901
     teacher_input_norm: str | None = None,
     teacher_random_init: bool = False,
     eval_with_teacher: bool = True,
-    recipe: str = "legacy",
+    recipe: str | None = None,
     eval_map_every: int = 1,
 ):
     """Train flexible DETR with optional knowledge distillation.
@@ -97,21 +97,19 @@ def train(  # noqa: C901
             and passes ImageNet-normalized inputs unchanged for other teachers.
         teacher_random_init: Explicit random-teacher control experiment.
         eval_with_teacher: Compute distillation loss during validation (False skips the teacher).
-        recipe: "legacy" or the opt-in AdamW / reweighted-loss "improved" recipe.
+        recipe: Defaults to "improved" for a new run, or the checkpoint recipe on
+            resume. Explicit "legacy" preserves the old SGD / unweighted loss.
         eval_map_every: Evaluate COCO AP every N epochs and at the end; 0 disables it.
     """
 
     torch.manual_seed(seed)
-    if recipe not in ("legacy", "improved"):
-        raise ValueError("recipe must be 'legacy' or 'improved'")
-    if learning_rate is None:
-        learning_rate = 2e-4 if recipe == "improved" else 1e-3
-    if not 0 < learning_rate < float("inf"):
+    if learning_rate is not None and not 0 < learning_rate < float("inf"):
         raise ValueError("learning_rate must be finite and positive")
     if eval_map_every < 0:
         raise ValueError("eval_map_every must be non-negative")
     if epochs < 1 or start_epoch < 0 or batch_size < 1:
         raise ValueError("epochs and batch_size must be positive; start_epoch must be non-negative")
+    recipe = _resolve_training_recipe(recipe, save_dir, start_epoch)
     if not 0 <= distill_weight < float("inf"):
         raise ValueError("distill_weight must be finite and non-negative")
     if teacher_input_size is not None and teacher_input_size < 1:
@@ -131,7 +129,6 @@ def train(  # noqa: C901
     if image_size < 16 or image_size % 16:
         raise ValueError("image_size must be a positive multiple of 16")
     num_classes = 80
-    weight_decay = 1e-4
     device = get_device()
 
     amp_enabled = use_amp and device.type == "cuda"
@@ -166,18 +163,8 @@ def train(  # noqa: C901
         gradient_checkpointing=gradient_checkpointing,
     ).to(device)
 
-    matcher = HungarianMatcher()
-    criterion = SetCriterion(
-        num_classes=num_classes,
-        matcher=matcher,
-        background_weight=0.1 if recipe == "improved" else 1.0,
-        bbox_coordinate_sum=recipe == "improved",
-    ).to(device)
-
-    if recipe == "improved":
-        optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
-    else:
-        optimizer = torch.optim.SGD(model.parameters(), lr=learning_rate, momentum=0.937, weight_decay=weight_decay)
+    criterion, optimizer = _create_detr_optimization(model, num_classes, recipe, learning_rate)
+    criterion = criterion.to(device)
 
     evaluator = None
     if eval_map_every:
@@ -196,14 +183,13 @@ def train(  # noqa: C901
         logger.info(f"Training DETR-{variant} with {teacher_model.model_name} teacher")
         logger.info("  Distillation enabled; compare against the no-teacher baseline to measure its benefit")
 
-    logger.info("Training recipe: %s; learning rate: %.2g", recipe, learning_rate)
+    logger.info("Training recipe: %s; learning rate: %.2g", recipe, optimizer.param_groups[0]["lr"])
+    if recipe == "legacy":
+        logger.warning(
+            "Legacy DETR uses SGD, background weight 1 and coordinate-mean L1; "
+            "a low loss can hide foreground collapse. Prefer a fresh --recipe improved run."
+        )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=start_epoch + epochs)
-    resume_path = Path(save_dir) / f"epoch_{start_epoch:03d}.pth"
-    if start_epoch and resume_path.is_file():
-        checkpoint = torch.load(resume_path, map_location="cpu", weights_only=True)
-        if checkpoint.get("training_recipe", "legacy") != recipe:
-            raise ValueError("Resume requires the same DETR training recipe")
-        del checkpoint
     _restore_training_state(model, optimizer, scaler, save_dir, start_epoch, device, scheduler)
     if start_epoch + epochs > scheduler.T_max:
         raise ValueError(
@@ -250,7 +236,7 @@ def train(  # noqa: C901
             raise RuntimeError("Training loader produced no batches")
         scheduler.step()
         train_loss, train_detection_loss, train_distill_loss = (totals / len(train_loader)).tolist()
-        val_loss, val_match_rate, val_detection_loss, val_distill_loss = _evaluate_validation_proxy(
+        val_loss, val_match_rate, val_detection_loss, val_distill_loss, diagnostics = _evaluate_validation_proxy(
             model,
             val_loader,
             criterion,
@@ -260,6 +246,7 @@ def train(  # noqa: C901
             amp_enabled,
             amp_dtype,
             eval_with_teacher=eval_with_teacher,
+            return_diagnostics=True,
         )
 
         metrics = None
@@ -272,6 +259,16 @@ def train(  # noqa: C901
             f"train_loss={train_loss:.4f} (det={train_detection_loss:.4f}, dist={train_distill_loss:.4f}) | "
             f"val_loss={val_loss:.4f} (det={val_detection_loss:.4f}, dist={val_distill_loss:.4f}) | "
             f"val_foreground_rate_proxy={val_match_rate:.4f}{ap_text}"
+        )
+        logger.info(
+            "Validation components | CE=%.4f L1=%.4f GIoU=%.4f | "
+            "foreground_CE=%.4f background_CE=%.4f matched_accuracy=%.4f",
+            diagnostics["ce"],
+            diagnostics["bbox"],
+            diagnostics["giou"],
+            diagnostics["foreground_ce"],
+            diagnostics["background_ce"],
+            diagnostics["matched_accuracy"],
         )
 
         checkpoint_path = Path(save_dir) / f"epoch_{epoch + 1:03d}.pth"
@@ -297,6 +294,7 @@ def train(  # noqa: C901
                 "coco_metrics": metrics,
                 "val_ap": metrics["map"] if metrics is not None else None,
                 "val_ap50": metrics["map50"] if metrics is not None else None,
+                "val_diagnostics": diagnostics,
                 "detector_config": {
                     "variant": variant,
                     "image_size": image_size,
@@ -358,7 +356,11 @@ def main():
         help="Reduce activation memory by recomputing backbone/transformer layers during backward",
     )
     parser.add_argument("--learning-rate", type=float, help="Initial learning rate (default depends on recipe)")
-    parser.add_argument("--recipe", choices=("legacy", "improved"), default="legacy")
+    parser.add_argument(
+        "--recipe",
+        choices=("legacy", "improved"),
+        help="Default: improved for new runs; saved recipe when resuming",
+    )
     parser.add_argument("--eval-map-every", type=int, default=1, help="Evaluate COCO AP every N epochs; 0 disables")
     parser.add_argument(
         "--save-dir", type=str, default="detr_checkpoints", help="Directory to save checkpoints and logs"

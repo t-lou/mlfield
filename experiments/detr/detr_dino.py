@@ -18,12 +18,12 @@ from components.vit.detr import (
     DetrEncoder,
     DetrHead,
     DetrVariant,
-    HungarianMatcher,
-    SetCriterion,
     _abs_xywh_to_norm_cxcywh,
     _create_detection_loaders,
+    _create_detr_optimization,
     _evaluate_validation_proxy,
     _load_teacher_model,
+    _resolve_training_recipe,
     _restore_training_state,
 )
 from components.vit.teacher_models import TeacherModel
@@ -87,8 +87,9 @@ def train(args: argparse.Namespace) -> None:  # noqa: C901
         raise ValueError("epochs, batch-size, image-size and num-classes must be positive; start-epoch non-negative")
     if args.backbone_input_size is not None and args.backbone_input_size < 1:
         raise ValueError("backbone-input-size must be positive")
-    if not 0 < args.learning_rate < float("inf"):
+    if args.learning_rate is not None and not 0 < args.learning_rate < float("inf"):
         raise ValueError("learning-rate must be finite and positive")
+    recipe = _resolve_training_recipe(args.recipe, args.save_dir, args.start_epoch)
     if args.eval_map_every < 0:
         raise ValueError("eval-map-every must be non-negative")
     torch.manual_seed(args.seed)
@@ -113,7 +114,6 @@ def train(args: argparse.Namespace) -> None:  # noqa: C901
         DetrArchConfig(variant=DetrVariant[args.variant.upper()]),
         args.gradient_checkpointing,
     ).to(device)
-    criterion = SetCriterion(args.num_classes, HungarianMatcher()).to(device)
     train_loader, val_loader = _create_detection_loaders(
         args.data_root, args.batch_size, args.num_workers, args.seed, args.image_size
     )
@@ -129,7 +129,11 @@ def train(args: argparse.Namespace) -> None:  # noqa: C901
         else None
     )
     eval_model = EvaluationDetector(model)
-    optimizer = torch.optim.SGD(model.parameters(), lr=args.learning_rate, momentum=0.937, weight_decay=1e-4)
+    criterion, optimizer = _create_detr_optimization(model, args.num_classes, recipe, args.learning_rate)
+    criterion = criterion.to(device)
+    logger.info("Training recipe: %s; learning rate: %.2g", recipe, optimizer.param_groups[0]["lr"])
+    if recipe == "legacy":
+        logger.warning("Resuming/using legacy SGD and loss scaling; prefer --recipe improved for a fresh run.")
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.start_epoch + args.epochs)
     save_dir = Path(args.save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
@@ -174,6 +178,9 @@ def train(args: argparse.Namespace) -> None:  # noqa: C901
                 outputs, _ = model(images)
             loss = criterion({key: value.float() for key, value in outputs.items()}, targets)["loss"]
             scaler.scale(loss).backward()
+            if recipe == "improved":
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 0.1)
             scaler.step(optimizer)
             scaler.update()
             total += loss.detach()
@@ -181,8 +188,16 @@ def train(args: argparse.Namespace) -> None:  # noqa: C901
             raise RuntimeError("Training loader produced no batches")
         scheduler.step()
         train_loss = (total / len(train_loader)).item()
-        val_loss, foreground_rate, _, _ = _evaluate_validation_proxy(
-            model, val_loader, criterion, device, 0.0, args.image_size, amp_enabled, amp_dtype
+        val_loss, foreground_rate, _, _, diagnostics = _evaluate_validation_proxy(
+            model,
+            val_loader,
+            criterion,
+            device,
+            0.0,
+            args.image_size,
+            amp_enabled,
+            amp_dtype,
+            return_diagnostics=True,
         )
         metrics = None
         if evaluator is not None and (
@@ -200,6 +215,16 @@ def train(args: argparse.Namespace) -> None:  # noqa: C901
             foreground_rate,
             ap_text,
         )
+        logger.info(
+            "Validation components | CE=%.4f L1=%.4f GIoU=%.4f | "
+            "foreground_CE=%.4f background_CE=%.4f matched_accuracy=%.4f",
+            diagnostics["ce"],
+            diagnostics["bbox"],
+            diagnostics["giou"],
+            diagnostics["foreground_ce"],
+            diagnostics["background_ce"],
+            diagnostics["matched_accuracy"],
+        )
         path = save_dir / f"epoch_{epoch + 1:03d}.pth"
         temporary = path.with_name(path.name + ".tmp")
         torch.save(
@@ -212,6 +237,8 @@ def train(args: argparse.Namespace) -> None:  # noqa: C901
                 "frozen_dino_settings": settings,
                 "train_loss": train_loss,
                 "val_loss": val_loss,
+                "training_recipe": recipe,
+                "val_diagnostics": diagnostics,
                 "coco_metrics": metrics,
                 "val_ap": metrics["map"] if metrics is not None else None,
                 "val_ap50": metrics["map50"] if metrics is not None else None,
@@ -239,7 +266,12 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--epochs", type=int, default=100, help="Additional epochs within the saved schedule horizon")
     parser.add_argument("--start-epoch", type=int, default=0)
-    parser.add_argument("--learning-rate", type=float, default=1e-3)
+    parser.add_argument("--learning-rate", type=float, help="Default: 2e-4 improved, 1e-3 legacy")
+    parser.add_argument(
+        "--recipe",
+        choices=("legacy", "improved"),
+        help="Default: improved for new runs; saved recipe when resuming",
+    )
     parser.add_argument("--save-dir", default="detr_dino_checkpoints")
     parser.add_argument("--num-workers", type=int)
     parser.add_argument("--seed", type=int, default=42)

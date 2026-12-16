@@ -119,6 +119,55 @@ def test_improved_criterion_weights_background_and_sums_box_coordinates():
         SetCriterion(2, matcher, background_weight=0)
 
 
+def test_diagnostics_expose_background_collapse_without_changing_loss_or_gradients():
+    logits = torch.tensor([[[-4.0, 4.0]] * 50], requires_grad=True)
+    boxes = torch.tensor([[[0.5, 0.5, 0.2, 0.2]] * 50])
+    targets = [{"boxes": boxes[0, :1], "labels": torch.tensor([0])}]
+    output = {"pred_logits": logits, "pred_boxes": boxes}
+    criterion = SetCriterion(1, HungarianMatcher())
+    ordinary = criterion(output, targets)["loss"]
+    losses = criterion(output, targets, return_diagnostics=True)
+    torch.testing.assert_close(losses["loss"], ordinary)
+    torch.testing.assert_close(
+        torch.autograd.grad(losses["loss"], logits, retain_graph=True)[0],
+        torch.autograd.grad(ordinary, logits)[0],
+    )
+    assert losses["loss_ce"] < 0.2
+    assert losses["foreground_ce_sum"] > 7.9
+    assert losses["background_ce_sum"] / losses["background_count"] < 0.001
+    assert losses["foreground_count"] == 1 and losses["background_count"] == 49
+    assert losses["foreground_correct"] == 0
+    assert not losses["foreground_ce_sum"].requires_grad
+
+
+def test_validation_diagnostics_weight_foreground_by_matches_not_batches():
+    class BackgroundDetector(torch.nn.Module):
+        def forward(self, images, with_teacher=True):
+            return {
+                "pred_logits": torch.tensor([[[-4.0, 4.0]] * 50]),
+                "pred_boxes": torch.tensor([[[0.5, 0.5, 0.2, 0.2]] * 50]),
+            }, torch.tensor(0.0)
+
+    image = torch.zeros(1, 3, 32, 32)
+    labeled = [{"boxes": torch.tensor([[12.8, 12.8, 6.4, 6.4]]), "labels": torch.tensor([0])}]
+    empty = [{"boxes": torch.empty(0, 4), "labels": torch.empty(0, dtype=torch.long)}]
+    loss, foreground_rate, _, _, diagnostics = _evaluate_validation_proxy(
+        BackgroundDetector(),
+        [(image, labeled, [1]), (image, empty, [2])],
+        SetCriterion(1, HungarianMatcher()),
+        torch.device("cpu"),
+        0.0,
+        32,
+        False,
+        torch.float32,
+        return_diagnostics=True,
+    )
+    assert loss < 0.1 and foreground_rate == 0
+    assert diagnostics["matched_count"] == 1 and diagnostics["background_count"] == 99
+    assert diagnostics["foreground_ce"] > 7.9 and diagnostics["background_ce"] < 0.001
+    assert diagnostics["matched_accuracy"] == 0
+
+
 def test_gradient_checkpointing_preserves_predictions_and_parameter_gradients():
     torch.manual_seed(5)
     ordinary = SharedDeTr(num_classes=2).train()
@@ -193,9 +242,19 @@ def test_baseline_training_saves_scheduler_and_resumes_without_teacher(tmp_path)
         patch("experiments.detr.detr.get_device", return_value=torch.device("cpu")),
         patch("experiments.detr.detr._create_detection_loaders", return_value=(loader, loader)),
     ):
-        train(epochs=2, batch_size=1, image_size=32, save_dir=str(tmp_path), use_amp=False, eval_map_every=0)
+        train(
+            epochs=2,
+            batch_size=1,
+            image_size=32,
+            save_dir=str(tmp_path),
+            use_amp=False,
+            eval_map_every=0,
+            recipe="legacy",
+        )
         state = torch.load(tmp_path / "epoch_001.pth", weights_only=True)
         assert state["scheduler_state_dict"]["last_epoch"] == 1
+        del state["training_recipe"]
+        torch.save(state, tmp_path / "epoch_001.pth")
         train(
             epochs=1,
             start_epoch=1,
@@ -207,8 +266,12 @@ def test_baseline_training_saves_scheduler_and_resumes_without_teacher(tmp_path)
         )
     resumed = torch.load(tmp_path / "epoch_002.pth", weights_only=True)
     assert resumed["scheduler_state_dict"]["last_epoch"] == 2
+    assert resumed["training_recipe"] == "legacy"
+    assert "momentum_buffer" in next(iter(resumed["optimizer_state_dict"]["state"].values()))
     assert resumed["optimizer_state_dict"]["param_groups"][0]["lr"] == pytest.approx(0)
     assert not list(tmp_path.glob("*.tmp"))
+    with pytest.raises(FileExistsError, match="Checkpoints already exist"):
+        train(epochs=1, save_dir=str(tmp_path), use_amp=False, eval_map_every=0)
 
 
 @pytest.mark.parametrize("with_teacher", [False, True])
@@ -240,13 +303,14 @@ def test_improved_recipe_evaluates_map_and_checks_resume(tmp_path, with_teacher)
             image_size=32,
             save_dir=str(tmp_path),
             use_amp=False,
-            recipe="improved",
         )
         assert evaluator_factory.call_count == 1
         saved = torch.load(tmp_path / "epoch_001.pth", weights_only=True)
         assert saved["training_recipe"] == "improved" and saved["coco_metrics"] == metrics
         assert saved["val_ap"] == 0.25 and saved["val_ap50"] == 0.5
         assert saved["detector_config"]["image_size"] == 32
+        assert saved["val_diagnostics"]["matched_count"] == 1
+        assert saved["val_diagnostics"]["background_count"] == 49
         assert "exp_avg_sq" in next(iter(saved["optimizer_state_dict"]["state"].values()))
         train(
             epochs=1,
@@ -255,7 +319,6 @@ def test_improved_recipe_evaluates_map_and_checks_resume(tmp_path, with_teacher)
             image_size=32,
             save_dir=str(tmp_path),
             use_amp=False,
-            recipe="improved",
         )
         with pytest.raises(ValueError, match="same DETR training recipe"):
             train(
@@ -482,7 +545,8 @@ def test_frozen_dino_replaces_backbone_and_trains_only_detector(checkpointing):
         torch.testing.assert_close(expected[key], actual[key])
 
 
-def test_frozen_dino_script_saves_and_resumes_detector_without_refactoring(tmp_path, monkeypatch):
+@pytest.mark.parametrize("recipe", [None, "legacy"])
+def test_frozen_dino_script_saves_and_resumes_detector_without_refactoring(tmp_path, monkeypatch, recipe):
     images = torch.randn(1, 3, 32, 32)
     targets = [{"boxes": torch.tensor([[8.0, 8, 8, 8]]), "labels": torch.tensor([0])}]
     loader = _DetectionLoader([(images, targets, [0])])
@@ -507,13 +571,19 @@ def test_frozen_dino_script_saves_and_resumes_detector_without_refactoring(tmp_p
             return_value=lambda model: {"map": 0.2, "map50": 0.4, "map75": 0.1},
         ),
     ):
-        monkeypatch.setattr("sys.argv", common + ["--epochs", "2"])
+        recipe_args = ["--recipe", recipe] if recipe else []
+        monkeypatch.setattr("sys.argv", common + ["--epochs", "2", *recipe_args])
         frozen_dino_main()
         saved = torch.load(tmp_path / "epoch_001.pth", weights_only=True)
         assert "input_projection.weight" in saved["model_state_dict"]
         assert not any(key.startswith("backbone.") for key in saved["model_state_dict"])
         assert saved["frozen_dino_settings"]["backbone"] == "dino-v2"
         assert saved["val_ap"] == 0.2 and saved["val_ap50"] == 0.4
+        assert saved["training_recipe"] == (recipe or "improved")
+        assert saved["val_diagnostics"]["matched_count"] == 1
+        if recipe == "legacy":
+            del saved["training_recipe"]
+            torch.save(saved, tmp_path / "epoch_001.pth")
         monkeypatch.setattr("sys.argv", common + ["--epochs", "1", "--start-epoch", "1"])
         frozen_dino_main()
         monkeypatch.setattr("sys.argv", common + ["--epochs", "1", "--start-epoch", "1", "--backbone", "dino-v1"])
@@ -521,6 +591,7 @@ def test_frozen_dino_script_saves_and_resumes_detector_without_refactoring(tmp_p
             frozen_dino_main()
     resumed = torch.load(tmp_path / "epoch_002.pth", weights_only=True)
     assert resumed["scheduler_state_dict"]["last_epoch"] == 2
+    assert resumed["training_recipe"] == (recipe or "improved")
     assert not list(tmp_path.glob("*.tmp"))
 
 

@@ -14,6 +14,7 @@ from torch.utils.checkpoint import checkpoint
 from torch.utils.data import DataLoader
 
 from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset, Mode
+from components.utils.checkpoint_io import load_checkpoint
 from components.utils.device import resolve_num_workers
 from components.utils.logger import logger
 from components.vit.teacher_models import TeacherModel, create_teacher_model
@@ -47,9 +48,10 @@ def _evaluate_validation_proxy(
     amp_enabled,
     amp_dtype,
     eval_with_teacher=True,
+    return_diagnostics=False,
 ):
     model.eval()
-    totals = torch.zeros(4, device=device)
+    totals = torch.zeros(12 if return_diagnostics else 4, device=device)
     running_total_preds = 0
 
     for images, targets, _ in val_loader:
@@ -66,7 +68,12 @@ def _evaluate_validation_proxy(
             predictions, distill_loss = model(images, with_teacher=eval_with_teacher)
         predictions = {k: v.float() for k, v in predictions.items()}
         distill_loss = distill_loss.float()
-        detection_loss = criterion(predictions, targets)["loss"]
+        losses = (
+            criterion(predictions, targets, return_diagnostics=True)
+            if return_diagnostics
+            else criterion(predictions, targets)
+        )
+        detection_loss = losses["loss"]
         loss = detection_loss + distill_weight * distill_loss
 
         totals[:3] += torch.stack((loss.detach(), detection_loss.detach(), distill_loss.detach()))
@@ -74,10 +81,27 @@ def _evaluate_validation_proxy(
         num_classes = predictions["pred_logits"].shape[-1] - 1
         totals[3] += (pred_labels != num_classes).sum()
         running_total_preds += pred_labels.numel()
+        if return_diagnostics:
+            totals[4:] += torch.stack(
+                [
+                    losses[key].detach()
+                    for key in (
+                        "loss_ce",
+                        "loss_bbox",
+                        "loss_giou",
+                        "foreground_ce_sum",
+                        "background_ce_sum",
+                        "foreground_correct",
+                        "foreground_count",
+                        "background_count",
+                    )
+                ]
+            )
 
     if len(val_loader) == 0:
         raise RuntimeError("Validation loader produced no batches")
-    running_loss, running_detection_loss, running_distill_loss, running_matched = totals.tolist()
+    values = totals.tolist()
+    running_loss, running_detection_loss, running_distill_loss, running_matched = values[:4]
     n_batches = len(val_loader)
     val_loss = running_loss / n_batches
     val_detection_loss = running_detection_loss / n_batches
@@ -85,6 +109,19 @@ def _evaluate_validation_proxy(
     val_match_rate = running_matched / max(running_total_preds, 1)
 
     model.train()
+    if return_diagnostics:
+        ce, bbox, giou, fg_ce, bg_ce, fg_correct, fg_count, bg_count = values[4:]
+        diagnostics = {
+            "ce": ce / n_batches,
+            "bbox": bbox / n_batches,
+            "giou": giou / n_batches,
+            "foreground_ce": fg_ce / max(fg_count, 1),
+            "background_ce": bg_ce / max(bg_count, 1),
+            "matched_accuracy": fg_correct / max(fg_count, 1),
+            "matched_count": int(fg_count),
+            "background_count": int(bg_count),
+        }
+        return val_loss, val_match_rate, val_detection_loss, val_distill_loss, diagnostics
     return val_loss, val_match_rate, val_detection_loss, val_distill_loss
 
 
@@ -171,6 +208,44 @@ def _restore_training_state(model, optimizer, scaler, save_dir, start_epoch, dev
             scheduler.last_epoch = start_epoch
             scheduler._last_lr = [group["lr"] for group in optimizer.param_groups]
     logger.info(f"Resuming training from epoch {start_epoch} using checkpoint: {checkpoint_path}")
+
+
+def _resolve_training_recipe(recipe: str | None, save_dir: str | Path, start_epoch: int) -> str:
+    if recipe not in (None, "legacy", "improved"):
+        raise ValueError("recipe must be 'legacy' or 'improved'")
+    if start_epoch:
+        path = Path(save_dir) / f"epoch_{start_epoch:03d}.pth"
+        checkpoint = load_checkpoint(path, mmap=True)
+        saved_recipe = checkpoint.get("training_recipe", "legacy")
+        if saved_recipe not in ("legacy", "improved"):
+            raise ValueError(f"Unsupported saved DETR training recipe: {saved_recipe!r}")
+        if recipe is not None and recipe != saved_recipe:
+            raise ValueError("Resume requires the same DETR training recipe; start a new run to change it")
+        return saved_recipe
+    if any(Path(save_dir).glob("epoch_*.pth")):
+        raise FileExistsError(f"Checkpoints already exist in {save_dir}; use a new save_dir or start_epoch to resume")
+    return recipe or "improved"
+
+
+def _create_detr_optimization(model, num_classes: int, recipe: str, learning_rate: float | None = None):
+    if recipe not in ("legacy", "improved"):
+        raise ValueError("recipe must be 'legacy' or 'improved'")
+    if learning_rate is None:
+        learning_rate = 2e-4 if recipe == "improved" else 1e-3
+    if not 0 < learning_rate < float("inf"):
+        raise ValueError("learning_rate must be finite and positive")
+    criterion = SetCriterion(
+        num_classes,
+        HungarianMatcher(),
+        background_weight=0.1 if recipe == "improved" else 1.0,
+        bbox_coordinate_sum=recipe == "improved",
+    )
+    optimizer = (
+        torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-4)
+        if recipe == "improved"
+        else torch.optim.SGD(model.parameters(), lr=learning_rate, momentum=0.937, weight_decay=1e-4)
+    )
+    return criterion, optimizer
 
 
 class DetrVariant(Enum):
@@ -446,7 +521,7 @@ class SetCriterion(nn.Module):
         self.background_weight = background_weight
         self.bbox_coordinate_sum = bbox_coordinate_sum
 
-    def forward(self, outputs, targets):
+    def forward(self, outputs, targets, return_diagnostics=False):
         pred_logits = outputs["pred_logits"]
         pred_boxes = outputs["pred_boxes"]
 
@@ -482,12 +557,28 @@ class SetCriterion(nn.Module):
         loss_ce = F.cross_entropy(pred_logits.flatten(0, 1), target_classes.flatten(), weight=class_weights)
         loss = self.ce_weight * loss_ce + self.bbox_weight * loss_bbox + self.giou_weight * loss_giou
 
-        return {
+        result = {
             "loss_ce": loss_ce,
             "loss_bbox": loss_bbox,
             "loss_giou": loss_giou,
             "loss": loss,
         }
+        if return_diagnostics:
+            with torch.no_grad():
+                errors = F.cross_entropy(pred_logits.flatten(0, 1), target_classes.flatten(), reduction="none")
+                foreground = target_classes.flatten() != self.num_classes
+                result.update(
+                    {
+                        "foreground_ce_sum": errors[foreground].sum(),
+                        "background_ce_sum": errors[~foreground].sum(),
+                        "foreground_correct": (
+                            (pred_logits.flatten(0, 1).argmax(-1) == target_classes.flatten()) & foreground
+                        ).sum(),
+                        "foreground_count": foreground.sum(),
+                        "background_count": (~foreground).sum(),
+                    }
+                )
+        return result
 
 
 class DeTr(nn.Module):

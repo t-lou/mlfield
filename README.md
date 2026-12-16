@@ -114,8 +114,35 @@ percentages. COCO evaluation runs an additional validation pass without a
 distillation teacher; frozen-DINO still uses its required backbone. Set
 `--eval-map-every N` to change the interval, or `0` to disable AP. New checkpoints
 save input resolution, category IDs, and `coco_metrics`, `val_ap`, `val_ap50`.
-This change does not alter the training recipe or improve weights by itself.
+AP reporting itself does not change model weights.
 Already-running processes must be restarted/resumed to pick up the new code.
+
+New DETR runs default to `improved`: AdamW at 2e-4, no-object class weight 0.1,
+coordinate-summed box L1 (weight 5), GIoU (weight 2), and gradient clipping at 0.1.
+The old default combined SGD with full-weight background classification and
+coordinate-mean L1, which weakened box regression by 4x relative to the intended
+coordinate sum. It can reduce total loss while learning mostly background.
+Validation now logs CE/L1/GIoU separately, unweighted foreground/background CE,
+and matched-query classification accuracy, and saves them as `val_diagnostics`.
+Matched accuracy includes the no-object prediction; it is not AP or precision.
+Raw DETR and YOLO losses have different definitions/scales and are not comparable.
+
+An omitted `--recipe` preserves the saved recipe on resume, including legacy
+checkpoints without recipe metadata. Explicitly changing recipes while resuming
+is rejected rather than loading SGD state into AdamW. To use the corrected
+recipe after a legacy run, start fresh in a separate directory:
+
+```bash
+python -m experiments.detr.detr --recipe improved --save-dir detr_corrected
+```
+
+Fresh runs refuse to overwrite a directory containing epoch checkpoints.
+Use `--recipe legacy` only to reproduce older runs. The shared criterion defaults
+and MixPL training are unchanged; MixPL still selects its loss recipe explicitly.
+Neither a longer schedule nor pretrained initialization is a substitute for
+fixing the background/localization loss imbalance. Validation AP must still be
+measured in a fresh full run; a small training-set overfit test is not a forecast
+of COCO validation AP.
 
 ```bash
 python -m experiments.detr.detr_eval --checkpoint detr_checkpoints/epoch_100.pth \
