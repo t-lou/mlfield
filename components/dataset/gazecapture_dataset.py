@@ -5,6 +5,8 @@ Expected layout, as in the official release (https://github.com/CSAILVision/Gaze
     <root>/<subject>/frames/00000.jpg ...        one folder per recording session (e.g. 00002)
     <root>/<subject>/{frames,appleFace,appleLeftEye,appleRightEye,dotInfo,faceGrid,screen,info}.json
 
+The Kaggle layout ``<root>/<subject>/<subject>/...`` is also supported.
+
 * ``appleFace``: box in frame pixels. ``appleLeftEye`` / ``appleRightEye``: boxes relative to the face box,
   so the face offset is added here. "Left" is the physical left eye (right side of the image).
 * ``dotInfo`` ``XCam`` / ``YCam``: dot position in cm relative to the camera, used as is as the target.
@@ -147,6 +149,12 @@ class GazeCaptureDataset(GazeDataset):
         subject_dirs = []
         if root_path.is_dir():
             subject_dirs = sorted(p for p in root_path.iterdir() if p.is_dir() and p.name.isdigit())
+            subject_dirs = [
+                p / p.name
+                if (p / p.name).is_dir() and not (p / "info.json").exists() and not (p / "frames.json").exists()
+                else p
+                for p in subject_dirs
+            ]
         if not subject_dirs:
             raise FileNotFoundError(f"No GazeCapture subject folders (e.g. 00002) found in {root}")
 

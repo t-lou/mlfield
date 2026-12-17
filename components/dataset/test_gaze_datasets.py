@@ -170,6 +170,22 @@ def test_gazecapture_splits_and_invalid_frames(gazecapture_root):
         GazeCaptureDataset(root, "bogus")
 
 
+def test_gazecapture_nested_and_direct_subjects(gazecapture_root):
+    for name in ("00002", "00004"):
+        subject = gazecapture_root / name
+        temporary = gazecapture_root / f"tmp-{name}"
+        subject.rename(temporary)
+        subject.mkdir()
+        temporary.rename(subject / name)
+
+    ds = GazeCaptureDataset(str(gazecapture_root), "all")
+    assert len(ds) == 11 and ds.index.subjects == ["00002", "00003", "00004"]
+    assert [ds[i]["meta"]["subject"] for i in (0, 3, 7)] == ["00002", "00003", "00004"]
+    assert len(GazeCaptureDataset(str(gazecapture_root), "train")) == 3
+    assert len(GazeCaptureDataset(str(gazecapture_root), "test")) == 4
+    assert len(GazeCaptureDataset(str(gazecapture_root), "all", max_subjects=2)) == 7
+
+
 def test_gazecapture_sample(gazecapture_root):
     ds = GazeCaptureDataset(str(gazecapture_root), "val", SampleFormat(image_size=SIZE))
     sample = ds[2]
@@ -250,6 +266,7 @@ def test_mpiigaze_leave_one_out_and_root_resolution(mpiigaze_root):
     assert train.index.subjects == ["p00"] and test.index.subjects == ["p01"]
     assert len(train) + len(test) == 10
     assert len(MPIIGazeDataset(str(mpiigaze_root / "Data" / "Original"))) == 10  # Original folder as root
+    assert len(MPIIGazeDataset(str(mpiigaze_root.parent))) == 10  # extracted MPIIGaze folder
     with pytest.raises(ValueError):
         MPIIGazeDataset(root, "train")  # no official split: held_out is required
     with pytest.raises(ValueError):

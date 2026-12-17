@@ -5,6 +5,8 @@ Reads the ``Data/Original`` part of the release:
     <root>/Data/Original/p00/day01/0005.jpg ...      (the folder may also be given directly as ``root``)
     <root>/Data/Original/p00/day01/annotation.txt    one row of 41 numbers per image, in sorted file order
 
+The parent of the ``MPIIGaze`` release folder can also be given as ``root``.
+
 Columns of a row (0-indexed, from the dataset page): ``[0:24]`` detected eye landmarks in frame pixels,
 ``[24:26]`` on-screen gaze target, ``[26:29]`` 3D gaze target in camera coordinates, ``[29:35]`` head pose,
 ``[35:38]`` right and ``[38:41]`` left eye center in camera coordinates.
@@ -171,7 +173,7 @@ def index_day(
 
 
 def _original_dir(root: Path) -> Path:
-    for candidate in (root / "Data" / "Original", root / "Original", root):
+    for candidate in (root / "Data" / "Original", root / "Original", root, root / "MPIIGaze" / "Data" / "Original"):
         if candidate.is_dir() and any(c.is_dir() and _SUBJECT.fullmatch(c.name) for c in candidate.iterdir()):
             return candidate
     raise FileNotFoundError(f"No MPIIGaze participant folders (p00, p01, ...) found under {root}")

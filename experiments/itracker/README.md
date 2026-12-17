@@ -8,8 +8,10 @@ Run from the project root with Python 3.12 and PyTorch, torchvision, NumPy, Pill
 Obtain and extract [GazeCapture](https://github.com/CSAILVision/GazeCapture) or
 [MPIIGaze](https://www.mpi-inf.mpg.de/departments/computer-vision-and-machine-learning/research/gaze-based-human-computer-interaction/appearance-based-gaze-estimation-in-the-wild)
 separately, subject to their research-use licenses. No dataset or pretrained weights are included.
-GazeCapture expects numbered session folders containing `frames/` and JSON metadata; MPIIGaze expects
-`Data/Original/pXX/dayXX/` with JPEGs and `annotation.txt`.
+GazeCapture expects numbered session folders containing `frames/` and JSON metadata; the Kaggle layout with
+an additional same-numbered folder inside each session is also supported. MPIIGaze expects
+`Data/Original/pXX/dayXX/` with JPEGs and `annotation.txt`; the root can also be the parent of the extracted
+`MPIIGaze/` folder. Incomplete sessions are skipped with a warning.
 
 ## Usage
 ```bash
@@ -80,8 +82,8 @@ The two runs are independent processes (separate output dirs), so they can run s
 - `evaluate` reuses the preprocessing options (`eye_scale`, `face_scale`, ...) of the checkpoint's training sources.
 - MPIIGaze days whose eye landmarks lie outside the images are skipped with a warning (the release page calls the
   images "cropped" but gives landmarks in "whole image" coordinates; unchecked on the real data).
-- Real GazeCapture / MPIIGaze files have not been tried; pairing MPIIGaze annotations with sorted image
-  filenames and the approximate target conversion need verification on a real release.
+- Representative real GazeCapture and MPIIGaze samples have been loaded, but pairing MPIIGaze annotations with
+  sorted image filenames and the approximate target conversion still need validation.
 
 ## Tests
 `python3 -m pytest experiments/itracker components/dataset/test_gaze_datasets.py components/gaze`
