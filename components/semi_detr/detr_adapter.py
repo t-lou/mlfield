@@ -16,7 +16,7 @@ from __future__ import annotations
 import warnings
 
 import torch
-from torch import Tensor, nn
+from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
 from components.semi_detr.semi_detr_defs import DETRAdapter, DETROutput, Target
@@ -69,6 +69,7 @@ class DeTrAdapter(DETRAdapter):
             deformable_points=cfg.deformable_points,
             box_refine=cfg.box_refine,
             aux_loss=cfg.aux_loss,
+            low_memory=cfg.deformable_low_memory,
         )
 
     # ------------------------------------------------------------------ contract

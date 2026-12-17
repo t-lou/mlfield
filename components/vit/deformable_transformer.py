@@ -124,15 +124,17 @@ class DeformableEncoder(nn.Module):
             pos = torch.cat(
                 [sine_position_embedding_2d(h, w, self.embed_dim, device, dtype) for h, w in spatial_shapes]
             )
-            self._geometry_cache[key] = (pos, self.reference_points(spatial_shapes, device, dtype))
+            level_ids = torch.cat(
+                [torch.full((h * w,), i, dtype=torch.long, device=device) for i, (h, w) in enumerate(spatial_shapes)]
+            )
+            self._geometry_cache[key] = (pos, self.reference_points(spatial_shapes, device, dtype), level_ids)
         return self._geometry_cache[key]
 
     def forward(self, feats: torch.Tensor):
         levels = self.pyramid(feats)
         spatial_shapes = [(f.shape[-2], f.shape[-1]) for f in levels]
         src = torch.cat([f.flatten(2).transpose(1, 2) for f in levels], 1)  # (B, N, D)
-        pos_base, ref = self._geometry(spatial_shapes, src.device, src.dtype)
-        level_ids = torch.cat([torch.full((h * w,), i, device=src.device) for i, (h, w) in enumerate(spatial_shapes)])
+        pos_base, ref, level_ids = self._geometry(spatial_shapes, src.device, src.dtype)
         pos = (pos_base + self.level_embed.to(src.dtype)[level_ids])[None]
         ref = ref.expand(src.shape[0], -1, -1, -1)
         for layer in self.layers:

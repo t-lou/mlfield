@@ -149,10 +149,11 @@ def parse_args() -> MixPLConfig:
         "train_seed": "Seed training randomness separately from the dataset split (default: unset).",
         "detr_loss_recipe": "Set loss recipe: legacy or experimental improved.",
         "detr_attention": "standard, or deformable for Deformable DETR (much faster convergence; see deformable_*).",
-        "deformable_levels": "Deformable: feature pyramid levels 1-4 (default: 3; fewer is faster).",
+        "deformable_levels": "Deformable: pyramid levels 1-4 (default: 2 = strides 16/32; 3 adds stride 8, ~4x slower).",
         "deformable_points": "Deformable: sampled points per head and level (default: 4).",
         "box_refine": "Deformable: refine boxes layer by layer (default: true).",
         "aux_loss": "Deformable: one-to-one set loss on every decoder layer (default: true).",
+        "deformable_low_memory": "Deformable: recompute sampling in backward; less memory, slower (default: false).",
     }
     names = {
         "detr_variant",
@@ -161,6 +162,7 @@ def parse_args() -> MixPLConfig:
         "deformable_points",
         "box_refine",
         "aux_loss",
+        "deformable_low_memory",
         "gradient_checkpointing",
         "num_classes",
         "data_root",

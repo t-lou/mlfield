@@ -79,6 +79,7 @@ def ms_deform_attn_core(
     sampling_locations: torch.Tensor,
     attention_weights: torch.Tensor,
     max_chunk_bytes: int | None = None,
+    recompute: bool = False,
 ) -> torch.Tensor:
     """Bilinearly sample ``value`` at ``sampling_locations`` and sum with ``attention_weights``.
 
@@ -88,8 +89,12 @@ def ms_deform_attn_core(
         sampling_locations: ``(B, Nq, heads, levels, points, 2)`` normalized to [0, 1] as (x, y).
             Locations outside the map contribute zero (zero padding).
         attention_weights: ``(B, Nq, heads, levels, points)``, already softmax-normalized over levels*points.
-        max_chunk_bytes: memory bound for one chunk of samples (default ``MS_DEFORM_CHUNK_BYTES``). Results are
-            identical for any value; smaller means less memory, and in training one extra sampling pass.
+        max_chunk_bytes: memory bound for one chunk of samples (default ``MS_DEFORM_CHUNK_BYTES``).
+        recompute: training only. Process queries in chunks of at most ``max_chunk_bytes`` and recompute each
+            chunk in backward instead of storing it: much less activation memory for token-heavy encoders
+            (e.g. 3+ levels at high resolution), at the price of one extra sampling pass and more kernel
+            launches. Off by default because it is slower; without it training samples all queries at once.
+            Results are identical either way. Without gradients, chunking only bounds peak memory.
 
     Returns:
         ``(B, Nq, heads * head_dim)``.
@@ -106,12 +111,14 @@ def ms_deform_attn_core(
     grids = (2 * sampling_locations - 1).permute(0, 2, 3, 1, 4, 5).contiguous()
     weights = attention_weights.permute(0, 2, 3, 1, 4).contiguous()
 
+    differentiable = torch.is_grad_enabled() and (value.requires_grad or grids.requires_grad or weights.requires_grad)
     budget = MS_DEFORM_CHUNK_BYTES if max_chunk_bytes is None else max_chunk_bytes
     chunk = max(512, budget // (batch * heads * head_dim * points * levels * grids.element_size()))
-    if chunk >= num_queries:
+    recompute = recompute and differentiable
+    if chunk >= num_queries or (differentiable and not recompute):
+        # training without recompute: a single pass with the largest possible kernels (fastest)
         output = _sample_chunk(value_levels, spatial_shapes, grids, weights)
     else:
-        recompute = torch.is_grad_enabled() and (value.requires_grad or grids.requires_grad or weights.requires_grad)
         pieces = []
         for start in range(0, num_queries, chunk):
             args = (
@@ -147,6 +154,7 @@ class MSDeformAttn(nn.Module):
         self.num_heads = num_heads
         self.num_levels = num_levels
         self.num_points = num_points
+        self.low_memory = False  # set by DeTr from DetrArchConfig.low_memory
         self.sampling_offsets = nn.Linear(embed_dim, num_heads * num_levels * num_points * 2)
         self.attention_weights = nn.Linear(embed_dim, num_heads * num_levels * num_points)
         self.value_proj = nn.Linear(embed_dim, embed_dim)
@@ -210,7 +218,7 @@ class MSDeformAttn(nn.Module):
         else:
             raise ValueError("reference_points must end in 2 (x, y) or 4 (cx, cy, w, h) coordinates")
 
-        output = ms_deform_attn_core(value, spatial_shapes, locations, weights)
+        output = ms_deform_attn_core(value, spatial_shapes, locations, weights, recompute=self.low_memory)
         return self.output_proj(output)
 
 

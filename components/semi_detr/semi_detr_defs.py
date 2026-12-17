@@ -37,10 +37,13 @@ class SemiDETRConfig:
     # "deformable" = Deformable DETR (multi-scale deformable attention, much faster convergence);
     # the options below only apply to it. See components.vit.deformable_transformer.
     detr_attention: str = "standard"  # "standard" or "deformable"
-    deformable_levels: int = 3  # feature pyramid levels (1-4) built from the stride-16 ViT map
+    deformable_levels: int = (
+        2  # pyramid levels from the stride-16 ViT map: 2 = strides 16/32; 3 adds stride 8 (4x tokens)
+    )
     deformable_points: int = 4  # sampled points per attention head and level
     box_refine: bool = True  # iterative box refinement across decoder layers
     aux_loss: bool = True  # one-to-one set loss on every decoder layer (training only)
+    deformable_low_memory: bool = False  # recompute sampling in backward: less memory, slower
 
     # --- data / loading ---
     num_classes: int = 80

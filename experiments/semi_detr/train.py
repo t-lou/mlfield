@@ -149,10 +149,11 @@ def parse_args() -> SemiDETRConfig:
         "eval_interval": "Evaluate on COCO val2017 every N iterations and at the end (default: 5000).",
         "eval_batch_size": "Validation batch size (default: 8).",
         "detr_attention": "standard, or deformable for Deformable DETR (much faster convergence; see deformable_*).",
-        "deformable_levels": "Deformable: feature pyramid levels 1-4 (default: 3; fewer is faster).",
+        "deformable_levels": "Deformable: pyramid levels 1-4 (default: 2 = strides 16/32; 3 adds stride 8, ~4x slower).",
         "deformable_points": "Deformable: sampled points per head and level (default: 4).",
         "box_refine": "Deformable: refine boxes layer by layer (default: true).",
         "aux_loss": "Deformable: one-to-one set loss on every decoder layer (default: true).",
+        "deformable_low_memory": "Deformable: recompute sampling in backward; less memory, slower (default: false).",
     }
     for f in fields(SemiDETRConfig):
         flag = "--" + f.name.replace("_", "-")

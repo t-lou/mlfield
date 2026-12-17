@@ -13,8 +13,8 @@ from components.semi_detr.matching import stage_for_iter
 from components.semi_detr.semi_detr import SemiDETR
 from components.semi_detr.semi_detr_data import InfiniteIterator, build_loader, collate_labeled, collate_unlabeled
 from components.semi_detr.semi_detr_defs import DETRAdapter, SemiDETRConfig, Stage
-from components.vit.detr import optimizer_parameters
 from components.utils.logger import logger
+from components.vit.detr import optimizer_parameters
 from torch.utils.data import Dataset, Sampler
 
 

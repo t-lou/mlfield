@@ -141,8 +141,31 @@ def test_chunked_recomputed_core_matches_unchunked_values_and_gradients():
         value = torch.randn(2, 54, 2, 4, requires_grad=True)
         loc = (torch.rand(2, 700, 2, 2, 3, 2) * 1.2 - 0.1).requires_grad_()
         weights = torch.rand(2, 700, 2, 2, 3).softmax(-1).requires_grad_()
-        out = ms_deform_attn_core(value, shapes, loc, weights, max_chunk_bytes=max_bytes)
+        out = ms_deform_attn_core(
+            value, shapes, loc, weights, max_chunk_bytes=max_bytes, recompute=max_bytes is not None
+        )
         out.square().sum().backward()
         results.append((out, value.grad, loc.grad, weights.grad))
     for plain, chunked in zip(*results):
         torch.testing.assert_close(plain, chunked, atol=1e-5, rtol=1e-5)
+
+
+def test_defaults_are_the_fast_configuration_and_low_memory_is_plumbed_to_attention():
+    arch = DetrArchConfig(attention="deformable")
+    assert arch.deformable_levels == 2 and not arch.low_memory
+    model = DeTr(3, DetrArchConfig(attention="deformable", low_memory=True))
+    attention_modules = [m for m in model.modules() if isinstance(m, MSDeformAttn)]
+    assert attention_modules and all(m.low_memory for m in attention_modules)
+    assert not any(m.low_memory for m in DeTr(3, arch).modules() if isinstance(m, MSDeformAttn))
+
+
+def test_low_memory_training_matches_default_training():
+    grads = []
+    for low_memory in (False, True):
+        torch.manual_seed(1)
+        model = DeTr(3, DetrArchConfig(attention="deformable", deformable_levels=2, low_memory=low_memory)).train()
+        torch.manual_seed(2)
+        out, _ = model(torch.randn(2, 3, 64, 64))
+        out["pred_logits"].square().mean().backward()
+        grads.append(model.encoder.layers[0].self_attn.value_proj.weight.grad.clone())
+    torch.testing.assert_close(grads[0], grads[1])

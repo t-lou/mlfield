@@ -17,6 +17,7 @@ from components.dataset.coco_like_detection_dataset import COCOLikeDetectionData
 from components.utils.checkpoint_io import load_checkpoint
 from components.utils.device import resolve_num_workers
 from components.utils.logger import logger
+from components.vit.deformable_attention import MSDeformAttn
 from components.vit.deformable_transformer import DeformableDecoder, DeformableDetrHead, DeformableEncoder
 from components.vit.teacher_models import TeacherModel, create_teacher_model
 from components.vit.vit_encoder import VitEncoder
@@ -317,10 +318,13 @@ class DetrArchConfig:
     # "standard": dense DETR attention. "deformable": Deformable DETR (multi-scale deformable attention,
     # converges in far fewer epochs). The options below only apply to "deformable".
     attention: str = "standard"
-    deformable_levels: int = 3  # pyramid levels built from the stride-16 ViT map (1-4)
+    deformable_levels: int = (
+        2  # pyramid levels from the stride-16 ViT map (1-4): 2 = strides 16/32; 3 adds stride 8 (4x tokens)
+    )
     deformable_points: int = 4  # sampled points per head and level
     box_refine: bool = True  # iterative box refinement across decoder layers
     aux_loss: bool = True  # train with a loss on every decoder layer
+    low_memory: bool = False  # recompute the encoder's deformable sampling in backward (less memory, slower)
 
     def __post_init__(self):
         if self.attention not in ("standard", "deformable"):
@@ -339,6 +343,7 @@ class DetrArchConfig:
             "deformable_points": self.deformable_points,
             "box_refine": self.box_refine,
             "aux_loss": self.aux_loss,
+            "low_memory": self.low_memory,
         }
 
     @property
@@ -770,6 +775,9 @@ class DeTr(nn.Module):
             )
         self.encoder.gradient_checkpointing = gradient_checkpointing
         self.decoder.gradient_checkpointing = gradient_checkpointing
+        for module in self.modules():
+            if isinstance(module, MSDeformAttn):
+                module.low_memory = getattr(arch, "low_memory", False)
 
         # Keep the frozen teacher out of detector checkpoints and optimizer parameters.
         object.__setattr__(self, "teacher_model", teacher_model)
