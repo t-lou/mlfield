@@ -424,6 +424,79 @@ def test_real_detr_adapter_trains_all_stages(tmp_path, caplog):
     assert all(torch.isfinite(p).all() for p in model.student.parameters())
 
 
+DEFORMABLE_ARCH = dict(
+    vit_base_res=32,
+    vit_patch_size=16,
+    embed_dim=32,
+    num_layers=2,
+    num_heads=4,
+    num_queries=4,
+    attention="deformable",
+    deformable_levels=2,
+    deformable_points=2,
+    box_refine=True,
+    aux_loss=True,
+)
+
+
+def test_deformable_adapter_exposes_aux_outputs_and_supervises_them():
+    adapter = DeTrAdapter(DeTr(num_classes=C, arch=SimpleNamespace(**DEFORMABLE_ARCH))).train()
+    images = torch.randn(2, 3, 32, 32)
+    output = adapter(images)
+    assert len(output.aux_outputs) == 1 and output.query_embeds.shape == (2, 4, 32)
+    head, tail = output.split(1)  # aux outputs follow the batch split used for the two strong views
+    assert head.aux_outputs[0]["pred_boxes"].shape[0] == 1 and tail.aux_outputs[0]["pred_logits"].shape[0] == 1
+    targets = [
+        {"labels": torch.tensor([1]), "boxes": torch.tensor([[0.5, 0.5, 0.3, 0.3]])},
+        {"labels": torch.zeros(0, dtype=torch.long), "boxes": torch.zeros(0, 4)},
+    ]
+    losses = adapter.criterion(output, targets)
+    assert set(losses) == {"loss_ce", "loss_bbox", "loss_giou", "loss_aux"}
+    sum(losses.values()).backward()
+    assert adapter.detr.decoder.layers[0].cross_attn.value_proj.weight.grad is not None
+    assert not adapter.eval()(images).aux_outputs  # evaluation and the teacher use the final layer only
+
+
+def test_deformable_detr_adapter_trains_all_stages(tmp_path, caplog):
+    caplog.set_level("INFO")
+    cfg = SemiDETRConfig(
+        num_classes=C,
+        batch_labeled=2,
+        batch_unlabeled=2,
+        num_workers=0,
+        amp=False,
+        burn_in_iters=1,
+        hybrid_switch_iter=1,
+        total_iters=3,
+        log_interval=1,
+        output_dir=str(tmp_path),
+        score_thr=0.0,
+    )
+    transform = SemiTransform()
+    model = SemiDETR(DeTrAdapter(DeTr(num_classes=C, arch=SimpleNamespace(**DEFORMABLE_ARCH))), cfg)
+    trainer = SemiDETRTrainer(
+        model,
+        cfg,
+        LabeledDataset(FakeBase(True), transform),
+        UnlabeledDataset(FakeBase(False), transform),
+        device="cpu",
+    )
+    trainer.train()
+    output = caplog.text
+    assert "semi_hybrid" in output and "sup_loss_aux" in output and (tmp_path / "final.pt").exists()
+    assert all(torch.isfinite(p).all() for p in model.student.parameters())
+    groups = {g["lr_scale"]: g["lr"] for g in trainer.opt.param_groups}
+    assert groups[0.1] == pytest.approx(groups[1.0] * 0.1)  # sampling offsets / reference points
+
+
+def test_config_builds_deformable_adapter_and_standard_by_default():
+    assert not DeTrAdapter.from_config(SemiDETRConfig(num_classes=C)).detr.deformable
+    adapter = DeTrAdapter.from_config(SemiDETRConfig(num_classes=C, detr_attention="deformable", deformable_levels=1))
+    assert adapter.detr.deformable and adapter.detr.arch.deformable_levels == 1
+    with pytest.raises(ValueError, match="attention"):
+        DeTrAdapter.from_config(SemiDETRConfig(num_classes=C, detr_attention="sparse"))
+
+
 def test_evaluation_interval_model_selection_and_mode(tmp_path, caplog):
     caplog.set_level("INFO")
     cfg = SemiDETRConfig(

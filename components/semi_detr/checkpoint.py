@@ -10,7 +10,7 @@ import yaml
 from components.semi_detr.detr_adapter import DeTrAdapter
 from components.utils.checkpoint_io import load_checkpoint
 from components.utils.logger import logger
-from components.vit.detr import DetrVariant
+from components.vit.detr import DetrVariant, infer_arch_options
 
 
 @dataclass
@@ -64,8 +64,22 @@ def load_detector(checkpoint: str | Path, role: str = "auto", config: str | Path
     if not state:
         raise ValueError(f"{checkpoint} has no {prefix}* weights")
     variant = _infer_variant(state)
-    net = DeTrAdapter.from_variant(variant, state["head.class_head.weight"].shape[0] - 1)
+    arch_options = infer_arch_options(state, DetrVariant[variant].num_heads)
+    net = DeTrAdapter.from_variant(variant, state["head.class_head.weight"].shape[0] - 1, **arch_options)
     net.detr.load_state_dict(state)
     net.eval()
     run_config = read_run_config(checkpoint, None if config is None else Path(config))
     return LoadedDetector(net, role, int(data.get("it", 0)), variant, run_config)
+
+
+def validate_resume_architecture(cfg) -> None:
+    """Resuming needs the same detector architecture as the checkpoint's run config (when there is one)."""
+    if not cfg.resume:
+        return
+    saved = read_run_config(Path(cfg.resume))
+    for name, default in (("detr_attention", "standard"),):
+        if saved and saved.get(name, default) != getattr(cfg, name):
+            raise ValueError(
+                f"Resume requires {name}={saved.get(name, default)!r} as in the checkpoint's run config, "
+                f"got {getattr(cfg, name)!r}"
+            )

@@ -34,6 +34,9 @@ improvement. The 30k control and supervised baseline above share the same 150k
 total budget and learning-rate schedule. Compare their validation curves and
 pseudo-label quality; do not initialize the 10% run from the 90% labeled model.
 Use the corresponding 90% config and separate output directories for that split.
+Deformable DETR (multi-scale deformable attention, converges in far fewer epochs) is an option for every
+method: add --detr-attention deformable (see --deformable-levels / --deformable-points / --box-refine /
+--aux-loss). Keep it identical when resuming; fewer --deformable-levels is faster.
 The experimental --detr-loss-recipe improved changes both supervised and
 pseudo-label set losses (background class weight 0.1 and summed L1 coordinates).
 Compare it with legacy at the same seed and budget, including a supervised-only
@@ -61,7 +64,7 @@ from dataclasses import dataclass, fields
 
 import numpy as np
 import torch
-from components.semi_detr.checkpoint import read_run_config
+from components.semi_detr.checkpoint import read_run_config, validate_resume_architecture
 from components.semi_detr.detr_adapter import DeTrAdapter
 from components.semi_detr.semi_detr_data import LabeledDataset, UnlabeledDataset
 from components.semi_detr.semi_detr_defs import SemiDETRConfig, Stage
@@ -145,9 +148,19 @@ def parse_args() -> MixPLConfig:
         "resample_baselines": "Apply the same labeled resampling to supervised and mean-teacher baselines.",
         "train_seed": "Seed training randomness separately from the dataset split (default: unset).",
         "detr_loss_recipe": "Set loss recipe: legacy or experimental improved.",
+        "detr_attention": "standard, or deformable for Deformable DETR (much faster convergence; see deformable_*).",
+        "deformable_levels": "Deformable: feature pyramid levels 1-4 (default: 3; fewer is faster).",
+        "deformable_points": "Deformable: sampled points per head and level (default: 4).",
+        "box_refine": "Deformable: refine boxes layer by layer (default: true).",
+        "aux_loss": "Deformable: one-to-one set loss on every decoder layer (default: true).",
     }
     names = {
         "detr_variant",
+        "detr_attention",
+        "deformable_levels",
+        "deformable_points",
+        "box_refine",
+        "aux_loss",
         "gradient_checkpointing",
         "num_classes",
         "data_root",
@@ -254,6 +267,7 @@ def main() -> None:
     cfg = parse_args()
     validate_config(cfg)
     validate_resume_loss(cfg)
+    validate_resume_architecture(cfg)
     if cfg.train_seed is not None:
         random.seed(cfg.train_seed)
         np.random.seed(cfg.train_seed)

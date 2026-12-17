@@ -653,3 +653,96 @@ def test_batched_mosaics_match_single_mosaics(height, width):
     empty = {"boxes": torch.zeros(0, 4), "labels": torch.zeros(0, dtype=torch.long)}
     for mosaic, chosen in zip(result, selection):
         torch.testing.assert_close(mosaic, pseudo_mosaic(list(pool[chosen]), [empty] * 4)[0])
+
+
+DEFORMABLE_ARCH = dict(
+    vit_base_res=64,
+    vit_patch_size=16,
+    embed_dim=32,
+    num_layers=2,
+    num_heads=4,
+    num_queries=4,
+    attention="deformable",
+    deformable_levels=2,
+    deformable_points=2,
+    box_refine=True,
+    aux_loss=True,
+)
+
+
+def test_cli_exposes_deformable_options(tmp_path):
+    dump_yaml(MixPLConfig(), tmp_path / "mixed.yaml")
+    argv = [
+        "train.py",
+        "--detr-attention",
+        "deformable",
+        "--deformable-levels",
+        "2",
+        "--deformable-points",
+        "3",
+        "--box-refine",
+        "false",
+        "--aux-loss",
+        "false",
+        "--path-config",
+        str(tmp_path / "mixed.yaml"),
+    ]
+    with patch.object(sys, "argv", argv):
+        cfg = parse_args()
+    assert (cfg.detr_attention, cfg.deformable_levels, cfg.deformable_points) == ("deformable", 2, 3)
+    assert not cfg.box_refine and not cfg.aux_loss
+    adapter = DeTrAdapter.from_config(cfg)
+    assert adapter.detr.deformable and adapter.detr.arch.deformable_points == 3 and not adapter.detr.aux_loss
+
+
+@pytest.mark.parametrize("method", ["mixpl", "mean-teacher"])
+def test_deformable_detr_trains_mixpl_and_mean_teacher(tmp_path, method):
+    cfg = MixPLConfig(
+        method=method,
+        detr_attention="deformable",
+        num_classes=C,
+        batch_labeled=2,
+        batch_unlabeled=2,
+        num_workers=0,
+        pin_memory=False,
+        amp=False,
+        burn_in_iters=1,
+        total_iters=3,
+        resample_power=0,
+        output_dir=str(tmp_path),
+        score_thr=0.0,
+    )
+    detector = DeTrAdapter(DeTr(num_classes=C, arch=SimpleNamespace(**DEFORMABLE_ARCH)))
+    trainers = []
+    train = MeanTeacherTrainer.train
+
+    def capture(trainer):
+        trainers.append(trainer)
+        train(trainer)
+
+    with (
+        patch("experiments.mixed_pl.train.parse_args", return_value=cfg),
+        patch("experiments.mixed_pl.train.build_datasets", return_value=(FakeBase(True), FakeBase(False))),
+        patch("experiments.mixed_pl.train.build_detr", return_value=detector),
+        patch("experiments.mixed_pl.train.build_evaluator", return_value=None),
+        patch.object(MeanTeacherTrainer, "train", capture),
+        patch("torch.cuda.is_available", return_value=False),
+    ):
+        main()
+    model = trainers[0].model
+    assert model.teacher_ready and not model.teacher.detr.training
+    assert all(torch.isfinite(p).all() for p in model.student.parameters())
+    # offsets / reference points keep a 0.1x learning rate under the scheduler
+    groups = {g["lr_scale"]: g["lr"] for g in trainers[0].opt.param_groups}
+    assert groups[0.1] == pytest.approx(groups[1.0] * 0.1)
+
+
+def test_resume_rejects_changed_attention_before_loading_data(tmp_path):
+    dump_yaml(MixPLConfig(detr_attention="deformable"), tmp_path / "config.yaml")
+    cfg = MixPLConfig(resume=str(tmp_path / "iter.pt"), output_dir=str(tmp_path), detr_attention="standard")
+    with (
+        patch("experiments.mixed_pl.train.parse_args", return_value=cfg),
+        patch("experiments.mixed_pl.train.build_datasets", side_effect=AssertionError("must fail before loading data")),
+        pytest.raises(ValueError, match="detr_attention"),
+    ):
+        main()

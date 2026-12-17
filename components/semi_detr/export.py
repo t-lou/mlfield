@@ -48,6 +48,7 @@ def export_detector_onnx(
     metadata = {
         "image_size": str(image_size),
         "variant": detector.variant,
+        "attention": "deformable" if detector.net.detr.deformable else "standard",
         "role": detector.role,
         "iteration": str(detector.iteration),
         "num_classes": str(detector.net.num_classes),

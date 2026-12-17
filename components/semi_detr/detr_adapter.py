@@ -1,10 +1,12 @@
 """Adapter for ``components.vit.detr.DeTr`` (softmax logits with no-object class last).
 
 DeTr's own forward returns only (out, distill_loss) and hides the decoder features, so the adapter
-re-runs the submodules (backbone -> encoder -> decoder -> head) to expose ``query_embeds`` (needed for
-cross-view query consistency). Notes:
+re-runs the backbone and ``DeTr.decode`` to expose ``query_embeds`` (needed for cross-view query
+consistency). Notes:
   * DeTr has no padding-mask support: use fixed-size inputs (e.g. DetrTrainConfig.image_size); masks are ignored.
-  * No aux outputs -> one-to-many / one-to-one losses act on the final layer only.
+  * Standard attention has no aux outputs. Deformable attention (``attention="deformable"``) returns per-layer
+    ``aux_outputs`` while training when ``aux_loss`` is set; the one-to-one set loss supervises them, while the
+    one-to-many loss, consistency loss and pseudo labels use the final layer only.
   * Teacher feature distillation is not used: build DeTr with ``teacher_model=None`` (an attached teacher
     would also be deep-copied into the EMA teacher).
 """
@@ -25,17 +27,6 @@ from components.vit.detr import (
     HungarianMatcher,
     SetCriterion,
 )
-
-
-class _FixedMatcher(nn.Module):
-    """Hands precomputed indices to SetCriterion so it does not run (and sync on) the matcher again."""
-
-    def __init__(self, indices):
-        super().__init__()
-        self.indices = indices
-
-    def forward(self, *_):
-        return self.indices
 
 
 class DeTrAdapter(DETRAdapter):
@@ -59,9 +50,26 @@ class DeTrAdapter(DETRAdapter):
         self._mask_checked = False
 
     @classmethod
-    def from_variant(cls, variant: str, num_classes: int, gradient_checkpointing: bool = False) -> DeTrAdapter:
-        arch = DetrArchConfig(variant=DetrVariant[variant])
+    def from_variant(
+        cls, variant: str, num_classes: int, gradient_checkpointing: bool = False, **arch_options
+    ) -> DeTrAdapter:
+        """``arch_options``: further ``DetrArchConfig`` fields, e.g. ``attention="deformable"``."""
+        arch = DetrArchConfig(variant=DetrVariant[variant], **arch_options)
         return cls(DeTr(num_classes=num_classes, arch=arch, gradient_checkpointing=gradient_checkpointing))
+
+    @classmethod
+    def from_config(cls, cfg) -> DeTrAdapter:
+        """Build from a ``SemiDETRConfig`` (``detr_variant``, ``detr_attention``, ``deformable_*``, ...)."""
+        return cls.from_variant(
+            cfg.detr_variant,
+            cfg.num_classes,
+            cfg.gradient_checkpointing,
+            attention=cfg.detr_attention,
+            deformable_levels=cfg.deformable_levels,
+            deformable_points=cfg.deformable_points,
+            box_refine=cfg.box_refine,
+            aux_loss=cfg.aux_loss,
+        )
 
     # ------------------------------------------------------------------ contract
     def class_probs(self, output: DETROutput) -> Tensor:
@@ -80,24 +88,32 @@ class DeTrAdapter(DETRAdapter):
             feats = checkpoint(d.backbone.forward_detr, images, use_reentrant=False)
         else:
             feats = d.backbone.forward_detr(images)  # (B, C, H, W)
-        out, hs = d.decode(feats)  # hs: (B, Q, D); works for standard and deformable attention
-        return DETROutput(out["pred_logits"], out["pred_boxes"], query_embeds=hs)
+        with_aux = d.training and d.aux_loss
+        out, hs = d.decode(feats, with_aux=with_aux)  # hs: (B, Q, D); standard or deformable attention
+        return DETROutput(
+            out["pred_logits"], out["pred_boxes"], query_embeds=hs, aux_outputs=out.get("aux_outputs", [])
+        )
 
     def criterion(self, output: DETROutput, targets: list[Target], indices=None) -> dict[str, Tensor]:
         c = self.criterion_impl
         if indices is None:
             indices = self.hungarian_match(output, targets)
-        real = c.matcher
-        c.matcher = _FixedMatcher(indices)
-        try:
-            res = c({"pred_logits": output.pred_logits.float(), "pred_boxes": output.pred_boxes.float()}, targets)
-        finally:
-            c.matcher = real
-        return {
+        res = c._layer_loss(
+            {"pred_logits": output.pred_logits.float(), "pred_boxes": output.pred_boxes.float()},
+            targets,
+            indices=indices,
+        )
+        losses = {
             "loss_ce": c.ce_weight * res["loss_ce"],
             "loss_bbox": c.bbox_weight * res["loss_bbox"],
             "loss_giou": c.giou_weight * res["loss_giou"],
         }
+        if output.aux_outputs:
+            # intermediate decoder layers: matched on their own, all in one device->host transfer
+            aux = [{k: v.float() for k, v in layer.items()} for layer in output.aux_outputs]
+            aux_indices = c._match_all_layers(aux, targets)
+            losses["loss_aux"] = sum(c._layer_loss(a, targets, indices=i)["loss"] for a, i in zip(aux, aux_indices))
+        return losses
 
     @torch.no_grad()
     def hungarian_match(self, output: DETROutput, targets: list[Target], costs=None):

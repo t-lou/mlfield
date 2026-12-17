@@ -34,6 +34,13 @@ class SemiDETRConfig:
     # --- detector ---
     detr_variant: str = "S"  # components.vit.detr.DetrVariant name: S / M / L / XL
     gradient_checkpointing: bool = False
+    # "deformable" = Deformable DETR (multi-scale deformable attention, much faster convergence);
+    # the options below only apply to it. See components.vit.deformable_transformer.
+    detr_attention: str = "standard"  # "standard" or "deformable"
+    deformable_levels: int = 3  # feature pyramid levels (1-4) built from the stride-16 ViT map
+    deformable_points: int = 4  # sampled points per attention head and level
+    box_refine: bool = True  # iterative box refinement across decoder layers
+    aux_loss: bool = True  # one-to-one set loss on every decoder layer (training only)
 
     # --- data / loading ---
     num_classes: int = 80

@@ -191,3 +191,36 @@ def test_evaluation_recovers_ground_truth_in_original_pixels(checkpoint, tmp_pat
     assert pseudo["image_id"] == 9 and pseudo["category_id"] == 5
     assert pseudo["bbox"] == pytest.approx([20, 10, 60, 40])
     assert (tmp_path / "out" / "images" / "9.jpg").exists()
+
+
+def test_deformable_checkpoint_reloads_and_exports_to_onnx(tmp_path):
+    torch.manual_seed(0)
+    options = {"attention": "deformable", "deformable_levels": 2, "deformable_points": 3, "box_refine": False}
+    student = DeTrAdapter.from_variant("S", 3, **options)
+    for name, p in student.detr.named_parameters():  # make the sampling offsets matter
+        if "sampling_offsets.weight" in name or "attention_weights.weight" in name:
+            torch.nn.init.normal_(p, std=0.05)
+    weights = {f"student.detr.{k}": v for k, v in student.detr.state_dict().items()}
+    path = tmp_path / "final.pt"
+    torch.save({"it": 3, "model": weights, "opt": {}, "teacher_ready": False}, path)
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump({"image_size": 64}))
+    loaded = load_detector(path)
+    arch = loaded.net.detr.arch
+    assert (arch.attention, arch.deformable_levels, arch.deformable_points, arch.box_refine) == (
+        "deformable",
+        2,
+        3,
+        False,
+    )
+    images = torch.rand(2, 3, 64, 64)
+    with torch.no_grad():
+        torch.testing.assert_close(student.eval()(images).pred_boxes, loaded.net(images).pred_boxes)
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    onnx_path = export_detector_onnx(loaded, tmp_path / "model.onnx", 64)
+    assert read_onnx_metadata(onnx_path)["attention"] == "deformable"
+    for batch in (1, 3):  # dynamic batch axis
+        assert (
+            max(check_onnx_parity(loaded, onnx_path, (torch.rand(batch, 3, 64, 64) * 255).to(torch.uint8)).values())
+            < 1e-3
+        )

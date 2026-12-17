@@ -236,8 +236,25 @@ def _outputs_to_float(outputs):
     return result
 
 
-def _optimizer_parameters(model, learning_rate: float):
-    """Deformable attention trains its sampling offsets and reference points at 0.1x the learning rate."""
+def infer_arch_options(state: dict, num_heads: int) -> dict:
+    """``DetrArchConfig`` keyword arguments that reproduce the attention type stored in a ``DeTr`` state dict."""
+    if "decoder.reference_points.weight" not in state:
+        return {}
+    levels = state["encoder.level_embed"].shape[0]
+    offsets = state["decoder.layers.0.cross_attn.sampling_offsets.weight"].shape[0]
+    return {
+        "attention": "deformable",
+        "deformable_levels": levels,
+        "deformable_points": offsets // (num_heads * levels * 2),
+        "box_refine": "head.bbox_heads.1.0.weight" in state,
+    }
+
+
+def optimizer_parameters(model, learning_rate: float):
+    """Deformable attention trains its sampling offsets and reference points at 0.1x the learning rate.
+
+    Returns the parameters, or two groups carrying ``lr_scale`` (1.0 / 0.1) so that schedulers which set
+    ``group["lr"]`` themselves can keep the ratio: ``group["lr"] = base_lr * group.get("lr_scale", 1.0)``."""
     slow = [
         p
         for n, p in model.named_parameters()
@@ -247,7 +264,10 @@ def _optimizer_parameters(model, learning_rate: float):
         return model.parameters()
     slow_ids = {id(p) for p in slow}
     fast = [p for p in model.parameters() if id(p) not in slow_ids]
-    return [{"params": fast, "lr": learning_rate}, {"params": slow, "lr": learning_rate * 0.1}]
+    return [
+        {"params": fast, "lr": learning_rate, "lr_scale": 1.0},
+        {"params": slow, "lr": learning_rate * 0.1, "lr_scale": 0.1},
+    ]
 
 
 def _create_detr_optimization(model, num_classes: int, recipe: str, learning_rate: float | None = None):
@@ -263,7 +283,7 @@ def _create_detr_optimization(model, num_classes: int, recipe: str, learning_rat
         background_weight=0.1 if recipe == "improved" else 1.0,
         bbox_coordinate_sum=recipe == "improved",
     )
-    parameters = _optimizer_parameters(model, learning_rate)
+    parameters = optimizer_parameters(model, learning_rate)
     optimizer = (
         torch.optim.AdamW(parameters, lr=learning_rate, weight_decay=1e-4)
         if recipe == "improved"
@@ -700,7 +720,10 @@ class DeTr(nn.Module):
             add_cls_token=False,
         )
 
-        if arch.deformable:
+        # arch may be any object with the DetrArchConfig fields (tests pass SimpleNamespace); default: standard
+        self.deformable = getattr(arch, "attention", "standard") == "deformable"
+        self.aux_loss = self.deformable and getattr(arch, "aux_loss", True)
+        if self.deformable:
             # Pyramid + multi-scale deformable encoder, deformable decoder with reference points
             self.encoder = DeformableEncoder(
                 embed_dim=arch.embed_dim,
@@ -789,7 +812,7 @@ class DeTr(nn.Module):
         Returns ``(outputs, query_embeds)``; ``outputs`` holds ``pred_logits`` / ``pred_boxes`` of the last
         layer and, for deformable attention with ``with_aux``, ``aux_outputs`` for the earlier layers.
         """
-        if not self.arch.deformable:
+        if not self.deformable:
             hs = self.decoder(self.encoder(feats.flatten(2).transpose(1, 2)))
             return self.head(hs), hs
         memory, spatial_shapes = self.encoder(feats)
@@ -818,7 +841,7 @@ class DeTr(nn.Module):
         )  # (B, C, H, W)
         B, C, H, W = feats.shape
 
-        out, _ = self.decode(feats, with_aux=self.training and self.arch.deformable and self.arch.aux_loss)
+        out, _ = self.decode(feats, with_aux=self.training and self.aux_loss)
 
         distill_loss = feats.new_zeros(())
         if self.teacher_model is not None and with_teacher:

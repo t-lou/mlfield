@@ -13,6 +13,7 @@ from components.semi_detr.matching import stage_for_iter
 from components.semi_detr.semi_detr import SemiDETR
 from components.semi_detr.semi_detr_data import InfiniteIterator, build_loader, collate_labeled, collate_unlabeled
 from components.semi_detr.semi_detr_defs import DETRAdapter, SemiDETRConfig, Stage
+from components.vit.detr import optimizer_parameters
 from components.utils.logger import logger
 from torch.utils.data import Dataset, Sampler
 
@@ -50,7 +51,10 @@ class SemiDETRTrainer:
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
         self.opt = torch.optim.AdamW(
-            model.student.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay, fused=self.device.type == "cuda"
+            optimizer_parameters(model.student, cfg.lr),  # deformable offsets / reference points: 0.1x lr
+            lr=cfg.lr,
+            weight_decay=cfg.weight_decay,
+            fused=self.device.type == "cuda",
         )
         self.it = 0
         os.makedirs(cfg.output_dir, exist_ok=True)
@@ -164,7 +168,7 @@ class SemiDETRTrainer:
             if stage != Stage.BURN_IN and not m.teacher_ready:
                 m.init_teacher()
             for g in self.opt.param_groups:
-                g["lr"] = self._lr(self.it)
+                g["lr"] = self._lr(self.it) * g.get("lr_scale", 1.0)
 
             data_started = time.perf_counter()
             lab = next(self.lab_it).to(self.device)

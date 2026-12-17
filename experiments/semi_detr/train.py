@@ -35,6 +35,7 @@ from dataclasses import fields
 import torch
 from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset, Mode
 from components.dataset.image_only_dataset import ImageOnlyFolderDataset
+from components.semi_detr.checkpoint import validate_resume_architecture
 from components.semi_detr.detr_adapter import DeTrAdapter
 from components.semi_detr.semi_detr import SemiDETR
 from components.semi_detr.semi_detr_data import LabeledDataset, UnlabeledDataset
@@ -50,7 +51,7 @@ from torchvision.transforms import Compose, PILToTensor, Resize
 
 
 def build_detr(cfg: SemiDETRConfig) -> DeTrAdapter:
-    return DeTrAdapter.from_variant(cfg.detr_variant, cfg.num_classes, cfg.gradient_checkpointing)
+    return DeTrAdapter.from_config(cfg)
 
 
 class _COCOLabeledBase(Dataset):
@@ -147,6 +148,11 @@ def parse_args() -> SemiDETRConfig:
         "total_iters": "Total training iterations (default: 120000).",
         "eval_interval": "Evaluate on COCO val2017 every N iterations and at the end (default: 5000).",
         "eval_batch_size": "Validation batch size (default: 8).",
+        "detr_attention": "standard, or deformable for Deformable DETR (much faster convergence; see deformable_*).",
+        "deformable_levels": "Deformable: feature pyramid levels 1-4 (default: 3; fewer is faster).",
+        "deformable_points": "Deformable: sampled points per head and level (default: 4).",
+        "box_refine": "Deformable: refine boxes layer by layer (default: true).",
+        "aux_loss": "Deformable: one-to-one set loss on every decoder layer (default: true).",
     }
     for f in fields(SemiDETRConfig):
         flag = "--" + f.name.replace("_", "-")
@@ -177,6 +183,7 @@ def main() -> None:
     cfg = parse_args()
     if cfg.image_size < 1:
         raise ValueError("image_size must be positive")
+    validate_resume_architecture(cfg)
     configure_logger("semi_detr", log_dir=cfg.output_dir)
     dump_yaml(cfg, Path(cfg.output_dir) / "config.yaml")
     logger.info("Config: %s", cfg)

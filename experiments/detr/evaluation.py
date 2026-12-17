@@ -7,7 +7,7 @@ from components.semi_detr.checkpoint import load_detector
 from components.semi_detr.semi_detr_defs import DETROutput, SemiDETRConfig
 from components.utils.checkpoint_io import load_checkpoint
 from components.utils.logger import logger
-from components.vit.detr import DeTr, DetrArchConfig, DetrVariant
+from components.vit.detr import DeTr, DetrArchConfig, DetrVariant, infer_arch_options
 from experiments.semi_detr.evaluation import COCOEvaluator
 
 
@@ -89,16 +89,7 @@ def load_model(checkpoint_path, device="cpu", image_size=None, backbone_checkpoi
             base_grid = int(grid**0.5)
             if base_grid**2 != grid:
                 raise ValueError("DETR positional embeddings must form a square grid")
-            arch_options = {}
-            if "decoder.reference_points.weight" in state:  # Deformable DETR checkpoint
-                levels = state["encoder.level_embed"].shape[0]
-                offsets = state["decoder.layers.0.cross_attn.sampling_offsets.weight"].shape[0]
-                arch_options = {
-                    "attention": "deformable",
-                    "deformable_levels": levels,
-                    "deformable_points": offsets // (variants[0].num_heads * levels * 2),
-                    "box_refine": "head.bbox_heads.1.0.weight" in state,
-                }
+            arch_options = infer_arch_options(state, variants[0].num_heads)
             model = DeTr(
                 num_classes=state["head.class_head.weight"].shape[0] - 1,
                 arch=DetrArchConfig(
