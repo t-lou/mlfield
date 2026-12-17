@@ -4,6 +4,7 @@ New runs use the improved recipe; resumes retain the saved recipe. It uses
 AdamW, a downweighted no-object class, summed coordinate L1 and gradient clipping.
 Compare COCO AP with a separately trained legacy baseline; improvement is not
 guaranteed. The detector starts from random weights, including with distillation.
+``--attention deformable`` swaps in Deformable DETR (components.vit.deformable_*), which trains much faster.
 Resume with the same recipe; the evaluator runs a separate validation pass.
 """
 
@@ -21,6 +22,7 @@ from components.vit.detr import (
     _create_detection_loaders,
     _create_detr_optimization,
     _evaluate_validation_proxy,
+    _outputs_to_float,
     _resolve_training_recipe,
     _restore_training_state,
 )
@@ -65,6 +67,11 @@ def train(  # noqa: C901
     eval_with_teacher: bool = True,
     recipe: str | None = None,
     eval_map_every: int = 1,
+    attention: str = "standard",
+    deformable_levels: int = 3,
+    deformable_points: int = 4,
+    box_refine: bool = True,
+    aux_loss: bool = True,
 ):
     """Train flexible DETR with optional knowledge distillation.
 
@@ -100,6 +107,12 @@ def train(  # noqa: C901
         recipe: Defaults to "improved" for a new run, or the checkpoint recipe on
             resume. Explicit "legacy" preserves the old SGD / unweighted loss.
         eval_map_every: Evaluate COCO AP every N epochs and at the end; 0 disables it.
+        attention: "standard" (dense DETR attention) or "deformable" (Deformable DETR: multi-scale
+            deformable attention, converges in far fewer epochs).
+        deformable_levels: Feature pyramid levels (1-4; 3 = strides 8/16/32) built from the stride-16 ViT map.
+        deformable_points: Sampled points per attention head and level.
+        box_refine: Refine boxes layer by layer in the deformable decoder.
+        aux_loss: Also supervise every intermediate deformable decoder layer.
     """
 
     torch.manual_seed(seed)
@@ -155,7 +168,14 @@ def train(  # noqa: C901
     train_loader, val_loader = _create_detection_loaders(data_root, batch_size, num_workers, seed, image_size)
 
     # Create model with flexible architecture
-    arch = DetrArchConfig(variant=detr_variant)
+    arch = DetrArchConfig(
+        variant=detr_variant,
+        attention=attention,
+        deformable_levels=deformable_levels,
+        deformable_points=deformable_points,
+        box_refine=box_refine,
+        aux_loss=aux_loss,
+    )
     model = DeTr(
         num_classes=num_classes,
         arch=arch,
@@ -183,6 +203,14 @@ def train(  # noqa: C901
         logger.info(f"Training DETR-{variant} with {teacher_model.model_name} teacher")
         logger.info("  Distillation enabled; compare against the no-teacher baseline to measure its benefit")
 
+    if arch.deformable:
+        logger.info(
+            "Deformable attention: %d levels, %d points, box_refine=%s, aux_loss=%s",
+            deformable_levels,
+            deformable_points,
+            box_refine,
+            aux_loss,
+        )
     logger.info("Training recipe: %s; learning rate: %.2g", recipe, optimizer.param_groups[0]["lr"])
     if recipe == "legacy":
         logger.warning(
@@ -220,7 +248,7 @@ def train(  # noqa: C901
 
             # Matching (Hungarian assignment) and GIoU are precision-sensitive, so run
             # the loss computation in fp32 even though the model forward ran under AMP.
-            predictions_fp32 = {k: v.float() for k, v in predictions.items()}
+            predictions_fp32 = _outputs_to_float(predictions)
             detection_loss = criterion(predictions_fp32, targets)["loss"]
             loss = detection_loss + distill_weight * distill_loss.float()
 
@@ -297,6 +325,7 @@ def train(  # noqa: C901
                 "val_diagnostics": diagnostics,
                 "detector_config": {
                     "variant": variant,
+                    **arch.to_dict(),
                     "image_size": image_size,
                     "num_classes": num_classes,
                     "category_ids": train_loader.dataset.category_ids,
@@ -361,6 +390,16 @@ def main():
         choices=("legacy", "improved"),
         help="Default: improved for new runs; saved recipe when resuming",
     )
+    parser.add_argument(
+        "--attention",
+        choices=("standard", "deformable"),
+        default="standard",
+        help="standard = dense DETR attention; deformable = Deformable DETR (much faster convergence)",
+    )
+    parser.add_argument("--deformable-levels", type=int, default=3, choices=(1, 2, 3, 4), help="Feature pyramid levels")
+    parser.add_argument("--deformable-points", type=int, default=4, help="Sampled points per head and level")
+    parser.add_argument("--no-box-refine", action="store_true", help="Deformable: disable iterative box refinement")
+    parser.add_argument("--no-aux-loss", action="store_true", help="Deformable: only supervise the last decoder layer")
     parser.add_argument("--eval-map-every", type=int, default=1, help="Evaluate COCO AP every N epochs; 0 disables")
     parser.add_argument(
         "--save-dir", type=str, default="detr_checkpoints", help="Directory to save checkpoints and logs"
@@ -396,6 +435,11 @@ def main():
         eval_with_teacher=not args.no_eval_teacher,
         recipe=args.recipe,
         eval_map_every=args.eval_map_every,
+        attention=args.attention,
+        deformable_levels=args.deformable_levels,
+        deformable_points=args.deformable_points,
+        box_refine=not args.no_box_refine,
+        aux_loss=not args.no_aux_loss,
     )
 
 

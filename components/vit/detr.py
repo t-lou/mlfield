@@ -17,6 +17,7 @@ from components.dataset.coco_like_detection_dataset import COCOLikeDetectionData
 from components.utils.checkpoint_io import load_checkpoint
 from components.utils.device import resolve_num_workers
 from components.utils.logger import logger
+from components.vit.deformable_transformer import DeformableDecoder, DeformableDetrHead, DeformableEncoder
 from components.vit.teacher_models import TeacherModel, create_teacher_model
 from components.vit.vit_encoder import VitEncoder
 
@@ -227,6 +228,28 @@ def _resolve_training_recipe(recipe: str | None, save_dir: str | Path, start_epo
     return recipe or "improved"
 
 
+def _outputs_to_float(outputs):
+    """fp32 copy of a DETR output dict, including optional per-layer ``aux_outputs``."""
+    result = {k: v.float() for k, v in outputs.items() if k != "aux_outputs"}
+    if "aux_outputs" in outputs:
+        result["aux_outputs"] = [{k: v.float() for k, v in aux.items()} for aux in outputs["aux_outputs"]]
+    return result
+
+
+def _optimizer_parameters(model, learning_rate: float):
+    """Deformable attention trains its sampling offsets and reference points at 0.1x the learning rate."""
+    slow = [
+        p
+        for n, p in model.named_parameters()
+        if "sampling_offsets" in n or n.endswith("reference_points.weight") or n.endswith("reference_points.bias")
+    ]
+    if not slow:
+        return model.parameters()
+    slow_ids = {id(p) for p in slow}
+    fast = [p for p in model.parameters() if id(p) not in slow_ids]
+    return [{"params": fast, "lr": learning_rate}, {"params": slow, "lr": learning_rate * 0.1}]
+
+
 def _create_detr_optimization(model, num_classes: int, recipe: str, learning_rate: float | None = None):
     if recipe not in ("legacy", "improved"):
         raise ValueError("recipe must be 'legacy' or 'improved'")
@@ -240,10 +263,11 @@ def _create_detr_optimization(model, num_classes: int, recipe: str, learning_rat
         background_weight=0.1 if recipe == "improved" else 1.0,
         bbox_coordinate_sum=recipe == "improved",
     )
+    parameters = _optimizer_parameters(model, learning_rate)
     optimizer = (
-        torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-4)
+        torch.optim.AdamW(parameters, lr=learning_rate, weight_decay=1e-4)
         if recipe == "improved"
-        else torch.optim.SGD(model.parameters(), lr=learning_rate, momentum=0.937, weight_decay=1e-4)
+        else torch.optim.SGD(parameters, lr=learning_rate, momentum=0.937, weight_decay=1e-4)
     )
     return criterion, optimizer
 
@@ -270,6 +294,32 @@ class DetrArchConfig:
     variant: DetrVariant = DetrVariant.S
     vit_patch_size: int = 16
     vit_base_res: int = 224
+    # "standard": dense DETR attention. "deformable": Deformable DETR (multi-scale deformable attention,
+    # converges in far fewer epochs). The options below only apply to "deformable".
+    attention: str = "standard"
+    deformable_levels: int = 3  # pyramid levels built from the stride-16 ViT map (1-4)
+    deformable_points: int = 4  # sampled points per head and level
+    box_refine: bool = True  # iterative box refinement across decoder layers
+    aux_loss: bool = True  # train with a loss on every decoder layer
+
+    def __post_init__(self):
+        if self.attention not in ("standard", "deformable"):
+            raise ValueError("attention must be 'standard' or 'deformable'")
+        if self.deformable_levels not in (1, 2, 3, 4) or self.deformable_points < 1:
+            raise ValueError("deformable_levels must be 1-4 and deformable_points positive")
+
+    @property
+    def deformable(self):
+        return self.attention == "deformable"
+
+    def to_dict(self):
+        return {
+            "attention": self.attention,
+            "deformable_levels": self.deformable_levels,
+            "deformable_points": self.deformable_points,
+            "box_refine": self.box_refine,
+            "aux_loss": self.aux_loss,
+        }
 
     @property
     def embed_dim(self):
@@ -522,10 +572,36 @@ class SetCriterion(nn.Module):
         self.bbox_coordinate_sum = bbox_coordinate_sum
 
     def forward(self, outputs, targets, return_diagnostics=False):
+        aux_outputs = outputs.get("aux_outputs") or []
+        layer_indices = self._match_all_layers([outputs, *aux_outputs], targets)
+        result = self._layer_loss(outputs, targets, return_diagnostics, layer_indices[0])
+        if aux_outputs:
+            # deep supervision: every intermediate decoder layer is matched and penalized separately
+            loss_aux = sum(
+                self._layer_loss(aux, targets, indices=indices)["loss"]
+                for aux, indices in zip(aux_outputs, layer_indices[1:])
+            )
+            result["loss_aux"] = loss_aux
+            result["loss"] = result["loss"] + loss_aux
+        return result
+
+    def _match_all_layers(self, layers, targets):
+        """Hungarian indices for every layer. Costs are built on the device and moved to the host in one
+        transfer, instead of one blocking GPU->CPU sync per decoder layer."""
+        if len(layers) == 1 or not (hasattr(self.matcher, "matching_cost") and hasattr(self.matcher, "solve")):
+            return [
+                None if len(layers) == 1 else self.matcher(l["pred_logits"], l["pred_boxes"], targets) for l in layers
+            ]
+        costs = [c for l in layers for c in self.matcher.matching_cost(l["pred_logits"], l["pred_boxes"], targets)]
+        solved = self.matcher.solve(costs, torch.device("cpu"))
+        return [solved[i * len(targets) : (i + 1) * len(targets)] for i in range(len(layers))]
+
+    def _layer_loss(self, outputs, targets, return_diagnostics=False, indices=None):
         pred_logits = outputs["pred_logits"]
         pred_boxes = outputs["pred_boxes"]
 
-        indices = self.matcher(pred_logits, pred_boxes, targets)
+        if indices is None:
+            indices = self.matcher(pred_logits, pred_boxes, targets)
 
         bs, num_queries = pred_logits.shape[:2]
         device = pred_logits.device
@@ -624,28 +700,53 @@ class DeTr(nn.Module):
             add_cls_token=False,
         )
 
-        # Transformer encoder: processes image feature sequence
-        self.encoder = DetrEncoder(
-            embed_dim=arch.embed_dim,
-            num_layers=arch.num_layers,
-            num_heads=arch.num_heads,
-        )
+        if arch.deformable:
+            # Pyramid + multi-scale deformable encoder, deformable decoder with reference points
+            self.encoder = DeformableEncoder(
+                embed_dim=arch.embed_dim,
+                num_layers=arch.num_layers,
+                num_heads=arch.num_heads,
+                num_levels=arch.deformable_levels,
+                num_points=arch.deformable_points,
+            )
+            self.decoder = DeformableDecoder(
+                embed_dim=arch.embed_dim,
+                num_queries=arch.num_queries,
+                num_layers=arch.num_layers,
+                num_heads=arch.num_heads,
+                num_levels=arch.deformable_levels,
+                num_points=arch.deformable_points,
+                box_refine=arch.box_refine,
+            )
+            self.head = DeformableDetrHead(
+                num_classes=num_classes,
+                embed_dim=arch.embed_dim,
+                num_layers=arch.num_layers,
+                box_refine=arch.box_refine,
+            )
+        else:
+            # Transformer encoder: processes image feature sequence
+            self.encoder = DetrEncoder(
+                embed_dim=arch.embed_dim,
+                num_layers=arch.num_layers,
+                num_heads=arch.num_heads,
+            )
 
-        # Transformer decoder: generates object predictions
-        self.decoder = DetrDecoder(
-            embed_dim=arch.embed_dim,
-            num_queries=arch.num_queries,
-            num_layers=arch.num_layers,
-            num_heads=arch.num_heads,
-        )
+            # Transformer decoder: generates object predictions
+            self.decoder = DetrDecoder(
+                embed_dim=arch.embed_dim,
+                num_queries=arch.num_queries,
+                num_layers=arch.num_layers,
+                num_heads=arch.num_heads,
+            )
+
+            # Prediction head: classifies and regresses bounding boxes
+            self.head = DetrHead(
+                num_classes=num_classes,
+                embed_dim=arch.embed_dim,
+            )
         self.encoder.gradient_checkpointing = gradient_checkpointing
         self.decoder.gradient_checkpointing = gradient_checkpointing
-
-        # Prediction head: classifies and regresses bounding boxes
-        self.head = DetrHead(
-            num_classes=num_classes,
-            embed_dim=arch.embed_dim,
-        )
 
         # Keep the frozen teacher out of detector checkpoints and optimizer parameters.
         object.__setattr__(self, "teacher_model", teacher_model)
@@ -682,6 +783,23 @@ class DeTr(nn.Module):
             self.teacher_model.to(next(self.backbone.parameters()).device)
         return self
 
+    def decode(self, feats, with_aux: bool = False):
+        """Run encoder, decoder and head on a backbone feature map ``(B, C, H, W)``.
+
+        Returns ``(outputs, query_embeds)``; ``outputs`` holds ``pred_logits`` / ``pred_boxes`` of the last
+        layer and, for deformable attention with ``with_aux``, ``aux_outputs`` for the earlier layers.
+        """
+        if not self.arch.deformable:
+            hs = self.decoder(self.encoder(feats.flatten(2).transpose(1, 2)))
+            return self.head(hs), hs
+        memory, spatial_shapes = self.encoder(feats)
+        hidden, boxes = self.decoder(memory, spatial_shapes, self.head.bbox_heads)
+        logits = self.head.classify(hidden)
+        out = {"pred_logits": logits[-1], "pred_boxes": boxes[-1]}
+        if with_aux and len(hidden) > 1:
+            out["aux_outputs"] = [{"pred_logits": l, "pred_boxes": b} for l, b in zip(logits[:-1], boxes[:-1])]
+        return out, hidden[-1]
+
     def forward(self, imgs, with_teacher: bool = True):
         """Forward pass with optional teacher distillation.
 
@@ -699,11 +817,8 @@ class DeTr(nn.Module):
             else self.backbone.forward_detr(imgs)
         )  # (B, C, H, W)
         B, C, H, W = feats.shape
-        feats_seq = feats.flatten(2).transpose(1, 2)  # (B, HW, C)
 
-        memory = self.encoder(feats_seq)
-        hs = self.decoder(memory)
-        out = self.head(hs)
+        out, _ = self.decode(feats, with_aux=self.training and self.arch.deformable and self.arch.aux_loss)
 
         distill_loss = feats.new_zeros(())
         if self.teacher_model is not None and with_teacher:

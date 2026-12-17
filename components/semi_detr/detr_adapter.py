@@ -80,9 +80,7 @@ class DeTrAdapter(DETRAdapter):
             feats = checkpoint(d.backbone.forward_detr, images, use_reentrant=False)
         else:
             feats = d.backbone.forward_detr(images)  # (B, C, H, W)
-        memory = d.encoder(feats.flatten(2).transpose(1, 2))
-        hs = d.decoder(memory)  # (B, Q, D)
-        out = d.head(hs)
+        out, hs = d.decode(feats)  # hs: (B, Q, D); works for standard and deformable attention
         return DETROutput(out["pred_logits"], out["pred_boxes"], query_embeds=hs)
 
     def criterion(self, output: DETROutput, targets: list[Target], indices=None) -> dict[str, Tensor]:

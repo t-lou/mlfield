@@ -764,3 +764,41 @@ def test_checkpoint_evaluation_and_inference_cli_with_sparse_categories(tmp_path
     annotations.write_text(json.dumps(annotation))
     with pytest.raises(ValueError, match="category IDs"):
         evaluate(path, tmp_path, num_workers=0, device="cpu")
+
+
+@pytest.mark.parametrize("box_refine", [True, False])
+def test_deformable_training_saves_config_resumes_and_reloads(tmp_path, box_refine):
+    from experiments.detr.evaluation import load_model
+
+    images = torch.randn(1, 3, 32, 32)
+    targets = [{"boxes": torch.tensor([[8.0, 8, 8, 8]]), "labels": torch.tensor([0])}]
+    loader = _DetectionLoader([(images, targets, [0])])
+    options = {
+        "batch_size": 1,
+        "image_size": 32,
+        "save_dir": str(tmp_path),
+        "use_amp": False,
+        "eval_map_every": 0,
+        "attention": "deformable",
+        "deformable_levels": 2,
+        "deformable_points": 3,
+        "box_refine": box_refine,
+    }
+    with (
+        patch("experiments.detr.detr.get_device", return_value=torch.device("cpu")),
+        patch("experiments.detr.detr._create_detection_loaders", return_value=(loader, loader)),
+    ):
+        train(epochs=2, **options)
+        saved = torch.load(tmp_path / "epoch_001.pth", weights_only=True)
+        assert saved["detector_config"]["attention"] == "deformable"
+        assert saved["detector_config"]["deformable_points"] == 3
+        groups = saved["optimizer_state_dict"]["param_groups"]
+        assert len(groups) == 2 and groups[1]["lr"] == pytest.approx(groups[0]["lr"] * 0.1)
+        train(epochs=1, start_epoch=1, **options)
+        with pytest.raises(RuntimeError, match="Missing key|Unexpected key|size mismatch"):
+            train(epochs=1, start_epoch=1, **{**options, "attention": "standard"})
+    detector, size, _ = load_model(tmp_path / "epoch_002.pth")
+    assert size == 32 and detector.model.arch.deformable
+    assert detector.model.arch.deformable_levels == 2 and detector.model.arch.deformable_points == 3
+    assert detector.model.arch.box_refine is box_refine
+    assert detector(torch.randn(1, 3, 32, 32)).pred_boxes.shape == (1, 50, 4)
