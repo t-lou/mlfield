@@ -42,10 +42,14 @@ def _infer_variant(state: dict) -> str:
     return matches[0]
 
 
-def load_detector(checkpoint: str | Path, role: str = "auto", config: str | Path | None = None) -> LoadedDetector:
+def load_detector(
+    checkpoint: str | Path, role: str = "auto", config: str | Path | None = None, deformable_impl: str = "kernels"
+) -> LoadedDetector:
     """``role="auto"`` picks what the trainer evaluates: the EMA teacher once it exists, else the student.
 
     Variant and class count are read from the weights, so no config file is required for them.
+    ``deformable_impl`` ("kernels" or "torch") selects the sampling of a deformable detector; it is not stored in
+    the weights and there is no automatic fallback (see ``components.vit.deformable_attention``).
     """
     if role not in ("auto", "teacher", "student"):
         raise ValueError(f"role must be auto, teacher or student, got {role!r}")
@@ -65,7 +69,9 @@ def load_detector(checkpoint: str | Path, role: str = "auto", config: str | Path
         raise ValueError(f"{checkpoint} has no {prefix}* weights")
     variant = _infer_variant(state)
     arch_options = infer_arch_options(state, DetrVariant[variant].num_heads)
-    net = DeTrAdapter.from_variant(variant, state["head.class_head.weight"].shape[0] - 1, **arch_options)
+    net = DeTrAdapter.from_variant(
+        variant, state["head.class_head.weight"].shape[0] - 1, deformable_impl=deformable_impl, **arch_options
+    )
     net.detr.load_state_dict(state)
     net.eval()
     run_config = read_run_config(checkpoint, None if config is None else Path(config))

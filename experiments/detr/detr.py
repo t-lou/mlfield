@@ -73,6 +73,7 @@ def train(  # noqa: C901
     box_refine: bool = True,
     aux_loss: bool = True,
     deformable_low_memory: bool = False,
+    deformable_impl: str = "kernels",
 ):
     """Train flexible DETR with optional knowledge distillation.
 
@@ -115,7 +116,9 @@ def train(  # noqa: C901
         deformable_points: Sampled points per attention head and level.
         box_refine: Refine boxes layer by layer in the deformable decoder.
         aux_loss: Also supervise every intermediate deformable decoder layer.
-        deformable_low_memory: Recompute the encoder's deformable sampling in backward: less memory, slower.
+        deformable_low_memory: Recompute the encoder's deformable sampling in backward: less memory, slower (torch impl).
+        deformable_impl: "kernels" (default) runs the prebuilt hub CUDA kernel (needs `pip install kernels`, CUDA and
+            network for the first download; raises instead of falling back) or "torch" for pure PyTorch.
     """
 
     torch.manual_seed(seed)
@@ -179,6 +182,7 @@ def train(  # noqa: C901
         box_refine=box_refine,
         aux_loss=aux_loss,
         low_memory=deformable_low_memory,
+        deformable_impl=deformable_impl,
     )
     model = DeTr(
         num_classes=num_classes,
@@ -403,7 +407,16 @@ def main():
     parser.add_argument("--deformable-levels", type=int, default=2, choices=(1, 2, 3, 4), help="Feature pyramid levels")
     parser.add_argument("--deformable-points", type=int, default=4, help="Sampled points per head and level")
     parser.add_argument(
-        "--deformable-low-memory", action="store_true", help="Recompute deformable sampling in backward (slower)"
+        "--deformable-low-memory",
+        action="store_true",
+        help="Recompute deformable sampling in backward (slower; torch impl only)",
+    )
+    parser.add_argument(
+        "--deformable-impl",
+        choices=("kernels", "torch"),
+        default="kernels",
+        help="Deformable sampling: kernels = prebuilt hub CUDA kernel (default; needs `pip install kernels` and "
+        "CUDA, raises instead of falling back); torch = pure PyTorch (explicit, slower)",
     )
     parser.add_argument("--no-box-refine", action="store_true", help="Deformable: disable iterative box refinement")
     parser.add_argument("--no-aux-loss", action="store_true", help="Deformable: only supervise the last decoder layer")
@@ -448,6 +461,7 @@ def main():
         box_refine=not args.no_box_refine,
         aux_loss=not args.no_aux_loss,
         deformable_low_memory=args.deformable_low_memory,
+        deformable_impl=args.deformable_impl,
     )
 
 

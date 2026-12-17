@@ -783,6 +783,7 @@ def test_deformable_training_saves_config_resumes_and_reloads(tmp_path, box_refi
         "deformable_levels": 2,
         "deformable_points": 3,
         "box_refine": box_refine,
+        "deformable_impl": "torch",
     }
     with (
         patch("experiments.detr.detr.get_device", return_value=torch.device("cpu")),
@@ -797,7 +798,7 @@ def test_deformable_training_saves_config_resumes_and_reloads(tmp_path, box_refi
         train(epochs=1, start_epoch=1, **options)
         with pytest.raises(RuntimeError, match="Missing key|Unexpected key|size mismatch"):
             train(epochs=1, start_epoch=1, **{**options, "attention": "standard"})
-    detector, size, _ = load_model(tmp_path / "epoch_002.pth")
+    detector, size, _ = load_model(tmp_path / "epoch_002.pth", deformable_impl="torch")
     assert size == 32 and detector.model.arch.deformable
     assert detector.model.arch.deformable_levels == 2 and detector.model.arch.deformable_points == 3
     assert detector.model.arch.box_refine is box_refine

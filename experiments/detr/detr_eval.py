@@ -21,12 +21,19 @@ from experiments.semi_detr.evaluation import COCOEvaluator
 
 
 def evaluate(
-    checkpoint, data_root, image_size=None, batch_size=8, num_workers=4, device=None, backbone_checkpoint=None
+    checkpoint,
+    data_root,
+    image_size=None,
+    batch_size=8,
+    num_workers=4,
+    device=None,
+    backbone_checkpoint=None,
+    deformable_impl="kernels",
 ):
     if batch_size < 1 or num_workers < 0:
         raise ValueError("batch_size must be positive and num_workers non-negative")
     device = torch.device(device) if device else get_device()
-    model, image_size, metadata = load_model(checkpoint, device, image_size, backbone_checkpoint)
+    model, image_size, metadata = load_model(checkpoint, device, image_size, backbone_checkpoint, deformable_impl)
     with (Path(data_root) / "annotations" / "instances_val2017.json").open() as stream:
         category_ids = sorted(category["id"] for category in json.load(stream)["categories"])
     expected_ids = metadata.get("category_ids")
@@ -58,6 +65,12 @@ def main():
     parser.add_argument("--device")
     parser.add_argument("--backbone-checkpoint", help="Override the saved frozen-DINO backbone path")
     parser.add_argument("--output", type=Path, help="Optional JSON metrics file")
+    parser.add_argument(
+        "--deformable-impl",
+        choices=("kernels", "torch"),
+        default="kernels",
+        help="Deformable DETR sampling: hub CUDA kernel (default, no fallback) or pure PyTorch",
+    )
     args = parser.parse_args()
     metrics = evaluate(
         args.checkpoint,
@@ -67,6 +80,7 @@ def main():
         args.num_workers,
         args.device,
         args.backbone_checkpoint,
+        args.deformable_impl,
     )
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

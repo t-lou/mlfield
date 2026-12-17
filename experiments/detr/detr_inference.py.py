@@ -32,12 +32,13 @@ class DETRInference:
         image_size=None,
         data_root=None,
         backbone_checkpoint=None,
+        deformable_impl="kernels",
     ):
         if not 0 <= conf_threshold <= 1:
             raise ValueError("conf_threshold must be between 0 and 1")
         self.device = torch.device(device) if device else get_device()
         self.model, self.image_size, metadata = load_model(
-            checkpoint_path, self.device, image_size, backbone_checkpoint
+            checkpoint_path, self.device, image_size, backbone_checkpoint, deformable_impl
         )
         self.conf_threshold = conf_threshold
         self.category_ids = metadata.get("category_ids")
@@ -116,6 +117,7 @@ def main():
     parser.add_argument("--data-root")
     parser.add_argument("--device")
     parser.add_argument("--backbone-checkpoint")
+    parser.add_argument("--deformable-impl", choices=("kernels", "torch"), default="kernels")
     parser.add_argument("--json-output", type=Path)
     args = parser.parse_args()
     engine = DETRInference(
@@ -125,6 +127,7 @@ def main():
         args.image_size,
         args.data_root,
         args.backbone_checkpoint,
+        args.deformable_impl,
     )
     detections = engine.infer(args.input)
     engine.draw_detections(args.input, detections, args.output)

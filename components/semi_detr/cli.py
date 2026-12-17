@@ -50,7 +50,9 @@ def export_main(description: str, argv: list[str] | None = None) -> Path:
     args = p.parse_args(argv)
     configure_logger("export")
 
-    detector = load_detector(args.checkpoint, args.model, args.config)
+    detector = load_detector(
+        args.checkpoint, args.model, args.config, deformable_impl="torch"
+    )  # ONNX = pure torch graph
     cfg = detector.config
     image_size = _pick(args.image_size, cfg.get("image_size"), 640)
     output = args.output or args.checkpoint.parent / "exports" / f"{args.checkpoint.stem}_{detector.role}.onnx"
@@ -152,6 +154,12 @@ def eval_pseudo_main(description: str, argv: list[str] | None = None) -> dict:  
     p.add_argument("--visualize", type=int, default=20, help="Number of images to draw (0 disables)")
     p.add_argument("--output-dir", type=Path, help="Default: <model dir>/pseudo_eval/<model name>_<subset>")
     p.add_argument("--device")
+    p.add_argument(
+        "--deformable-impl",
+        choices=("kernels", "torch"),
+        default="kernels",
+        help="With --checkpoint of a deformable detector: hub CUDA kernel (default, needs CUDA, no fallback) or torch",
+    )
     args = p.parse_args(argv)
     configure_logger("pseudo_eval")
     device = torch.device(args.device) if args.device else get_device()
@@ -172,7 +180,7 @@ def eval_pseudo_main(description: str, argv: list[str] | None = None) -> dict:  
             return out["scores"], out["labels"], out["pred_boxes"]
 
     else:
-        detector = load_detector(args.checkpoint, args.model, args.config)
+        detector = load_detector(args.checkpoint, args.model, args.config, deformable_impl=args.deformable_impl)
         model_path = args.checkpoint
         cfg, role = detector.config, detector.role
         image_size = cfg.get("image_size", 640)

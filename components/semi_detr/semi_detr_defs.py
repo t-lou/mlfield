@@ -43,7 +43,10 @@ class SemiDETRConfig:
     deformable_points: int = 4  # sampled points per attention head and level
     box_refine: bool = True  # iterative box refinement across decoder layers
     aux_loss: bool = True  # one-to-one set loss on every decoder layer (training only)
-    deformable_low_memory: bool = False  # recompute sampling in backward: less memory, slower
+    deformable_low_memory: bool = False  # recompute sampling in backward: less memory, slower (torch impl only)
+    # "kernels": prebuilt hub CUDA kernel (default; needs `pip install kernels` + CUDA; errors instead of falling
+    # back). "torch": pure PyTorch, the explicit alternative (CPU, no hub access, slower).
+    deformable_impl: str = "kernels"
 
     # --- data / loading ---
     num_classes: int = 80

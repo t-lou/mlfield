@@ -436,6 +436,7 @@ DEFORMABLE_ARCH = dict(
     deformable_points=2,
     box_refine=True,
     aux_loss=True,
+    deformable_impl="torch",
 )
 
 

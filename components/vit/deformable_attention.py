@@ -1,13 +1,21 @@
-"""Multi-scale deformable attention (Deformable DETR, arXiv:2010.04159) in pure PyTorch.
+"""Multi-scale deformable attention (Deformable DETR, arXiv:2010.04159).
 
 Instead of attending to every key, each query samples ``num_points`` locations per head and feature level
 around a reference point and mixes them with learned weights. The cost is linear in the number of tokens,
 which is why Deformable DETR converges in far fewer epochs than dense-attention DETR and handles
-high-resolution / multi-scale features. No custom CUDA kernel is needed: sampling uses ``F.grid_sample``.
+high-resolution / multi-scale features.
+
+Two implementations of the sampling, chosen explicitly (``impl``), never switched automatically:
+
+* ``"kernels"`` (default): the prebuilt CUDA kernel ``kernels-community/deformable-detr`` from the Hugging Face
+  hub, loaded at first use with the ``kernels`` package (``pip install kernels``). Needs network access for the
+  first download (cached afterwards), CUDA tensors and a build matching the installed torch/CUDA. It downloads
+  and runs prebuilt native code from the hub. Any problem raises an error that names the alternative.
+* ``"torch"``: pure PyTorch (``F.grid_sample``). Runs on any device (CPU, ONNX export), but is much slower.
 
 Shared building blocks (used by ``components.vit.deformable_transformer`` and so by DETR):
 
-* ``ms_deform_attn_core``  - the sampling + weighted sum.
+* ``ms_deform_attn_core``  - the sampling + weighted sum (dispatches on ``impl``).
 * ``MSDeformAttn``         - the attention module (offset/weight/value/output projections).
 * ``inverse_sigmoid``, ``sine_position_embedding_2d`` - small helpers.
 """
@@ -20,6 +28,17 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 SpatialShapes = list[tuple[int, int]]  # [(H_l, W_l), ...] per feature level
+
+DEFORMABLE_IMPLS = ("kernels", "torch")
+KERNEL_REPO = "kernels-community/deformable-detr"
+KERNEL_VERSION = 1  # the hub repo's only versioned branch ("v1"); hub kernels must be pinned
+_FALLBACK_HINT = "To use the pure PyTorch implementation, set deformable_impl='torch' (CLI: --deformable-impl torch)."
+
+
+def check_impl(impl: str) -> str:
+    if impl not in DEFORMABLE_IMPLS:
+        raise ValueError(f"deformable_impl must be one of {DEFORMABLE_IMPLS}, got {impl!r}")
+    return impl
 
 
 def inverse_sigmoid(x: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
@@ -73,7 +92,86 @@ def _sample_chunk(value_levels, spatial_shapes, grids, weights):
     return output
 
 
-def ms_deform_attn_core(
+def set_deformable_impl(module: nn.Module, impl: str) -> None:
+    """Explicitly select the sampling implementation of every ``MSDeformAttn`` inside ``module``."""
+    check_impl(impl)
+    for child in module.modules():
+        if isinstance(child, MSDeformAttn):
+            child.impl = impl
+
+
+_KERNEL_OPS = None
+
+
+def get_kernel_ops():
+    """Load the hub kernel once. Raises ``RuntimeError`` (naming the explicit torch option) on any failure."""
+    global _KERNEL_OPS
+    if _KERNEL_OPS is not None:
+        return _KERNEL_OPS
+    try:
+        from kernels import get_kernel
+    except ImportError as error:
+        raise RuntimeError(
+            "deformable_impl='kernels' needs the `kernels` package (pip install kernels). " + _FALLBACK_HINT
+        ) from error
+    try:
+        _KERNEL_OPS = get_kernel(KERNEL_REPO, version=KERNEL_VERSION)
+    except Exception as error:  # download, no matching build for this torch/CUDA/GPU, ...
+        raise RuntimeError(
+            f"Could not load the kernel {KERNEL_REPO} (version {KERNEL_VERSION}): {error}. " + _FALLBACK_HINT
+        ) from error
+    return _KERNEL_OPS
+
+
+def _im2col_step(batch: int, limit: int = 64) -> int:
+    """The kernel processes the batch in steps of ``im2col_step``, which must divide the batch."""
+    return max(step for step in range(1, min(batch, limit) + 1) if batch % step == 0)
+
+
+class _KernelAttention(torch.autograd.Function):
+    """Autograd wrapper around the hub kernel's forward/backward (``ops`` is passed in, so it is testable)."""
+
+    @staticmethod
+    def forward(ctx, ops, value, shapes, level_start, locations, weights, step):
+        ctx.ops, ctx.step = ops, step
+        ctx.save_for_backward(value, shapes, level_start, locations, weights)
+        return ops.ms_deform_attn_forward(value, shapes, level_start, locations, weights, step)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_output):
+        value, shapes, level_start, locations, weights = ctx.saved_tensors
+        grad_value, grad_locations, grad_weights = ctx.ops.ms_deform_attn_backward(
+            value, shapes, level_start, locations, weights, grad_output.contiguous(), ctx.step
+        )
+        return None, grad_value, None, None, grad_locations, grad_weights, None
+
+
+def _ms_deform_attn_kernel(value, spatial_shapes, sampling_locations, attention_weights, ops=None):
+    """Same contract as the torch core; everything is computed in fp32 (the kernel has no bf16)."""
+    if ops is None:
+        if not value.is_cuda:
+            raise RuntimeError(
+                f"deformable_impl='kernels' runs on CUDA tensors only, got {value.device}. " + _FALLBACK_HINT
+            )
+        ops = get_kernel_ops()
+    device = value.device
+    batch, _, heads, head_dim = value.shape
+    shapes = torch.tensor(spatial_shapes, dtype=torch.int64, device=device)
+    level_start = torch.cat((shapes.new_zeros(1), (shapes[:, 0] * shapes[:, 1]).cumsum(0)[:-1]))
+    output = _KernelAttention.apply(
+        ops,
+        value.float().contiguous(),
+        shapes,
+        level_start,
+        sampling_locations.float().contiguous(),
+        attention_weights.float().contiguous(),
+        _im2col_step(batch),
+    )
+    return output.view(batch, -1, heads * head_dim)
+
+
+def ms_deform_attn_core_torch(
     value: torch.Tensor,
     spatial_shapes: SpatialShapes,
     sampling_locations: torch.Tensor,
@@ -132,6 +230,25 @@ def ms_deform_attn_core(
     return output.view(batch, heads * head_dim, num_queries).transpose(1, 2).contiguous()
 
 
+def ms_deform_attn_core(
+    value: torch.Tensor,
+    spatial_shapes: SpatialShapes,
+    sampling_locations: torch.Tensor,
+    attention_weights: torch.Tensor,
+    impl: str = "kernels",
+    max_chunk_bytes: int | None = None,
+    recompute: bool = False,
+) -> torch.Tensor:
+    """Sampling + weighted sum with the implementation named by ``impl`` ("kernels" or "torch"), see the module
+    docstring. There is no automatic fallback: ``"kernels"`` raises if it cannot run. ``max_chunk_bytes`` and
+    ``recompute`` only apply to ``"torch"`` (see ``ms_deform_attn_core_torch``)."""
+    if check_impl(impl) == "kernels":
+        return _ms_deform_attn_kernel(value, spatial_shapes, sampling_locations, attention_weights)
+    return ms_deform_attn_core_torch(
+        value, spatial_shapes, sampling_locations, attention_weights, max_chunk_bytes, recompute
+    )
+
+
 class MSDeformAttn(nn.Module):
     """Multi-scale deformable attention.
 
@@ -144,7 +261,9 @@ class MSDeformAttn(nn.Module):
         padding_mask:     optional ``(B, N)`` bool, True = padding (its values are zeroed).
     """
 
-    def __init__(self, embed_dim: int = 256, num_heads: int = 8, num_levels: int = 4, num_points: int = 4):
+    def __init__(
+        self, embed_dim: int = 256, num_heads: int = 8, num_levels: int = 4, num_points: int = 4, impl: str = "kernels"
+    ):
         super().__init__()
         if embed_dim % num_heads:
             raise ValueError(f"embed_dim ({embed_dim}) must be divisible by num_heads ({num_heads})")
@@ -154,7 +273,8 @@ class MSDeformAttn(nn.Module):
         self.num_heads = num_heads
         self.num_levels = num_levels
         self.num_points = num_points
-        self.low_memory = False  # set by DeTr from DetrArchConfig.low_memory
+        self.low_memory = False  # set by DeTr from DetrArchConfig.low_memory (torch impl only)
+        self.impl = check_impl(impl)  # DeTr overrides it from DetrArchConfig.deformable_impl
         self.sampling_offsets = nn.Linear(embed_dim, num_heads * num_levels * num_points * 2)
         self.attention_weights = nn.Linear(embed_dim, num_heads * num_levels * num_points)
         self.value_proj = nn.Linear(embed_dim, embed_dim)
@@ -218,12 +338,14 @@ class MSDeformAttn(nn.Module):
         else:
             raise ValueError("reference_points must end in 2 (x, y) or 4 (cx, cy, w, h) coordinates")
 
-        output = ms_deform_attn_core(value, spatial_shapes, locations, weights, recompute=self.low_memory)
+        output = ms_deform_attn_core(
+            value, spatial_shapes, locations, weights, impl=self.impl, recompute=self.low_memory
+        )
         return self.output_proj(output)
 
 
 def _smoke_test():
-    attn = MSDeformAttn(embed_dim=64, num_heads=4, num_levels=2, num_points=3)
+    attn = MSDeformAttn(embed_dim=64, num_heads=4, num_levels=2, num_points=3, impl="torch")  # kernels: CUDA only
     shapes = [(8, 8), (4, 4)]
     query = torch.randn(2, 10, 64)
     memory = torch.randn(2, 80, 64)

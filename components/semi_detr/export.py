@@ -12,6 +12,7 @@ from components.semi_detr.checkpoint import LoadedDetector
 from components.semi_detr.detr_adapter import DeTrAdapter
 from components.semi_detr.semi_detr_transform import IMAGENET_MEAN, IMAGENET_STD
 from components.utils.onnx_export import OnnxModel, export_onnx
+from components.vit.deformable_attention import set_deformable_impl
 
 OUTPUT_NAMES = ("pred_logits", "pred_boxes", "scores", "labels")
 
@@ -44,7 +45,12 @@ def export_detector_onnx(
     category_ids: list[int] | None = None,
     score_thr: float | None = None,
 ) -> Path:
-    """Export with a dynamic batch axis and a fixed image size."""
+    """Export with a dynamic batch axis and a fixed image size.
+
+    The ONNX graph is traced from the pure PyTorch sampling (the hub CUDA kernel cannot be exported), so this
+    explicitly sets ``deformable_impl="torch"`` on the detector.
+    """
+    set_deformable_impl(detector.net, "torch")
     metadata = {
         "image_size": str(image_size),
         "variant": detector.variant,
@@ -64,7 +70,11 @@ def export_detector_onnx(
 
 @torch.inference_mode()
 def check_onnx_parity(detector: LoadedDetector, path: str | Path, images: Tensor) -> dict[str, float]:
-    """Largest absolute difference between PyTorch and ONNX Runtime (CPU) on uint8 ``images``."""
+    """Largest absolute difference between PyTorch and ONNX Runtime (CPU) on uint8 ``images``.
+
+    Runs the detector on CPU, so it explicitly uses ``deformable_impl="torch"``.
+    """
+    set_deformable_impl(detector.net, "torch")
     model = DeploymentDetector(detector.net).cpu().eval()
     expected = dict(zip(OUTPUT_NAMES, model(images)))
     actual = OnnxModel(path)(images)

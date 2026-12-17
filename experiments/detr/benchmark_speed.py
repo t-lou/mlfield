@@ -22,12 +22,28 @@ from components.vit.detr import (
 )
 
 
-def _settings(levels: list[int], low_memory: bool):
+def _settings(levels: list[int], low_memory: bool, impls: list[str]):
     yield "standard", {"attention": "standard"}
-    for level in levels:
-        yield f"deformable levels={level}", {"attention": "deformable", "deformable_levels": level}
-    if low_memory:
-        yield "deformable levels=3 low-memory", {"attention": "deformable", "deformable_levels": 3, "low_memory": True}
+    for impl in impls:
+        for level in levels:
+            yield (
+                f"deformable levels={level} [{impl}]",
+                {
+                    "attention": "deformable",
+                    "deformable_levels": level,
+                    "deformable_impl": impl,
+                },
+            )
+        if low_memory and impl == "torch":  # recompute only exists in the torch implementation
+            yield (
+                "deformable levels=3 low-memory [torch]",
+                {
+                    "attention": "deformable",
+                    "deformable_levels": 3,
+                    "low_memory": True,
+                    "deformable_impl": "torch",
+                },
+            )
 
 
 def bench(label, options, args, device):
@@ -65,7 +81,7 @@ def bench(label, options, args, device):
     step_time = sum(times) / len(times)
     memory = torch.cuda.max_memory_allocated() / 2**30 if device.type == "cuda" else float("nan")
     print(
-        f"{label:34s} {step_time * 1000:8.0f} ms/step  {memory:6.1f} GiB peak  -> {118287 / args.batch_size * step_time / 60:6.1f} min/epoch (COCO train, GPU part only)"
+        f"{label:42s} {step_time * 1000:8.0f} ms/step  {memory:6.1f} GiB peak  -> {118287 / args.batch_size * step_time / 60:6.1f} min/epoch (COCO train, GPU part only)"
     )
 
 
@@ -77,14 +93,22 @@ def main():
     parser.add_argument("--num-classes", type=int, default=80)
     parser.add_argument("--objects", type=int, default=7, help="Ground-truth boxes per image")
     parser.add_argument("--levels", type=int, nargs="+", default=[1, 2, 3])
-    parser.add_argument("--low-memory", action="store_true", help="Also time levels=3 with recompute")
+    parser.add_argument(
+        "--impl",
+        choices=("kernels", "torch", "both"),
+        default="kernels",
+        help="Deformable sampling to time: the hub CUDA kernel (default; fails without CUDA / the `kernels` "
+        "package, no fallback), pure PyTorch, or both for a comparison",
+    )
+    parser.add_argument("--low-memory", action="store_true", help="Also time levels=3 with recompute (torch impl)")
     parser.add_argument("--steps", type=int, default=10)
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--no-amp", action="store_true")
     args = parser.parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"device={device} variant={args.variant} batch={args.batch_size} image={args.image_size}")
-    for label, options in _settings(args.levels, args.low_memory):
+    impls = ["kernels", "torch"] if args.impl == "both" else [args.impl]
+    for label, options in _settings(args.levels, args.low_memory, impls):
         bench(label, options, args, device)
 
 

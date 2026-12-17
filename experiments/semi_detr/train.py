@@ -153,7 +153,8 @@ def parse_args() -> SemiDETRConfig:
         "deformable_points": "Deformable: sampled points per head and level (default: 4).",
         "box_refine": "Deformable: refine boxes layer by layer (default: true).",
         "aux_loss": "Deformable: one-to-one set loss on every decoder layer (default: true).",
-        "deformable_low_memory": "Deformable: recompute sampling in backward; less memory, slower (default: false).",
+        "deformable_low_memory": "Deformable: recompute sampling in backward; less memory, slower, torch impl (default: false).",
+        "deformable_impl": "Deformable: kernels = prebuilt hub CUDA kernel (default, pip install kernels, no fallback); torch = pure PyTorch (slower, explicit).",
     }
     for f in fields(SemiDETRConfig):
         flag = "--" + f.name.replace("_", "-")

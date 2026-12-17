@@ -17,7 +17,7 @@ from components.dataset.coco_like_detection_dataset import COCOLikeDetectionData
 from components.utils.checkpoint_io import load_checkpoint
 from components.utils.device import resolve_num_workers
 from components.utils.logger import logger
-from components.vit.deformable_attention import MSDeformAttn
+from components.vit.deformable_attention import MSDeformAttn, check_impl
 from components.vit.deformable_transformer import DeformableDecoder, DeformableDetrHead, DeformableEncoder
 from components.vit.teacher_models import TeacherModel, create_teacher_model
 from components.vit.vit_encoder import VitEncoder
@@ -324,13 +324,19 @@ class DetrArchConfig:
     deformable_points: int = 4  # sampled points per head and level
     box_refine: bool = True  # iterative box refinement across decoder layers
     aux_loss: bool = True  # train with a loss on every decoder layer
-    low_memory: bool = False  # recompute the encoder's deformable sampling in backward (less memory, slower)
+    low_memory: bool = (
+        False  # recompute the encoder's deformable sampling in backward (less memory, slower; torch impl)
+    )
+    # "kernels": prebuilt CUDA kernel from the Hugging Face hub (default, needs the `kernels` package + CUDA, never
+    # falls back silently). "torch": pure PyTorch, explicit choice for CPU / ONNX export / no hub access.
+    deformable_impl: str = "kernels"
 
     def __post_init__(self):
         if self.attention not in ("standard", "deformable"):
             raise ValueError("attention must be 'standard' or 'deformable'")
         if self.deformable_levels not in (1, 2, 3, 4) or self.deformable_points < 1:
             raise ValueError("deformable_levels must be 1-4 and deformable_points positive")
+        check_impl(self.deformable_impl)
 
     @property
     def deformable(self):
@@ -344,6 +350,7 @@ class DetrArchConfig:
             "box_refine": self.box_refine,
             "aux_loss": self.aux_loss,
             "low_memory": self.low_memory,
+            "deformable_impl": self.deformable_impl,
         }
 
     @property
@@ -778,6 +785,7 @@ class DeTr(nn.Module):
         for module in self.modules():
             if isinstance(module, MSDeformAttn):
                 module.low_memory = getattr(arch, "low_memory", False)
+                module.impl = check_impl(getattr(arch, "deformable_impl", "kernels"))
 
         # Keep the frozen teacher out of detector checkpoints and optimizer parameters.
         object.__setattr__(self, "teacher_model", teacher_model)

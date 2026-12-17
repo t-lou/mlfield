@@ -195,7 +195,13 @@ def test_evaluation_recovers_ground_truth_in_original_pixels(checkpoint, tmp_pat
 
 def test_deformable_checkpoint_reloads_and_exports_to_onnx(tmp_path):
     torch.manual_seed(0)
-    options = {"attention": "deformable", "deformable_levels": 2, "deformable_points": 3, "box_refine": False}
+    options = {
+        "attention": "deformable",
+        "deformable_levels": 2,
+        "deformable_points": 3,
+        "box_refine": False,
+        "deformable_impl": "torch",
+    }
     student = DeTrAdapter.from_variant("S", 3, **options)
     for name, p in student.detr.named_parameters():  # make the sampling offsets matter
         if "sampling_offsets.weight" in name or "attention_weights.weight" in name:
@@ -204,7 +210,7 @@ def test_deformable_checkpoint_reloads_and_exports_to_onnx(tmp_path):
     path = tmp_path / "final.pt"
     torch.save({"it": 3, "model": weights, "opt": {}, "teacher_ready": False}, path)
     (tmp_path / "config.yaml").write_text(yaml.safe_dump({"image_size": 64}))
-    loaded = load_detector(path)
+    loaded = load_detector(path, deformable_impl="torch")
     arch = loaded.net.detr.arch
     assert (arch.attention, arch.deformable_levels, arch.deformable_points, arch.box_refine) == (
         "deformable",
@@ -224,3 +230,17 @@ def test_deformable_checkpoint_reloads_and_exports_to_onnx(tmp_path):
             max(check_onnx_parity(loaded, onnx_path, (torch.rand(batch, 3, 64, 64) * 255).to(torch.uint8)).values())
             < 1e-3
         )
+
+
+def test_onnx_export_selects_torch_impl_explicitly_for_a_default_loaded_detector(tmp_path):
+    pytest.importorskip("onnx")
+    student = DeTrAdapter.from_variant("S", 3, attention="deformable", deformable_levels=1, deformable_impl="torch")
+    weights = {f"student.detr.{k}": v for k, v in student.detr.state_dict().items()}
+    torch.save({"it": 1, "model": weights, "opt": {}, "teacher_ready": False}, tmp_path / "final.pt")
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump({"image_size": 64}))
+    loaded = load_detector(tmp_path / "final.pt")  # default impl: kernels (CUDA only)
+    assert loaded.net.detr.arch.deformable_impl == "kernels"
+    export_detector_onnx(loaded, tmp_path / "model.onnx", 64)
+    assert (tmp_path / "model.onnx").exists()
+    with pytest.raises(RuntimeError, match="deformable_impl='torch'"):  # eval on CPU with the default: an error
+        load_detector(tmp_path / "final.pt").net(torch.rand(1, 3, 64, 64))

@@ -667,6 +667,7 @@ DEFORMABLE_ARCH = dict(
     deformable_points=2,
     box_refine=True,
     aux_loss=True,
+    deformable_impl="torch",
 )
 
 
@@ -684,14 +685,17 @@ def test_cli_exposes_deformable_options(tmp_path):
         "false",
         "--aux-loss",
         "false",
+        "--deformable-impl",
+        "torch",
         "--path-config",
         str(tmp_path / "mixed.yaml"),
     ]
     with patch.object(sys, "argv", argv):
         cfg = parse_args()
     assert (cfg.detr_attention, cfg.deformable_levels, cfg.deformable_points) == ("deformable", 2, 3)
-    assert not cfg.box_refine and not cfg.aux_loss
+    assert not cfg.box_refine and not cfg.aux_loss and cfg.deformable_impl == "torch"
     adapter = DeTrAdapter.from_config(cfg)
+    assert adapter.detr.arch.deformable_impl == "torch"
     assert adapter.detr.deformable and adapter.detr.arch.deformable_points == 3 and not adapter.detr.aux_loss
 
 
@@ -700,6 +704,7 @@ def test_deformable_detr_trains_mixpl_and_mean_teacher(tmp_path, method):
     cfg = MixPLConfig(
         method=method,
         detr_attention="deformable",
+        deformable_impl="torch",
         num_classes=C,
         batch_labeled=2,
         batch_unlabeled=2,

@@ -43,16 +43,17 @@ def build_evaluator(val_loader, category_ids, num_classes, image_size, amp=False
     return COCOEvaluator(cfg, category_ids)
 
 
-def load_model(checkpoint_path, device="cpu", image_size=None, backbone_checkpoint=None):
+def load_model(checkpoint_path, device="cpu", image_size=None, backbone_checkpoint=None, deformable_impl="kernels"):
     """Return an eval-mode detector, input size and checkpoint metadata.
 
     Distillation adapters are training-only. Frozen-DINO models still require
     their backbone at inference; its saved source may be overridden explicitly.
+    ``deformable_impl`` ("kernels" or "torch") only matters for Deformable DETR checkpoints.
     """
     checkpoint_path = Path(checkpoint_path)
     checkpoint = load_checkpoint(checkpoint_path, mmap=True)
     if "teacher_ready" in checkpoint and "model" in checkpoint:
-        detector = load_detector(checkpoint_path)
+        detector = load_detector(checkpoint_path, deformable_impl=deformable_impl)
         logger.info("Evaluating %s at iteration %d (%s)", detector.role, detector.iteration, detector.variant)
         metadata = detector.config
         size = image_size if image_size is not None else metadata.get("image_size")
@@ -93,7 +94,11 @@ def load_model(checkpoint_path, device="cpu", image_size=None, backbone_checkpoi
             model = DeTr(
                 num_classes=state["head.class_head.weight"].shape[0] - 1,
                 arch=DetrArchConfig(
-                    variant=variants[0], vit_patch_size=patch, vit_base_res=base_grid * patch, **arch_options
+                    variant=variants[0],
+                    vit_patch_size=patch,
+                    vit_base_res=base_grid * patch,
+                    deformable_impl=deformable_impl,
+                    **arch_options,
                 ),
             )
             model.load_state_dict(

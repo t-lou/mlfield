@@ -70,6 +70,7 @@ class DeTrAdapter(DETRAdapter):
             box_refine=cfg.box_refine,
             aux_loss=cfg.aux_loss,
             low_memory=cfg.deformable_low_memory,
+            deformable_impl=cfg.deformable_impl,
         )
 
     # ------------------------------------------------------------------ contract
