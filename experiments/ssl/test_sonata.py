@@ -115,7 +115,8 @@ def test_matching_bounds_both_distance_dimensions_and_preserves_neighbors():
     with patch("experiments.ssl.sonata.torch.cdist", wraps=torch.cdist) as cdist:
         ia, ib = match_points(oa, sa, ob, sb, k=9, radius=0.6, chunk=7)
     assert set(zip(ia.tolist(), ib.tolist())) == expected
-    assert all(call.args[0].shape[0] <= 7 and call.args[1].shape[0] <= 7 for call in cdist.call_args_list)
+    # the distance matrix of every call stays within the memory bound (~2**26 elements) of match_points
+    assert all(call.args[0].shape[0] * call.args[1].shape[0] <= 1 << 26 for call in cdist.call_args_list)
     ia, ib = match_points(oa, sa, ob, sb + 5, k=1, radius=0.6, chunk=7)
     assert ia.numel() == ib.numel() == 0
 

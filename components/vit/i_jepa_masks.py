@@ -60,7 +60,7 @@ def sample_context_and_target_masks(
 
     ``num_target_blocks`` target blocks and one large context block are sampled independently.
     The context is the context block with all target blocks removed, so the context encoder never
-    sees what it has to predict. Target blocks may overlap each other.
+    sees what it has to predict (if that leaves nothing, all patches outside the targets). Target blocks may overlap each other.
 
     Args:
         cfg: IJEPAConfig (uses image_size, patch_size, context_*, target_*, aspect_ratio_*).
@@ -96,8 +96,11 @@ def sample_context_and_target_masks(
         generator,
     )
 
-    context = context_block & ~targets.any(dim=0)
-    # Degenerate configs (targets covering the whole context block) would leave nothing to
-    # encode; fall back to the plain context block for those samples.
+    outside_targets = ~targets.any(dim=0)
+    context = context_block & outside_targets
+    # Degenerate configs (targets covering the whole context block) would leave nothing to encode. Fall back to
+    # every patch outside the target blocks, which never contains a target patch; only if even that is empty (the
+    # targets cover the whole grid) the plain context block is used.
+    context = torch.where(context.any(dim=1, keepdim=True), context, outside_targets)
     context = torch.where(context.any(dim=1, keepdim=True), context, context_block)
     return context, list(targets.unbind(0))
