@@ -13,8 +13,10 @@ from components.utils.config import load_yaml
 from components.utils.fps_logger import FpsLogger
 from components.utils.logger import configure_logger, logger
 from components.utils.onnx_export import export_onnx
+from components.vit.deformable_attention import set_deformable_impl
 from components.vit.i_jepa import I_JEPA
 from components.vit.i_jepa_defs import IJEPAConfig
+from components.vit.vit_config import add_encoder_attention_args, apply_encoder_attention_args
 from torch import nn
 from torch.utils.data import DataLoader
 
@@ -268,6 +270,7 @@ def train(
         logger.info(f"Epoch {epoch:03d}, Loss: {mean_loss:.4f}")
 
     model.target_encoder.eval()
+    set_deformable_impl(model.target_encoder, "torch")  # the hub CUDA kernel cannot be exported to ONNX
     onnx_path = export_onnx(
         _TargetEncoderExport(model),
         (torch.zeros(1, 3, config.image_size, config.image_size, device=device),),
@@ -302,9 +305,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Enable mask prefetching via DataLoader (experimental, may improve GPU utilization)",
     )
+    add_encoder_attention_args(parser)
     args = parser.parse_args()
 
     cfg = load_yaml(Path(args.path_config), IJEPAConfig)
+    apply_encoder_attention_args(cfg, args)
     train(
         cfg,
         start_epoch=args.start_epoch,

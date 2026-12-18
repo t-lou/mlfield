@@ -72,6 +72,12 @@ class MAEConfig:
         warmup_epochs: Linear warmup epochs, only with the cosine schedule (0 = none; may be fractional)
         min_lr: Final learning rate of the cosine schedule
         grad_clip: Max gradient norm (0 = no clipping)
+        encoder_attention: "standard" (dense self-attention, ``VitEncoder``) or "deformable" (deformable attention
+            on the patch grid, ``DeformableVitEncoder``; linear in the number of patches). Only the encoder
+            changes; the decoder stays dense. Weights of the two are not interchangeable.
+        deformable_points: Sampled points per head (deformable only)
+        deformable_impl: "kernels" (default; prebuilt hub CUDA kernel, needs `pip install kernels` and CUDA, raises
+            instead of falling back) or "torch" (pure PyTorch, explicit; slower, runs on CPU)
     """
 
     in_chans: int = 3
@@ -104,6 +110,9 @@ class MAEConfig:
     warmup_epochs: float = 0.0
     min_lr: float = 0.0
     grad_clip: float = 0.0
+    encoder_attention: str = "standard"
+    deformable_points: int = 4
+    deformable_impl: str = "kernels"
 
     def __post_init__(self):
         assert all(t in ["classification", "detection"] for t in (d["type"] for d in self.datasets)), (
@@ -165,7 +174,8 @@ class MAEConfig:
         return d
 
     def vit_config(self) -> ViTConfig:
-        """ViTConfig of the encoder: CLS token, qkv bias (as in the MAE reference), fixed sin-cos pos-embed."""
+        """ViTConfig of the encoder: CLS token, qkv bias (as in the MAE reference), fixed sin-cos pos-embed,
+        and the attention type (``encoder_attention``)."""
         return ViTConfig.from_variant(
             ViTVariant[self.variant],
             patch_size=self.patch_size,
@@ -178,6 +188,9 @@ class MAEConfig:
             depth=self.encoder_depth,
             num_heads=self.encoder_heads,
             mlp_ratio=self.mlp_ratio,
+            attention=self.encoder_attention,
+            deformable_points=self.deformable_points,
+            deformable_impl=self.deformable_impl,
         )
 
 

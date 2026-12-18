@@ -68,6 +68,12 @@ class IJEPAConfig:
     attn_drop: float = 0.0
     proj_drop: float = 0.0
     drop_path_rate: float = 0.0  # paper uses light/no stochastic depth for ViT-S scale
+    # Encoder attention: "standard" = dense, "deformable" = deformable attention on the patch grid (see
+    # components.vit.deformable_vit_encoder). deformable_impl: "kernels" = prebuilt hub CUDA kernel (default, needs
+    # `pip install kernels` + CUDA, raises instead of falling back), "torch" = pure PyTorch (explicit, slower).
+    encoder_attention: str = "standard"
+    deformable_points: int = 4
+    deformable_impl: str = "kernels"
 
     # ---- Predictor (narrow, shallow transformer) ----
     # I-JEPA paper: predictor width is much narrower than the encoder (384 for ViT-L/H).
@@ -149,6 +155,9 @@ class IJEPAConfig:
             depth=self.depth,
             num_heads=self.num_heads,
             mlp_ratio=self.mlp_ratio,
+            attention=self.encoder_attention,
+            deformable_points=self.deformable_points,
+            deformable_impl=self.deformable_impl,
         )
 
 

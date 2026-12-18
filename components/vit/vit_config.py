@@ -4,13 +4,18 @@ Provides a unified configuration system for Vision Transformers that scales
 across different model sizes while maintaining consistent interfaces.
 """
 
+import argparse
 from dataclasses import dataclass
 from enum import Enum
+
+from components.vit.deformable_attention import DEFORMABLE_IMPLS
 
 # Names accepted for ``ViTConfig.norm_layer`` / ``ViTConfig.act_layer``.
 # The matching factories live in ``components.vit.vit_block``.
 SUPPORTED_NORM_LAYERS = ("LayerNorm", "RMSNorm")
 SUPPORTED_ACT_LAYERS = ("GELU", "SiLU", "ReLU")
+# Self-attention of the encoder: dense (``VitEncoder``) or deformable (``DeformableVitEncoder``).
+SUPPORTED_ATTENTIONS = ("standard", "deformable")
 
 
 class ViTVariant(Enum):
@@ -115,8 +120,17 @@ class ViTConfig:
     num_heads_override: int | None = None
     mlp_ratio_override: float | None = None
 
-    # Input channels (3 = RGB). Last field, so existing positional construction keeps working.
+    # Input channels (3 = RGB). Kept before the fields below, so existing positional construction keeps working.
     in_chans: int = 3
+
+    # Self-attention: "standard" = dense, "deformable" = deformable attention on the patch grid (each token samples
+    # ``deformable_points`` locations around itself instead of attending to all tokens; see
+    # ``components.vit.deformable_vit_encoder``). Build the matching encoder with ``make_vit_encoder(config)``.
+    attention: str = "standard"
+    deformable_points: int = 4  # sampled points per head (deformable only)
+    # "kernels": prebuilt hub CUDA kernel (default, needs `pip install kernels` + CUDA, never falls back);
+    # "torch": pure PyTorch, the explicit alternative. See components.vit.deformable_attention.
+    deformable_impl: str = "kernels"
 
     def __post_init__(self) -> None:
         if self.patch_size <= 0 or self.base_res <= 0 or self.in_chans <= 0:
@@ -131,6 +145,14 @@ class ViTConfig:
             raise ValueError(f"act_layer must be one of {SUPPORTED_ACT_LAYERS}, got {self.act_layer!r}")
         if self.embed_dim % self.num_heads != 0:
             raise ValueError(f"embed_dim ({self.embed_dim}) must be divisible by num_heads ({self.num_heads})")
+        if self.attention not in SUPPORTED_ATTENTIONS:
+            raise ValueError(f"attention must be one of {SUPPORTED_ATTENTIONS}, got {self.attention!r}")
+        if self.deformable_points < 1:
+            raise ValueError("deformable_points must be positive")
+        if self.deformable_impl not in DEFORMABLE_IMPLS:
+            raise ValueError(f"deformable_impl must be one of {DEFORMABLE_IMPLS}, got {self.deformable_impl!r}")
+        if self.attention == "deformable" and self.attn_drop > 0.0:
+            raise ValueError("attn_drop is not supported with deformable attention (there is no attention matrix)")
 
     @property
     def embed_dim(self) -> int:
@@ -177,7 +199,7 @@ class ViTConfig:
 
     @property
     def num_params_estimate(self) -> int:
-        """Number of trainable parameters of ``VitEncoder``.
+        """Number of trainable parameters of ``VitEncoder`` / ``DeformableVitEncoder``.
 
         The sin-cos positional embedding is a fixed buffer and not counted.
         """
@@ -191,6 +213,14 @@ class ViTConfig:
         qkv = 3 * dim * dim + (3 * dim if self.qkv_bias else 0)
         proj = dim * dim + dim
         mlp = dim * hidden + hidden + hidden * dim + dim
+        if self.attention == "deformable":
+            # value + output projection, per-head sampling offsets (x, y) and attention weights of every point
+            samples = self.num_heads * self.deformable_points
+            qkv = 0
+            proj = 2 * (dim * dim + dim) + (dim * samples * 2 + samples * 2) + (dim * samples + samples)
+            if self.add_cls_token:  # the CLS token attends densely: its own q, shared-width k/v and output projection
+                bias = self.qkv_bias
+                proj += 3 * dim * dim + (3 * dim if bias else 0) + dim * dim + dim
         block = qkv + proj + mlp + 2 * norm
 
         # CLS token and final norm
@@ -230,3 +260,30 @@ class ViTConfig:
             f"  params_estimate={self.num_params_estimate:,}\n"
             f")"
         )
+
+
+def add_encoder_attention_args(parser: argparse.ArgumentParser) -> None:
+    """Command line overrides of the config's encoder attention (None = keep the config's value)."""
+    parser.add_argument(
+        "--encoder-attention",
+        choices=("standard", "deformable"),
+        help="Override the config: dense attention or deformable attention in the encoder",
+    )
+    parser.add_argument("--deformable-points", type=int, help="Override the config: sampled points per head")
+    parser.add_argument(
+        "--deformable-impl",
+        choices=("kernels", "torch"),
+        help="Override the config: hub CUDA kernel (default, no fallback) or pure PyTorch (explicit)",
+    )
+
+
+def apply_encoder_attention_args(config, args: argparse.Namespace) -> None:
+    """Apply the overrides to any config with ``encoder_attention`` / ``deformable_*`` fields (MAE, DINO, I-JEPA)."""
+    for field, value in (
+        ("encoder_attention", args.encoder_attention),
+        ("deformable_points", args.deformable_points),
+        ("deformable_impl", args.deformable_impl),
+    ):
+        if value is not None:
+            setattr(config, field, value)
+    config.vit_config()  # validates the combination

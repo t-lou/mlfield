@@ -3,8 +3,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.utils.parametrizations import weight_norm
 
+from components.vit.deformable_vit_encoder import make_vit_encoder
 from components.vit.dino_defs import DINOConfig
-from components.vit.vit_encoder import VitEncoder
 
 
 class ViTBackbone(nn.Module):
@@ -12,8 +12,8 @@ class ViTBackbone(nn.Module):
 
     def __init__(self, config: DINOConfig):
         super().__init__()
-        # Create a ViT Encoder (variant, depth, drop path etc. come from the config)
-        self.vit = VitEncoder(config=config.vit_config())
+        # Create a ViT Encoder (variant, depth, drop path, dense or deformable attention come from the config)
+        self.vit = make_vit_encoder(config.vit_config())
         # Assume vit.forward(x) returns CLS only, and vit.forward_full(x) returns all tokens
 
     def forward(self, x):

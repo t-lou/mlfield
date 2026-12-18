@@ -10,7 +10,9 @@ from components.utils.fps_logger import FpsLogger
 from components.utils.logger import configure_logger, logger
 from components.utils.onnx_export import export_onnx
 from components.vit.dino_defs import DINOConfig
+from components.vit.deformable_attention import set_deformable_impl
 from components.vit.dino_session import DINOSession
+from components.vit.vit_config import add_encoder_attention_args, apply_encoder_attention_args
 from torch.utils.data import DataLoader
 
 
@@ -170,6 +172,7 @@ def train(
         dino_session.save(dir_ckpt / f"epoch_{epoch:03d}.pth", extra=extra)
         logger.info(f"Epoch {epoch:03d}, Loss: {mean_loss:.4f}")
 
+    set_deformable_impl(dino_session.teacher.backbone, "torch")  # the hub CUDA kernel cannot be exported to ONNX
     onnx_path = export_onnx(
         dino_session.teacher.backbone,
         (torch.zeros(1, 3, config.teacher_base_res, config.teacher_base_res, device=device),),
@@ -196,10 +199,12 @@ if __name__ == "__main__":
         help="Autocast dtype on CUDA (bfloat16 needs no loss scaling and is more robust for large ViTs)",
     )
     argument_parser.add_argument("--ema-momentum", type=float, default=0.996, help="EMA momentum for the teacher")
+    add_encoder_attention_args(argument_parser)
     args = argument_parser.parse_args()
 
     path_config = Path(args.path_config)
     config = load_yaml(path_config, DINOConfig)
+    apply_encoder_attention_args(config, args)
 
     train(
         config,

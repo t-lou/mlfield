@@ -53,6 +53,12 @@ class DINOConfig:
     mlp_ratio: float | None = None  # None -> from variant
     drop_path_rate: float = 0.1
     qkv_bias: bool = True
+    # Encoder attention: "standard" = dense, "deformable" = deformable attention on the patch grid (see
+    # components.vit.deformable_vit_encoder). deformable_impl: "kernels" = prebuilt hub CUDA kernel (default, needs
+    # `pip install kernels` + CUDA, raises instead of falling back), "torch" = pure PyTorch (explicit, slower).
+    encoder_attention: str = "standard"
+    deformable_points: int = 4
+    deformable_impl: str = "kernels"
 
     # Augmentation: DINO recipe (gaussian blur, solarization, color jitter with p=0.8).
     # False keeps the plain pipeline (crop, flip, jitter, grayscale).
@@ -106,6 +112,9 @@ class DINOConfig:
             depth=self.depth,
             num_heads=self.num_heads,
             mlp_ratio=self.mlp_ratio,
+            attention=self.encoder_attention,
+            deformable_points=self.deformable_points,
+            deformable_impl=self.deformable_impl,
         )
 
 

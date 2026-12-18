@@ -10,6 +10,7 @@ from components.utils.device import get_device
 from components.utils.logger import configure_logger
 from components.vit.mae import MAE
 from components.vit.mae_defs import MAEConfig
+from components.vit.vit_config import add_encoder_attention_args, apply_encoder_attention_args
 from torch.utils.data import DataLoader
 
 
@@ -86,11 +87,13 @@ def main() -> None:
         default="./data",
         help="Root directory for datasets.",
     )
+    add_encoder_attention_args(parser)
     args = parser.parse_args()
 
     device = get_device()
 
     config = load_yaml(args.path_config, MAEConfig)
+    apply_encoder_attention_args(config, args)
 
     transform = center_crop_transform(config.image_size, normalize=False)
 

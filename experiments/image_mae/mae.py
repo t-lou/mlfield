@@ -23,6 +23,7 @@ Improvement Opportunities:
 """
 
 import argparse
+import copy
 import math
 import re
 from contextlib import nullcontext
@@ -36,8 +37,10 @@ from components.utils.config import load_yaml
 from components.utils.fps_logger import FpsLogger
 from components.utils.logger import configure_logger, logger
 from components.utils.onnx_export import export_onnx
+from components.vit.deformable_attention import set_deformable_impl
 from components.vit.mae import MAE
 from components.vit.mae_defs import MAE_MINI_CONFIG, MAEConfig
+from components.vit.vit_config import add_encoder_attention_args, apply_encoder_attention_args
 from torch.utils.data import DataLoader
 from torchvision import datasets, transforms
 
@@ -433,6 +436,7 @@ def train(  # noqa: C901
         logger.info(f"Saved checkpoint for epoch {epoch}: {checkpoint_path}")
 
     model.eval()
+    set_deformable_impl(model, "torch")  # the hub CUDA kernel cannot be exported to ONNX
     onnx_path = export_onnx(
         _EncoderExport(model),
         (torch.zeros(1, config.in_chans, config.image_size, config.image_size, device=device),),
@@ -472,13 +476,15 @@ def main() -> None:
         default="float16",
         help="Autocast dtype on CUDA (bfloat16 needs no loss scaling)",
     )
+    add_encoder_attention_args(parser)
     args = parser.parse_args()
 
     if not args.mini:
         path_config = Path(args.path_config)
         config = load_yaml(path_config, MAEConfig)
     else:
-        config = MAE_MINI_CONFIG
+        config = copy.copy(MAE_MINI_CONFIG)
+    apply_encoder_attention_args(config, args)
 
     model = MAE(config)
     resume_epoch = find_latest_epoch(config.train_config.dir_ckpts) if args.resume else args.start_epoch

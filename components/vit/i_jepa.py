@@ -5,10 +5,10 @@ import copy
 import torch
 from torch import nn
 
+from components.vit.deformable_vit_encoder import make_vit_encoder
 from components.vit.i_jepa_defs import IJEPAConfig
 from components.vit.i_jepa_masks import sample_context_and_target_masks, sample_rect_masks
 from components.vit.vit_block import VitBlock
-from components.vit.vit_encoder import VitEncoder
 
 
 class I_JEPA(nn.Module):
@@ -28,7 +28,8 @@ class I_JEPA(nn.Module):
         self.cfg = config
 
         # Backbone: any ViTVariant (config.variant), patch tokens only (no CLS token).
-        self.context_encoder = VitEncoder(config=config.vit_config())
+        # (dense or deformable attention per ``config.encoder_attention``; the predictor is always dense)
+        self.context_encoder = make_vit_encoder(config.vit_config())
         # The target encoder starts as an exact copy of the context encoder and is then updated by EMA.
         self.target_encoder = copy.deepcopy(self.context_encoder)
 
