@@ -138,6 +138,8 @@ class COCOLikeDetectionDataset(Dataset):
         yolo_transform: Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None = None,
         return_uint8: bool = False,
         cache_dir: str | None = None,
+        detr_transform: Callable[[torch.Tensor, dict[str, torch.Tensor]], tuple[torch.Tensor, dict[str, torch.Tensor]]]
+        | None = None,
     ):
         """
         Args:
@@ -155,16 +157,21 @@ class COCOLikeDetectionDataset(Dataset):
                 the GPU. False keeps the previous behavior (normalized float32).
             cache_dir: Where to cache the parsed annotation index (default: next to the annotation file,
                 falling back to ``~/.cache/coco_like_index``).
+            detr_transform: Joint image and absolute-XYWH target transform, DETR mode only.
+                Applied before normalization, with the same image dtype convention as yolo_transform.
         """
         if mode == Mode.YOLO:
             assert image_size is not None, "In YOLO mode the image size is necessary."
         elif yolo_transform is not None:
             raise ValueError("yolo_transform is only supported in YOLO mode")
+        if detr_transform is not None and mode != Mode.DETR:
+            raise ValueError("detr_transform is only supported in DETR mode")
 
         self.image_size = image_size
         self.split = split
         self.mode = mode
         self.yolo_transform = yolo_transform
+        self.detr_transform = detr_transform
         self.return_uint8 = return_uint8
 
         self.image_dir = os.path.join(coco_root, f"{split}2017")
@@ -258,6 +265,10 @@ class COCOLikeDetectionDataset(Dataset):
             if not self.return_uint8:
                 img = TF.to_dtype(img, torch.float32, scale=True)  # previous behavior: transform in [0, 1] float
             img, targets = self.yolo_transform(img, targets)
+        if self.detr_transform is not None:
+            if not self.return_uint8:
+                img = TF.to_dtype(img, torch.float32, scale=True)
+            img, targets = self.detr_transform(img, targets)
 
         if not self.return_uint8:
             img = self._normalize(img)

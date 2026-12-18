@@ -74,6 +74,7 @@ def train(  # noqa: C901
     aux_loss: bool = True,
     deformable_low_memory: bool = False,
     deformable_impl: str = "kernels",
+    augment: bool = False,
 ):
     """Train flexible DETR with optional knowledge distillation.
 
@@ -119,6 +120,8 @@ def train(  # noqa: C901
         deformable_low_memory: Recompute the encoder's deformable sampling in backward: less memory, slower (torch impl).
         deformable_impl: "kernels" (default) runs the prebuilt hub CUDA kernel (needs `pip install kernels`, CUDA and
             network for the first download; raises instead of falling back) or "torch" for pure PyTorch.
+        augment: Apply the shared detection crop/affine/flip/color/noise recipe to training images
+            and boxes only, before normalization. Disabled by default for existing-run compatibility.
     """
 
     torch.manual_seed(seed)
@@ -171,7 +174,10 @@ def train(  # noqa: C901
         random_init=teacher_random_init,
         use_amp=use_amp,
     )
-    train_loader, val_loader = _create_detection_loaders(data_root, batch_size, num_workers, seed, image_size)
+    train_loader, val_loader = _create_detection_loaders(
+        data_root, batch_size, num_workers, seed, image_size, augment=augment
+    )
+    logger.info("Training augmentation: %s", "enabled" if augment else "disabled")
 
     # Create model with flexible architecture
     arch = DetrArchConfig(
@@ -327,6 +333,7 @@ def train(  # noqa: C901
                 "teacher_random_init": teacher_random_init,
                 "distill_weight": distill_weight,
                 "training_recipe": recipe,
+                "augmentation": augment,
                 "coco_metrics": metrics,
                 "val_ap": metrics["map"] if metrics is not None else None,
                 "val_ap50": metrics["map50"] if metrics is not None else None,
@@ -387,6 +394,11 @@ def main():
     parser.add_argument("--start-epoch", type=int, default=0, help="Starting epoch for training (useful for resuming)")
     parser.add_argument("--batch-size", type=int, default=32, help="Batch size (adjust for GPU memory)")
     parser.add_argument("--image-size", type=int, default=640, help="Square input resolution, divisible by 16")
+    parser.add_argument(
+        "--augment",
+        action="store_true",
+        help="Training-only joint random crop, affine, flip, color jitter and noise (same recipe as YOLO)",
+    )
     parser.add_argument(
         "--gradient-checkpointing",
         action="store_true",
@@ -462,6 +474,7 @@ def main():
         aux_loss=not args.no_aux_loss,
         deformable_low_memory=args.deformable_low_memory,
         deformable_impl=args.deformable_impl,
+        augment=args.augment,
     )
 
 

@@ -137,6 +137,26 @@ python -m experiments.detr.detr --recipe improved --save-dir detr_corrected
 ```
 
 Fresh runs refuse to overwrite a directory containing epoch checkpoints.
+Both DETR trainers support `--augment` (opt-in, as in YOLO). It applies the shared
+YOLO detection recipe before ImageNet normalization: 50% random resized crop
+(scale 0.8-1.0, ratio 0.9-1.1), mild affine (5 degrees, 5% translation, scale
+0.9-1.1, probability 0.7), 50% horizontal flip, 50% color jitter, and 15% additive
+noise (standard deviation 0.02). Images and boxes share geometric transforms;
+invalid/out-of-frame boxes are removed together with their labels and crowd
+flags, and areas are recomputed from the transformed boxes. Output remains the
+fixed square training resolution. Validation, COCO evaluation and inference are
+never augmented. Distillation teachers and frozen DINO consume the same
+augmented images as the detector, with their existing input normalization.
+Do not use image-only SSL crops or classification MixUp/CutMix directly on DETR
+targets; they require corresponding box handling.
+
+```bash
+python -m experiments.detr.detr --augment --save-dir detr_augmented
+python -m experiments.detr.detr_dino --augment --save-dir detr_dino_augmented
+```
+
+Checkpoints record `augmentation`; when resuming, pass `--augment` again to keep
+it enabled. Omitting the flag retains the previous unaugmented behavior.
 Use `--recipe legacy` only to reproduce older runs. The shared criterion defaults
 and MixPL training are unchanged; MixPL still selects its loss recipe explicitly.
 Neither a longer schedule nor pretrained initialization is a substitute for

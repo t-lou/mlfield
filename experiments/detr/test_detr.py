@@ -332,7 +332,8 @@ def test_improved_recipe_evaluates_map_and_checks_resume(tmp_path, with_teacher)
             )
 
 
-def test_improved_recipe_evaluates_real_coco_data(tmp_path):
+@pytest.mark.parametrize("augment", [False, True])
+def test_improved_recipe_evaluates_real_coco_data(tmp_path, augment):
     root = tmp_path / "coco"
     (root / "annotations").mkdir(parents=True)
     for split in ("train", "val"):
@@ -359,9 +360,11 @@ def test_improved_recipe_evaluates_real_coco_data(tmp_path):
             use_amp=False,
             recipe="improved",
             eval_map_every=1,
+            augment=augment,
         )
     saved = torch.load(tmp_path / "run" / "epoch_001.pth", weights_only=True)
     assert 0 <= saved["coco_metrics"]["map"] <= 1
+    assert saved["augmentation"] == augment
 
 
 class _SpatialTeacher(torch.nn.Module):
@@ -561,10 +564,11 @@ def test_frozen_dino_script_saves_and_resumes_detector_without_refactoring(tmp_p
         "--backbone-input-size",
         "28",
         "--disable-amp",
+        "--augment",
     ]
     with (
         patch("experiments.detr.detr_dino.get_device", return_value=torch.device("cpu")),
-        patch("experiments.detr.detr_dino._create_detection_loaders", return_value=(loader, loader)),
+        patch("experiments.detr.detr_dino._create_detection_loaders", return_value=(loader, loader)) as create_loaders,
         patch("experiments.detr.detr_dino._load_teacher_model", side_effect=lambda *args, **kwargs: _SpatialTeacher()),
         patch(
             "experiments.detr.evaluation.COCOEvaluator",
@@ -574,12 +578,14 @@ def test_frozen_dino_script_saves_and_resumes_detector_without_refactoring(tmp_p
         recipe_args = ["--recipe", recipe] if recipe else []
         monkeypatch.setattr("sys.argv", common + ["--epochs", "2", *recipe_args])
         frozen_dino_main()
+        assert create_loaders.call_args.kwargs["augment"] is True
         saved = torch.load(tmp_path / "epoch_001.pth", weights_only=True)
         assert "input_projection.weight" in saved["model_state_dict"]
         assert not any(key.startswith("backbone.") for key in saved["model_state_dict"])
         assert saved["frozen_dino_settings"]["backbone"] == "dino-v2"
         assert saved["val_ap"] == 0.2 and saved["val_ap50"] == 0.4
         assert saved["training_recipe"] == (recipe or "improved")
+        assert saved["augmentation"] is True
         assert saved["val_diagnostics"]["matched_count"] == 1
         if recipe == "legacy":
             del saved["training_recipe"]

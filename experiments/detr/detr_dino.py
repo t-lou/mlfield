@@ -115,8 +115,9 @@ def train(args: argparse.Namespace) -> None:  # noqa: C901
         args.gradient_checkpointing,
     ).to(device)
     train_loader, val_loader = _create_detection_loaders(
-        args.data_root, args.batch_size, args.num_workers, args.seed, args.image_size
+        args.data_root, args.batch_size, args.num_workers, args.seed, args.image_size, augment=args.augment
     )
+    logger.info("Training augmentation: %s", "enabled" if args.augment else "disabled")
     evaluator = (
         build_evaluator(
             val_loader,
@@ -238,6 +239,7 @@ def train(args: argparse.Namespace) -> None:  # noqa: C901
                 "train_loss": train_loss,
                 "val_loss": val_loss,
                 "training_recipe": recipe,
+                "augmentation": args.augment,
                 "val_diagnostics": diagnostics,
                 "coco_metrics": metrics,
                 "val_ap": metrics["map"] if metrics is not None else None,
@@ -262,6 +264,11 @@ def main() -> None:
     parser.add_argument("--backbone-input-size", type=int, help="Frozen DINO input resolution")
     parser.add_argument("--backbone-input-norm", choices=("none", "imagenet", "denormalize"))
     parser.add_argument("--image-size", type=int, default=640, help="Detection dataset resize and target normalization")
+    parser.add_argument(
+        "--augment",
+        action="store_true",
+        help="Training-only joint random crop, affine, flip, color jitter and noise (same recipe as YOLO)",
+    )
     parser.add_argument("--num-classes", type=int, default=80)
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--epochs", type=int, default=100, help="Additional epochs within the saved schedule horizon")

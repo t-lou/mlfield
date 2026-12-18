@@ -13,6 +13,7 @@ from torch.nn.utils.rnn import pad_sequence
 from torch.utils.checkpoint import checkpoint
 from torch.utils.data import DataLoader
 
+from components.augmentation.detr import DETRTrainingAugmentation
 from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset, Mode
 from components.utils.checkpoint_io import load_checkpoint
 from components.utils.device import resolve_num_workers
@@ -149,9 +150,15 @@ def _load_teacher_model(teacher_model_name, teacher_checkpoint_path, teacher_var
     return teacher_model
 
 
-def _create_detection_loaders(data_root, batch_size, num_workers, seed, image_size):
+def _create_detection_loaders(data_root, batch_size, num_workers, seed, image_size, augment=False):
     resolved_num_workers = resolve_num_workers(num_workers)
-    train_dataset = COCOLikeDetectionDataset(data_root, split="train", image_size=image_size, mode=Mode.DETR)
+    train_dataset = COCOLikeDetectionDataset(
+        data_root,
+        split="train",
+        image_size=image_size,
+        mode=Mode.DETR,
+        detr_transform=DETRTrainingAugmentation(image_size) if augment else None,
+    )
     val_dataset = COCOLikeDetectionDataset(data_root, split="val", image_size=image_size, mode=Mode.DETR)
     train_loader_kwargs = {
         "batch_size": batch_size,
