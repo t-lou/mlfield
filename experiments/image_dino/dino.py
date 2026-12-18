@@ -9,8 +9,8 @@ from components.utils.config import load_yaml
 from components.utils.fps_logger import FpsLogger
 from components.utils.logger import configure_logger, logger
 from components.utils.onnx_export import export_onnx
-from components.vit.dino_defs import DINOConfig
 from components.vit.deformable_attention import set_deformable_impl
+from components.vit.dino_defs import DINOConfig
 from components.vit.dino_session import DINOSession
 from components.vit.vit_config import add_encoder_attention_args, apply_encoder_attention_args
 from torch.utils.data import DataLoader

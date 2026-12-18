@@ -220,7 +220,7 @@ def test_teacher_loads_a_deformable_mae_checkpoint(tmp_path):
     assert teacher.config.attention == "deformable" and teacher.config.deformable_points == 3
     features, channels, patch = teacher.extract_features(torch.rand(1, 3, 32, 32))
     assert features.shape == (1, channels, 2, 2) and patch == 16 and teacher.gflops > 0
-    reference = model.eval().forward_encoder_full((torch.rand(1, 3, 32, 32)))  # same architecture: states match exactly
+    reference = model.eval().forward_encoder_full(torch.rand(1, 3, 32, 32))  # same architecture: states match exactly
     assert reference.shape[-1] == channels
     with pytest.raises(RuntimeError, match="deformable_impl='torch'"):  # default impl: CUDA only, no fallback
         MAETeacher(checkpoint_path=str(path), use_amp=False).extract_features(torch.rand(1, 3, 32, 32))
@@ -284,8 +284,9 @@ def _jepa_config(**overrides):
 
 
 def test_ijepa_deformable_trains_and_context_does_not_see_target_pixels():
-    from components.vit.i_jepa import I_JEPA
     from experiments.image_jepa.i_jepa import _compute_i_jepa_loss
+
+    from components.vit.i_jepa import I_JEPA
 
     torch.manual_seed(0)
     model = I_JEPA(_jepa_config()).train()

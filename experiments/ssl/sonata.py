@@ -89,6 +89,7 @@ import torch.nn.functional as F
 from components.dataset.pcd_only_dataset import PcdOnlyDataset
 from components.definitions.bev_params import BevParams
 from components.mmperc.encoder.point_transformer_v3 import (
+    ATTENTION_TYPES,
     Point,
     PointGridSpec,
     PointTransformerV3Config,
@@ -1344,6 +1345,20 @@ def _validate_run_config(config: SonataExperimentConfig) -> None:
         raise ValueError("configured data.prefetch_factor must be positive")
 
 
+def apply_attention_overrides(
+    model: SonataConfig, attention: str | None = None, deformable_points: int | None = None
+) -> SonataConfig:
+    """Return ``model`` with the backbone attention type / point count replaced (``None`` keeps the config)."""
+    changes = {}
+    if attention is not None:
+        changes["attention"] = attention
+    if deformable_points is not None:
+        changes["deformable_points"] = deformable_points
+    if not changes:
+        return model
+    return replace(model, backbone=replace(model.backbone, **changes))
+
+
 def _prepare_model_config(
     config: SonataExperimentConfig,
     args: argparse.Namespace,
@@ -1371,9 +1386,22 @@ if __name__ == "__main__":
         default="./experiments/ssl/sonata_config.yml",
         help="Path to the Sonata experiment YAML config.",
     )
+    parser.add_argument(
+        "--encoder-attention",
+        choices=ATTENTION_TYPES,
+        default=None,
+        help="Override backbone.attention: 'serialized' (PTv3 patch attention) or 'deformable' (own design).",
+    )
+    parser.add_argument(
+        "--deformable-points",
+        type=int,
+        default=None,
+        help="Override backbone.deformable_points (sampling points per head, deformable attention only).",
+    )
     args = parser.parse_args()
     cfg = load_yaml(Path(args.path_config), SonataExperimentConfig)
     _validate_run_config(cfg)
+    cfg.model = apply_attention_overrides(cfg.model, args.encoder_attention, args.deformable_points)
     model_cfg, points_per_cloud = _prepare_model_config(cfg, args)
     configure_logger("sonata")
 

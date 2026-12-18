@@ -96,6 +96,8 @@ from torch.utils.checkpoint import checkpoint
 
 from components.definitions.bev_params import BevParams
 
+ATTENTION_TYPES = ("serialized", "deformable")
+
 
 @dataclass(frozen=True)
 class PointTransformerV3Config:
@@ -141,6 +143,10 @@ class PointTransformerV3Config:
         enc_mode: If True, build the encoder only and return the last encoder stage.
         grad_checkpoint: Recompute every block's activations in the backward pass instead of storing them
             (training only, roughly -60 % activation memory for ~+30 % time). Does not change the results.
+        attention: ``"serialized"`` (canonical PTv3 patch attention, default) or ``"deformable"``
+            (``DeformablePointAttention``: every voxel samples ``deformable_points`` learned 3-D locations
+            per head instead of attending inside a serialized patch; own design, not a published PTv3 variant).
+        deformable_points: Sampling points per head and query for ``attention="deformable"``.
     """
 
     in_channels: int = 6
@@ -164,6 +170,18 @@ class PointTransformerV3Config:
     stem_kernel: int = 5
     enc_mode: bool = False
     grad_checkpoint: bool = False
+    attention: str = "serialized"
+    deformable_points: int = 4
+
+    def __post_init__(self) -> None:
+        if self.attention not in ATTENTION_TYPES:
+            raise ValueError(f"attention must be one of {ATTENTION_TYPES}, got {self.attention!r}")
+        if self.deformable_points < 1:
+            raise ValueError("deformable_points must be >= 1")
+        if self.attention == "deformable" and (self.qk_norm or self.attn_drop > 0):
+            raise ValueError(
+                "attention='deformable' has no q/k and no attention probabilities: qk_norm/attn_drop unsupported"
+            )
 
 
 @dataclass(frozen=True)
@@ -1076,6 +1094,188 @@ class SerializedAttention(nn.Module):
         return self.proj_drop(self.proj(out))
 
 
+# Rows processed per chunk in the deformable gather (bounds the transient (rows, H, M, d) buffer).
+_DEFORM_ELEMS = 1 << 25
+_CORNERS = torch.tensor([[i >> 2 & 1, i >> 1 & 1, i & 1] for i in range(8)], dtype=torch.long)
+MIN_VALID_MASS = 1e-2
+
+
+@torch.no_grad()
+def lookup_voxels(grid_coord: torch.Tensor, batch: torch.Tensor, query: torch.Tensor, grid_bound: int) -> torch.Tensor:
+    """Index of the occupied voxel at every query coordinate, ``N`` where the voxel is empty.
+
+    Args:
+        grid_coord: ``(N, 3)`` voxel coordinates, ``batch``: ``(N,)`` cloud ids.
+        query: ``(N, M, 3)`` integer coordinates; row ``n`` is looked up in the cloud of point ``n``.
+        grid_bound: hash grid side length ``S`` (coordinates outside ``[0, S)`` count as empty).
+
+    Uses the same packed-key + ``searchsorted`` scheme as ``build_neighbors`` (manual binary search
+    under ONNX export).
+    """
+    N = grid_coord.shape[0]
+    S = grid_bound
+    b = batch.long()
+
+    def _key(bb, c):
+        return ((bb * S + c[..., 0]) * S + c[..., 1]) * S + c[..., 2]
+
+    sk, perm = _key(b, grid_coord.long()).sort()
+    sk = torch.cat((sk, sk.new_full((1,), torch.iinfo(sk.dtype).max)))
+    perm = torch.cat((perm, perm.new_full((1,), N)))
+    valid = ((query >= 0) & (query < S)).all(dim=-1)
+    q = _key(b[:, None], query.clamp(0, S - 1))
+    q_flat = q.reshape(-1)
+    if torch.onnx.is_in_onnx_export():
+        lo = torch.zeros_like(q_flat)
+        hi = torch.full_like(q_flat, N)
+        for _ in range(64):
+            mid = (lo + hi) // 2
+            less = sk[mid] < q_flat
+            lo = torch.where(less, mid + 1, lo)
+            hi = torch.where(less, hi, mid)
+        pos = lo.reshape_as(q)
+    else:
+        pos = torch.searchsorted(sk, q_flat).reshape_as(q)
+    found = (sk[pos] == q) & valid
+    return torch.where(found, perm[pos], torch.full_like(pos, N))
+
+
+def _gather_rows(value: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+    """``value (N+1, H, d)``, ``idx (n, H, M)`` -> ``(n, H, M, d)`` (per-head gather)."""
+    n, H, M = idx.shape
+    heads = torch.arange(H, device=idx.device)[None, :, None]
+    return value.reshape(-1, value.shape[-1])[(idx * H + heads).reshape(-1)].reshape(n, H, M, -1)
+
+
+def _weighted_gather_plain(value: torch.Tensor, idx: torch.Tensor, coef: torch.Tensor) -> torch.Tensor:
+    """Reference ``out[n,h] = sum_m coef[n,h,m] * value[idx[n,h,m], h]`` (missing index ``N`` -> 0)."""
+    padded = torch.cat((value, value.new_zeros(1, *value.shape[1:])))
+    return (_gather_rows(padded, idx) * coef[..., None].to(value.dtype)).sum(2)
+
+
+class _DeformGatherFunction(torch.autograd.Function):
+    """Memory-lean weighted gather: neither forward nor backward keeps the ``(N, H, M, d)`` tensor.
+
+    Both passes walk over chunks of query rows and re-gather the values; the backward scatters
+    ``coef * grad`` into the values with ``index_add_`` and returns ``<grad, value>`` as coefficient grad.
+    """
+
+    @staticmethod
+    def forward(ctx, value, idx, coef):
+        N, H, d = value.shape
+        M = idx.shape[2]
+        rows = max(1, _DEFORM_ELEMS // (H * M * d))
+        padded = torch.cat((value, value.new_zeros(1, H, d)))
+        out = torch.empty_like(value)
+        for a in range(0, N, rows):
+            g = _gather_rows(padded, idx[a : a + rows]).float()
+            out[a : a + rows] = (g * coef[a : a + rows, ..., None].float()).sum(2).to(value.dtype)
+        ctx.save_for_backward(value, idx, coef)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        value, idx, coef = ctx.saved_tensors
+        N, H, d = value.shape
+        M = idx.shape[2]
+        rows = max(1, _DEFORM_ELEMS // (H * M * d))
+        padded = torch.cat((value, value.new_zeros(1, H, d)))
+        grad_value = torch.zeros((N + 1) * H, d, device=value.device, dtype=torch.float32)
+        grad_coef = torch.empty_like(coef) if ctx.needs_input_grad[2] else None
+        heads = torch.arange(H, device=idx.device)[None, :, None]
+        for a in range(0, N, rows):
+            go = grad_out[a : a + rows].float()  # (n, H, d)
+            ic, cc = idx[a : a + rows], coef[a : a + rows].float()
+            if grad_coef is not None:
+                g = _gather_rows(padded, ic).float()
+                grad_coef[a : a + rows] = (g * go[:, :, None, :]).sum(-1).to(coef.dtype)
+            if ctx.needs_input_grad[0]:
+                contrib = cc[..., None] * go[:, :, None, :]
+                grad_value.index_add_(0, (ic * H + heads).reshape(-1), contrib.reshape(-1, d))
+        gv = grad_value.reshape(N + 1, H, d)[:N].to(value.dtype) if ctx.needs_input_grad[0] else None
+        return gv, None, grad_coef
+
+
+def deform_gather(value: torch.Tensor, idx: torch.Tensor, coef: torch.Tensor) -> torch.Tensor:
+    if torch.onnx.is_in_onnx_export() or torch.jit.is_tracing():
+        return _weighted_gather_plain(value, idx, coef)
+    return _DeformGatherFunction.apply(value, idx, coef)
+
+
+class DeformablePointAttention(nn.Module):
+    """Deformable attention over a sparse voxel set (alternative to ``SerializedAttention``).
+
+    Own design; no published "deformable PTv3" exists. Transfers Deformable DETR's attention
+    (arXiv:2010.04159) to occupied voxels: every voxel (query) predicts, per head, ``num_points``
+    sampling offsets (in voxel units of the *current* stage) and softmax weights from its own feature.
+    The values ``value_proj(x)`` are read at ``coordinate + offset`` by trilinear interpolation over the
+    8 surrounding voxels. Empty voxels (and voxels of other clouds) are holes: they contribute zero and the
+    result is renormalised by the mass of the voxels that exist, so a query surrounded by a dense
+    neighbourhood behaves like the dense case and a sparse one does not shrink. Cost is linear in ``N``
+    and independent of any patch size; there is no serialization, hence no patch borders.
+    Position information still comes from the xCPE conv of the ``Block``.
+
+    ``patch_size``/``order_index`` only exist for interface compatibility (``order_index`` may be set).
+
+    Args:
+        dim, heads: channel width and heads. ``num_points``: samples per head.
+        proj_drop: dropout after the output projection.
+    """
+
+    def __init__(self, dim, heads, patch_size=0, order_index=0, num_points=4, proj_drop=0.0):
+        super().__init__()
+        assert dim % heads == 0
+        self.dim, self.heads, self.num_points = dim, heads, num_points
+        self.patch_size, self.order_index = patch_size, order_index
+        self.value_proj = nn.Linear(dim, dim)
+        self.sampling_offsets = nn.Linear(dim, heads * num_points * 3)
+        self.attention_weights = nn.Linear(dim, heads * num_points)
+        self.output_proj = nn.Linear(dim, dim)
+        self.proj_drop = nn.Dropout(proj_drop)
+        self.register_buffer("_corners", _CORNERS.clone(), persistent=False)
+        self.reset_sampling_parameters()
+
+    @torch.no_grad()
+    def reset_sampling_parameters(self) -> None:
+        """Paper-style init: zero weights; offsets start on a Fibonacci sphere of directions with radius
+        ``k + 1`` voxels (every head covers the sphere), uniform attention. Call again after a generic
+        ``nn.Linear`` init (``PointTransformerV3Encoder`` does)."""
+        H, K = self.heads, self.num_points
+        i = torch.arange(H * K, dtype=torch.float32)
+        z = 1 - 2 * (i + 0.5) / (H * K)
+        r = (1 - z * z).clamp_min(0).sqrt()
+        phi = i * math.pi * (3 - math.sqrt(5))
+        dirs = torch.stack((r * phi.cos(), r * phi.sin(), z), -1).reshape(K, H, 3).permute(1, 0, 2)  # index k*H+h
+        radius = torch.arange(1, K + 1, dtype=torch.float32)[None, :, None]
+        self.sampling_offsets.weight.zero_()
+        self.sampling_offsets.bias.copy_((dirs * radius).reshape(-1))
+        nn.init.zeros_(self.attention_weights.weight)
+        nn.init.zeros_(self.attention_weights.bias)
+
+    def forward(self, feat: torch.Tensor, point: Point) -> torch.Tensor:
+        N, C = feat.shape
+        H, K = self.heads, self.num_points
+        d = C // H
+        gc, batch = point.grid_coord, point.batch
+        S = int(point.grid_bound) if "grid_bound" in point else int(gc.max()) + 1
+        value = self.value_proj(feat).reshape(N, H, d)
+        off = self.sampling_offsets(feat).float().reshape(N, H, K, 3)
+        weight = self.attention_weights(feat).float().reshape(N, H, K).softmax(-1)
+
+        pos = gc.float()[:, None, None, :] + off  # sample positions in voxel units
+        base = pos.detach().floor()
+        frac = pos - base  # gradient reaches the offsets through the interpolation weights
+        c = self._corners.to(pos.dtype)  # (8, 3)
+        tri = (frac[..., None, :] * c + (1 - frac[..., None, :]) * (1 - c)).prod(-1)  # (N, H, K, 8)
+        corner = base.long()[..., None, :] + self._corners  # (N, H, K, 8, 3)
+        with torch.no_grad():
+            idx = lookup_voxels(gc, batch, corner.reshape(N, H * K * 8, 3), S).reshape(N, H, K * 8)
+        coef = (weight[..., None] * tri * (idx < N).reshape(N, H, K, 8).to(tri.dtype)).reshape(N, H, K * 8)
+        coef = coef / coef.sum(-1, keepdim=True).clamp_min(MIN_VALID_MASS)  # renormalise over existing voxels
+        out = deform_gather(value, idx, coef).reshape(N, C)
+        return self.proj_drop(self.output_proj(out))
+
+
 class Block(nn.Module):
     """One PTv3 transformer block (pre-norm, three residual branches).
 
@@ -1096,6 +1296,7 @@ class Block(nn.Module):
         attn_drop: Attention dropout.
         proj_drop: Projection / MLP dropout.
         drop_path: Stochastic depth rate of this specific block.
+        attention / deformable_points: see ``PointTransformerV3Config``.
     """
 
     def __init__(
@@ -1110,6 +1311,8 @@ class Block(nn.Module):
         proj_drop=0.0,
         drop_path=0.0,
         checkpoint=False,
+        attention="serialized",
+        deformable_points=4,
     ):
         super().__init__()
         self.use_checkpoint = checkpoint
@@ -1117,7 +1320,12 @@ class Block(nn.Module):
         self.cpe_lin = nn.Linear(dim, dim)
         self.cpe_norm = nn.LayerNorm(dim)
         self.norm1 = nn.LayerNorm(dim)
-        self.attn = SerializedAttention(dim, heads, patch_size, order_index, qk_norm, attn_drop, proj_drop)
+        if attention == "deformable":
+            self.attn = DeformablePointAttention(dim, heads, patch_size, order_index, deformable_points, proj_drop)
+        elif attention == "serialized":
+            self.attn = SerializedAttention(dim, heads, patch_size, order_index, qk_norm, attn_drop, proj_drop)
+        else:
+            raise ValueError(f"attention must be one of {ATTENTION_TYPES}, got {attention!r}")
         self.norm2 = nn.LayerNorm(dim)
         self.mlp = MLP(dim, int(dim * mlp_ratio), proj_drop)
         self.drop_path = DropPath(drop_path)
@@ -1315,6 +1523,8 @@ class PointTransformerV3Encoder(nn.Module):
                         proj_drop,
                         dpr[c + i],
                         config.grad_checkpoint,
+                        config.attention,
+                        config.deformable_points,
                     )
                     for i in range(enc_depths[s])
                 )
@@ -1347,6 +1557,8 @@ class PointTransformerV3Encoder(nn.Module):
                             proj_drop,
                             dp[i],
                             config.grad_checkpoint,
+                            config.attention,
+                            config.deformable_points,
                         )
                         for i in range(dec_depths[s])
                     )
@@ -1354,6 +1566,13 @@ class PointTransformerV3Encoder(nn.Module):
             self.out_channels = dec_channels[0]
 
         self.apply(self._init_weights)
+        self.reset_deformable_parameters()
+
+    def reset_deformable_parameters(self) -> None:
+        """Restore the sampling-offset init that the generic Linear init overwrites (no-op for serialized)."""
+        for m in self.modules():
+            if isinstance(m, DeformablePointAttention):
+                m.reset_sampling_parameters()
 
     @staticmethod
     def _init_weights(m):
