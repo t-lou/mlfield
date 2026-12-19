@@ -8,9 +8,9 @@ from components.dataset.image_only_dataset import ImageOnlyDataset
 from components.utils.config import load_yaml
 from components.utils.fps_logger import FpsLogger
 from components.utils.logger import logger
+from components.utils.onnx_export import export_onnx
 from components.utils.run import setup_run
 from components.utils.train_utils import build_adamw, build_amp
-from components.utils.onnx_export import export_onnx
 from components.vit.deformable_attention import set_deformable_impl
 from components.vit.dino_defs import DINOConfig
 from components.vit.dino_session import DINOSession

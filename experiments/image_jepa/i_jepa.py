@@ -11,9 +11,9 @@ from components.dataset.mask_prefetch import collate_fn_with_masks
 from components.utils.config import load_yaml
 from components.utils.fps_logger import FpsLogger
 from components.utils.logger import logger
+from components.utils.onnx_export import export_onnx
 from components.utils.run import setup_run
 from components.utils.train_utils import build_adamw, build_amp
-from components.utils.onnx_export import export_onnx
 from components.vit.deformable_attention import set_deformable_impl
 from components.vit.i_jepa import I_JEPA
 from components.vit.i_jepa_defs import IJEPAConfig

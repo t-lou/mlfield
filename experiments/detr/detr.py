@@ -12,8 +12,8 @@ import argparse
 from pathlib import Path
 
 import torch
-from components.utils.device import get_device
 from components.utils.config import parse_args_with_yaml
+from components.utils.device import get_device
 from components.utils.logger import logger
 from components.utils.run import setup_run
 from components.vit.detr import (

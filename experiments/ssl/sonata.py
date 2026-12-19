@@ -103,10 +103,9 @@ from components.mmperc.encoder.point_transformer_v3 import (
 from components.utils.config import load_yaml
 from components.utils.device import get_device
 from components.utils.logger import logger
-from components.utils.run import setup_run
 from components.utils.onnx_export import export_onnx
+from components.utils.run import setup_run
 from torch.utils.data import DataLoader, Dataset
-
 
 DEFAULT_FEATURE_FIELDS = ("intensity",)
 

@@ -149,6 +149,9 @@ class ViTConfig:
             raise ValueError(f"attention must be one of {SUPPORTED_ATTENTIONS}, got {self.attention!r}")
         if self.deformable_points < 1:
             raise ValueError("deformable_points must be positive")
+        self._validate_deformable_settings()
+
+    def _validate_deformable_settings(self) -> None:
         if self.deformable_impl not in DEFORMABLE_IMPLS:
             raise ValueError(f"deformable_impl must be one of {DEFORMABLE_IMPLS}, got {self.deformable_impl!r}")
         if self.attention == "deformable" and self.attn_drop > 0.0:

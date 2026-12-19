@@ -56,8 +56,8 @@ from components.cnn.yolo import (
 )
 from components.dataset.coco_like_detection_dataset import IMAGENET_MEAN, IMAGENET_STD, COCOLikeDetectionDataset
 from components.efficient_teacher.losses import ciou_loss
-from components.utils.device import get_device, resolve_num_workers
 from components.utils.config import parse_args_with_yaml
+from components.utils.device import get_device, resolve_num_workers
 from components.utils.logger import logger
 from components.utils.run import setup_run
 from components.vit.teacher_models import create_teacher_model

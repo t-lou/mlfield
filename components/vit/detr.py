@@ -629,9 +629,14 @@ class SetCriterion(nn.Module):
         transfer, instead of one blocking GPU->CPU sync per decoder layer."""
         if len(layers) == 1 or not (hasattr(self.matcher, "matching_cost") and hasattr(self.matcher, "solve")):
             return [
-                None if len(layers) == 1 else self.matcher(l["pred_logits"], l["pred_boxes"], targets) for l in layers
+                None if len(layers) == 1 else self.matcher(layer["pred_logits"], layer["pred_boxes"], targets)
+                for layer in layers
             ]
-        costs = [c for l in layers for c in self.matcher.matching_cost(l["pred_logits"], l["pred_boxes"], targets)]
+        costs = [
+            cost
+            for layer in layers
+            for cost in self.matcher.matching_cost(layer["pred_logits"], layer["pred_boxes"], targets)
+        ]
         solved = self.matcher.solve(costs, torch.device("cpu"))
         return [solved[i * len(targets) : (i + 1) * len(targets)] for i in range(len(layers))]
 
@@ -843,7 +848,10 @@ class DeTr(nn.Module):
         logits = self.head.classify(hidden)
         out = {"pred_logits": logits[-1], "pred_boxes": boxes[-1]}
         if with_aux and len(hidden) > 1:
-            out["aux_outputs"] = [{"pred_logits": l, "pred_boxes": b} for l, b in zip(logits[:-1], boxes[:-1])]
+            out["aux_outputs"] = [
+                {"pred_logits": layer_logits, "pred_boxes": layer_boxes}
+                for layer_logits, layer_boxes in zip(logits[:-1], boxes[:-1])
+            ]
         return out, hidden[-1]
 
     def forward(self, imgs, with_teacher: bool = True):
