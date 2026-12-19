@@ -124,3 +124,38 @@ def test_evaluate_counts_top1_and_top5():
     metrics = classifier.evaluate(Fixed(), loader, torch.device("cpu"))
     assert metrics["top1"] == pytest.approx(1 / 3)  # only the first sample is right
     assert metrics["top5"] == 1.0  # with three classes every label is within the top-k (k = 3)
+
+
+def test_sgd_and_adamw_defaults_train_without_explicit_learning_rate(tmp_path):
+    data_root = tmp_path / "data"
+    _make_folder_dataset(data_root)
+    for name in ("sgd", "adamw"):
+        classifier.train(
+            str(data_root),
+            str(tmp_path / name),
+            arch="resnet18",
+            image_size=SIZE,
+            epochs=1,
+            batch_size=4,
+            optimizer_name=name,
+            warmup_epochs=0,
+            use_amp=False,
+            num_workers=0,
+            seed=0,
+        )
+        assert latest_epoch_checkpoint(tmp_path / name)[0] == 1
+
+
+def test_too_small_dataset_for_one_batch_is_reported(tmp_path):
+    _make_folder_dataset(tmp_path / "data", per_class=1)
+    with pytest.raises(ValueError, match="fewer training images"):
+        classifier.train(
+            str(tmp_path / "data"),
+            str(tmp_path / "run"),
+            arch="resnet18",
+            image_size=SIZE,
+            epochs=1,
+            batch_size=8,
+            use_amp=False,
+            num_workers=0,
+        )

@@ -42,6 +42,8 @@ from torch.utils.data import DataLoader
 from torchvision import datasets
 from torchvision.transforms import v2
 
+_FINITE_CHECK_INTERVAL = 50  # steps between the (synchronizing) checks for a diverged loss
+
 
 def _create_loaders(data_root, batch_size, num_workers, seed, image_size):
     """Train / val loaders over uint8 images (normalized on the device by ``preprocess``)."""
@@ -104,8 +106,8 @@ def train(  # noqa: C901
     epochs: int = 100,
     batch_size: int = 128,
     optimizer_name: str = "adamw",
-    learning_rate: float = 1e-3,
-    weight_decay: float = 0.05,
+    learning_rate: float | None = None,
+    weight_decay: float | None = None,
     warmup_epochs: int = 5,
     label_smoothing: float = 0.1,
     mixup_cutmix: bool = False,
@@ -118,16 +120,34 @@ def train(  # noqa: C901
     seed: int = 42,
     resume: bool = False,
 ) -> None:
-    """Train and save ``epoch_<n>.pth`` after every epoch; ``num_classes`` comes from the train folders."""
+    """Train and save ``epoch_<n>.pth`` after every epoch; ``num_classes`` comes from the train folders.
+
+    ``learning_rate`` / ``weight_decay`` default per optimizer, with the learning rate scaled linearly with the batch
+    size: AdamW 1e-3 per 1024 images and 0.05 (the DeiT recipe), SGD 0.1 per 256 images and 5e-5.
+    """
     save_path = Path(save_dir)
     save_path.mkdir(parents=True, exist_ok=True)
     if not resume:
         refuse_to_overwrite(save_path)
     seed_everything(seed)
     device = get_device()
-    train_loader, val_loader, classes = _create_loaders(data_root, batch_size, num_workers, seed, image_size)
+    if optimizer_name == "adamw":
+        learning_rate = 1e-3 * batch_size / 1024 if learning_rate is None else learning_rate
+        weight_decay = 0.05 if weight_decay is None else weight_decay
+    else:
+        learning_rate = 0.1 * batch_size / 256 if learning_rate is None else learning_rate
+        weight_decay = 5e-5 if weight_decay is None else weight_decay
+    latest = latest_epoch_checkpoint(save_path) if resume else None
+    # a resumed run must not replay the shuffling (and augmentation randomness) of the epochs it already did
+    train_loader, val_loader, classes = _create_loaders(
+        data_root, batch_size, num_workers, seed + (latest[0] if latest else 0), image_size
+    )
+    if len(train_loader) == 0:
+        raise ValueError(f"fewer training images than one batch of {batch_size}")
     cfg = ClassifierConfig(arch=arch, num_classes=len(classes), pretrained=pretrained, image_size=image_size)
     model = build_classifier(cfg).to(device)
+    if device.type == "cuda":  # faster convolutions under AMP; a no-op for the 4D handling of ViTs
+        model = model.to(memory_format=torch.channels_last)
     optimizer = _build_optimizer(model, optimizer_name, learning_rate, weight_decay)
     ema = ModelEMA(model, decay=ema_decay) if ema_decay > 0 else None
     mixer = MixupCutmix(cfg.num_classes, label_smoothing=label_smoothing) if mixup_cutmix else None
@@ -136,7 +156,7 @@ def train(  # noqa: C901
     steps_per_epoch = len(train_loader) if max_steps < 0 else min(max_steps, len(train_loader))
     total_steps = epochs * steps_per_epoch
     start_epoch = 0
-    if resume and (latest := latest_epoch_checkpoint(save_path)) is not None:
+    if latest is not None:
         start_epoch, path = latest
         state = load_checkpoint(path)
         if state["config"] != asdict(cfg):
@@ -149,7 +169,7 @@ def train(  # noqa: C901
 
     for epoch in range(start_epoch, epochs):
         model.train()
-        started, running, steps_done = time.time(), 0.0, 0
+        started, running, steps_done = time.time(), torch.zeros((), device=device), 0
         for step, (images, labels) in enumerate(train_loader):
             if step >= steps_per_epoch:
                 break
@@ -158,7 +178,7 @@ def train(  # noqa: C901
             for group in optimizer.param_groups:
                 group["lr"] = learning_rate * scale
 
-            images = preprocess(images.to(device, non_blocking=True))
+            images = preprocess(images.to(device, non_blocking=True)).contiguous(memory_format=torch.channels_last)
             labels = labels.to(device, non_blocking=True)
             if mixer is not None:
                 images, targets = mixer(images, labels)
@@ -168,8 +188,6 @@ def train(  # noqa: C901
                 loss = soft_target_cross_entropy(logits, targets)
             else:
                 loss = F.cross_entropy(logits.float(), labels, label_smoothing=label_smoothing)
-            if not torch.isfinite(loss):
-                raise FloatingPointError(f"non-finite loss at step {global_step}")
 
             optimizer.zero_grad(set_to_none=True)
             if scaler is not None:
@@ -186,10 +204,14 @@ def train(  # noqa: C901
                 optimizer.step()
             if ema is not None:
                 ema.update(model)
-            running += loss.item()
+            running += loss.detach()  # no per-step host sync: the GPU keeps running ahead of the Python loop
             steps_done += 1
+            if steps_done % _FINITE_CHECK_INTERVAL == 0 and not torch.isfinite(running):
+                raise FloatingPointError(f"non-finite loss before step {global_step + 1}")
 
-        mean_loss = running / max(1, steps_done)
+        if not torch.isfinite(running):
+            raise FloatingPointError(f"non-finite loss in epoch {epoch + 1}")
+        mean_loss = running.item() / max(1, steps_done)
         metrics = evaluate(ema.module if ema is not None else model, val_loader, device, max_batches=max_steps)
         logger.info(
             "epoch %d/%d loss %.4f val top1 %.4f top5 %.4f (%.0fs)",
@@ -225,8 +247,13 @@ def main():
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--optimizer", type=str, default="adamw", choices=["adamw", "sgd"])
-    parser.add_argument("--learning-rate", type=float, default=1e-3, help="Peak learning rate")
-    parser.add_argument("--weight-decay", type=float, default=0.05)
+    parser.add_argument(
+        "--learning-rate",
+        type=float,
+        default=None,
+        help="Peak LR (default: AdamW 1e-3 / SGD 0.1 per 1024 / 256 images)",
+    )
+    parser.add_argument("--weight-decay", type=float, default=None, help="Default: AdamW 0.05, SGD 5e-5")
     parser.add_argument("--warmup-epochs", type=int, default=5)
     parser.add_argument("--label-smoothing", type=float, default=0.1)
     parser.add_argument("--mixup-cutmix", action="store_true", help="DeiT-style Mixup / CutMix with soft targets")

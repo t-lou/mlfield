@@ -10,12 +10,12 @@ evaluation), so the numbers compare across the detectors of this folder.
 """
 
 import argparse
-import math
 import time
 from dataclasses import asdict
 from pathlib import Path
 
 import torch
+from components.augmentation.cnn_augmentations import gpu_color_jitter
 from components.augmentation.detr import DETRTrainingAugmentation
 from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset, Mode
 from components.utils.checkpoint_io import load_checkpoint, save_checkpoint
@@ -39,6 +39,8 @@ from experiments.supervised_baselines.training_utils import (
 from experiments.supervised_baselines.yolo.yolo import average_precision
 from torch.utils.data import DataLoader
 
+_FINITE_CHECK_INTERVAL = 50  # steps between the (synchronizing) checks for a diverged loss
+
 
 def _collate(batch):
     """uint8 images stacked, targets kept as a list of dicts (their box counts differ)."""
@@ -53,7 +55,7 @@ def _create_detection_loaders(data_root, batch_size, num_workers, seed, image_si
         split="train",
         image_size=image_size,
         mode=Mode.DETR,
-        detr_transform=DETRTrainingAugmentation(image_size) if augment else None,
+        detr_transform=DETRTrainingAugmentation(image_size, photometric=False) if augment else None,
         return_uint8=True,
     )
     val_dataset = COCOLikeDetectionDataset(
@@ -69,9 +71,14 @@ def _create_detection_loaders(data_root, batch_size, num_workers, seed, image_si
     return train_loader, DataLoader(val_dataset, shuffle=False, **common)
 
 
-def _to_float(images: torch.Tensor, device: torch.device) -> list[torch.Tensor]:
-    """uint8 batch to a list of float images in [0, 1] (what the detector expects)."""
-    return list(images.to(device, non_blocking=True).float().div_(255))
+def _to_float(images: torch.Tensor, device: torch.device, color_jitter: bool = False) -> list[torch.Tensor]:
+    """uint8 batch to a list of float images in [0, 1] (what the detector expects), optionally color-jittered.
+
+    The photometric part of the augmentation runs here on the device: on the CPU workers the hue jitter alone costs
+    tens of milliseconds per image.
+    """
+    batch = images.to(device, non_blocking=True).float().div_(255)
+    return list(gpu_color_jitter(batch) if color_jitter else batch)
 
 
 @torch.inference_mode()
@@ -125,9 +132,13 @@ def train(  # noqa: C901
         refuse_to_overwrite(save_path)
     seed_everything(seed)
     device = get_device()
+    latest = latest_epoch_checkpoint(save_path) if resume else None
+    # a resumed run must not replay the shuffling (and augmentation randomness) of the epochs it already did
     train_loader, val_loader = _create_detection_loaders(
-        data_root, batch_size, num_workers, seed, cfg.image_size, augment
+        data_root, batch_size, num_workers, seed + (latest[0] if latest else 0), cfg.image_size, augment
     )
+    if len(train_loader) == 0:
+        raise ValueError(f"fewer training images than one batch of {batch_size}")
     model = build_fast_rcnn(cfg).to(device)
     optimizer = _build_optimizer(model, learning_rate, momentum, weight_decay)
     amp_context, scaler = build_amp(device, use_amp, amp_dtype)
@@ -135,7 +146,7 @@ def train(  # noqa: C901
     steps_per_epoch = len(train_loader) if max_steps < 0 else min(max_steps, len(train_loader))
     total_steps = epochs * steps_per_epoch
     start_epoch = 0
-    if resume and (latest := latest_epoch_checkpoint(save_path)) is not None:
+    if latest is not None:
         start_epoch, path = latest
         state = load_checkpoint(path)
         if state["config"] != asdict(cfg):
@@ -146,7 +157,7 @@ def train(  # noqa: C901
 
     for epoch in range(start_epoch, epochs):
         model.train()
-        started, running, steps_done = time.time(), 0.0, 0
+        started, running, steps_done = time.time(), torch.zeros((), device=device), 0
         for step, (images, targets, _) in enumerate(train_loader):
             if step >= steps_per_epoch:
                 break
@@ -156,11 +167,8 @@ def train(  # noqa: C901
                 group["lr"] = learning_rate * scale
 
             with amp_context:
-                losses = model(_to_float(images, device), to_torchvision_targets(targets, device))
+                losses = model(_to_float(images, device, color_jitter=augment), to_torchvision_targets(targets, device))
             loss = sum(losses.values())
-            if not math.isfinite(loss.item()):
-                detail = {name: float(value) for name, value in losses.items()}
-                raise FloatingPointError(f"non-finite loss at step {global_step}: {detail}")
 
             optimizer.zero_grad(set_to_none=True)
             if scaler is not None:
@@ -175,10 +183,14 @@ def train(  # noqa: C901
                 scaler.update()
             else:
                 optimizer.step()
-            running += loss.item()
+            running += loss.detach()  # no per-step host sync: the GPU keeps running ahead of the Python loop
             steps_done += 1
+            if steps_done % _FINITE_CHECK_INTERVAL == 0 and not torch.isfinite(running):
+                raise FloatingPointError(f"non-finite loss before step {global_step + 1}")
 
-        mean_loss = running / max(1, steps_done)
+        if not torch.isfinite(running):
+            raise FloatingPointError(f"non-finite loss in epoch {epoch + 1}")
+        mean_loss = running.item() / max(1, steps_done)
         message = f"epoch {epoch + 1}/{epochs} loss {mean_loss:.4f} ({time.time() - started:.0f}s)"
         if eval_ap_interval > 0 and ((epoch + 1) % eval_ap_interval == 0 or epoch + 1 == epochs):
             metrics = evaluate(model, val_loader, device, cfg.image_size, cfg.num_classes, max_batches=max_steps)

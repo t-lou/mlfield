@@ -1,6 +1,7 @@
 import json
 from dataclasses import asdict
 
+import numpy as np
 import pytest
 import torch
 from experiments.supervised_baselines.fast_rcnn import fast_rcnn
@@ -154,3 +155,85 @@ def test_evaluate_scores_a_perfect_detector_with_one():
     loader = [(torch.zeros(2, 3, SIZE, SIZE, dtype=torch.uint8), [target, target], [1, 2])]
     metrics = fast_rcnn.evaluate(Perfect(), loader, torch.device("cpu"), SIZE, num_classes=3)
     assert metrics["ap"] == pytest.approx(1.0) and metrics["ap50"] == pytest.approx(1.0)
+
+
+def _make_box_dataset(root, count: int = 8) -> None:
+    """Non-square images (stretched to a square on load) with one white box on black, and its exact annotation."""
+    (root / "annotations").mkdir(parents=True)
+    for split in ("train", "val"):
+        (root / f"{split}2017").mkdir()
+        images, annotations = [], []
+        for i in range(count):
+            width, height = 200 + 20 * i, 120 + 10 * i
+            x, y, box_w, box_h = 30 + 5 * i, 20 + 3 * i, 70, 50
+            pixels = np.zeros((height, width, 3), np.uint8)
+            pixels[y : y + box_h, x : x + box_w] = 255
+            Image.fromarray(pixels).save(root / f"{split}2017" / f"{i}.png")
+            images.append({"id": i, "file_name": f"{i}.png", "width": width, "height": height})
+            annotations.append(
+                {"id": i, "image_id": i, "category_id": 5, "bbox": [x, y, box_w, box_h], "area": 3500.0, "iscrowd": 0}
+            )
+        payload = {"images": images, "annotations": annotations, "categories": [{"id": 5, "name": "a"}]}
+        (root / "annotations" / f"instances_{split}2017.json").write_text(json.dumps(payload))
+
+
+def _iou(a, b) -> float:
+    inter = max(0.0, min(a[2], b[2]) - max(a[0], b[0])) * max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union
+
+
+@pytest.mark.parametrize("augment", [False, True])
+def test_boxes_stay_aligned_with_the_object_through_resize_and_augmentation(tmp_path, augment):
+    """The annotation must keep covering the white box after the stretch to a square, crops, affines and flips."""
+    _make_box_dataset(tmp_path / "coco")
+    torch.manual_seed(0)
+    train_loader, _ = fast_rcnn._create_detection_loaders(str(tmp_path / "coco"), 4, 0, 0, 128, augment=augment)
+    ious = []
+    for _ in range(12 if augment else 1):
+        for images, targets, _ in train_loader:
+            for image, target in zip(images, targets):
+                assert image.dtype == torch.uint8 and image.shape == (3, 128, 128)
+                if len(target["boxes"]) == 0:
+                    continue  # the augmentation may crop the only object away
+                ys, xs = torch.where(image[0] > 128)
+                x, y, w, h = target["boxes"][0].tolist()
+                ious.append(
+                    _iou(
+                        (x, y, x + w, y + h),
+                        (xs.min().item(), ys.min().item(), xs.max().item() + 1, ys.max().item() + 1),
+                    )
+                )
+    assert len(ious) >= 8 and min(ious) > 0.85 and np.mean(ious) > 0.93
+
+
+def test_gpu_color_jitter_keeps_range_and_shape_and_changes_pixels():
+    images = torch.rand(4, 3, 16, 16)
+    (first, *_) = fast_rcnn._to_float((images * 255).to(torch.uint8), torch.device("cpu"), color_jitter=True)
+    assert first.shape == (3, 16, 16) and first.min() >= 0 and first.max() <= 1
+    plain = fast_rcnn._to_float((images * 255).to(torch.uint8), torch.device("cpu"))
+    assert not torch.equal(
+        torch.stack(plain), torch.stack(fast_rcnn._to_float((images * 255).to(torch.uint8), torch.device("cpu"), True))
+    )
+
+
+def test_training_with_augmentation_and_resume_uses_a_new_shuffle(tmp_path):
+    data_root, save_dir = tmp_path / "coco", tmp_path / "run"
+    _make_coco(data_root)
+    kwargs = dict(
+        data_root=str(data_root),
+        save_dir=str(save_dir),
+        cfg=_tiny_config(),
+        batch_size=2,
+        warmup_iters=1,
+        use_amp=False,
+        num_workers=0,
+        eval_ap_interval=0,
+        seed=0,
+        augment=True,
+    )
+    fast_rcnn.train(epochs=1, **kwargs)
+    fast_rcnn.train(epochs=2, resume=True, **kwargs)
+    first_run, _ = fast_rcnn._create_detection_loaders(str(data_root), 2, 0, 0, 64)
+    resumed, _ = fast_rcnn._create_detection_loaders(str(data_root), 2, 0, 1, 64)
+    assert [ids for _, _, ids in first_run] != [ids for _, _, ids in resumed]

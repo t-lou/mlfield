@@ -12,8 +12,9 @@ class DETRTrainingAugmentation:
     transform so sanitization also filters labels and crowd flags consistently.
     """
 
-    def __init__(self, image_size: int):
-        self.transform = YOLOTrainingAugmentation(image_size)
+    def __init__(self, image_size: int, photometric: bool = True):
+        """``photometric=False`` leaves color jitter and noise to the consumer (e.g. ``gpu_color_jitter``)."""
+        self.transform = YOLOTrainingAugmentation(image_size, photometric=photometric)
 
     def __call__(
         self, image: torch.Tensor, target: dict[str, torch.Tensor]
