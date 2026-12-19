@@ -72,6 +72,8 @@ def main():
         help="Deformable DETR sampling: hub CUDA kernel (default, no fallback) or pure PyTorch",
     )
     args = parser.parse_args()
+    # the log goes next to the result, else next to the checkpoint (the training run's output directory)
+    configure_logger("detr_eval", log_dir=args.output.parent if args.output else Path(args.checkpoint).parent)
     metrics = evaluate(
         args.checkpoint,
         args.data_root,
@@ -88,5 +90,4 @@ def main():
 
 
 if __name__ == "__main__":
-    configure_logger("detr_eval")
     main()

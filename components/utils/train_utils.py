@@ -2,6 +2,7 @@
 
 import math
 import random
+from contextlib import nullcontext
 
 import numpy as np
 import torch
@@ -61,3 +62,25 @@ def update_ema(ema: nn.Module, model: nn.Module, step: int, max_decay: float):
     """The decay ramps up so early EMA weights are not dominated by the initialization."""
     decay = min(max_decay, (1 + step) / (10 + step))
     torch._foreach_lerp_(list(ema.parameters()), list(model.parameters()), 1 - decay)
+
+
+def build_amp(device: torch.device, use_amp: bool, amp_dtype: str):
+    """Return (autocast context, GradScaler or None). The scaler is only needed for float16."""
+    if device.type != "cuda" or not use_amp:
+        return nullcontext(), None
+    if amp_dtype == "bfloat16":
+        return torch.autocast(device_type="cuda", dtype=torch.bfloat16), None
+    return torch.autocast(device_type="cuda", dtype=torch.float16), torch.amp.GradScaler("cuda", enabled=True)
+
+
+def build_adamw(
+    model: nn.Module, lr: float, weight_decay: float, betas: tuple[float, float] = (0.9, 0.999)
+) -> torch.optim.Optimizer:
+    """AdamW over the trainable parameters; no weight decay for biases, norms and tokens."""
+    decay, no_decay = [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:  # frozen parts, e.g. an EMA target encoder
+            continue
+        (no_decay if p.ndim < 2 or "token" in name else decay).append(p)
+    groups = [{"params": decay, "weight_decay": weight_decay}, {"params": no_decay, "weight_decay": 0.0}]
+    return torch.optim.AdamW(groups, lr=lr, betas=betas)

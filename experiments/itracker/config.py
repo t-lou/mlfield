@@ -1,14 +1,12 @@
 """Configuration dataclasses, YAML loading and ``section.key=value`` overrides."""
 
-from dataclasses import dataclass, field, fields, is_dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import get_args, get_type_hints
 
-import yaml
 from components.definitions.train_config import TrainConfig as BaseTrainConfig
 from components.gaze.gazetr_config import GazeTRConfig
 from components.gaze.itracker_config import ITrackerConfig
-from components.utils.config import dump_yaml, load_yaml
+from components.utils.config import apply_overrides, dump_yaml, load_yaml, normalize_config, update_config
 
 
 @dataclass
@@ -73,71 +71,10 @@ def default_config(arch: str = "itracker") -> ITrackerExperimentConfig:
     return cfg
 
 
-def _coerce(value, hint, name: str):
-    """YAML 1.1 reads ``1e-3`` or ``5e-4`` (no dot) as a *string*: turn numeric strings into numbers.
-
-    Only fields whose type is int / float (optionally ``| None``) are touched; everything else is kept.
-    """
-    options = [h for h in get_args(hint) if h is not type(None)] or [hint]
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)) or str in options:
-        return value
-    try:
-        if float in options and int not in options:
-            return float(value)
-        if int in options and isinstance(value, str):
-            number = float(value)
-            return int(number) if number.is_integer() else value
-    except ValueError:
-        pass
-    if (float in options or int in options) and isinstance(value, str):
-        raise ValueError(f"Config key {name} expects a number, got {value!r}")
-    return value
-
-
-def _update(obj, values: dict, prefix: str = ""):
-    """Recursively apply a dict to a dataclass; unknown keys are errors, numeric strings become numbers."""
-    known = {f.name for f in fields(obj)}
-    hints = get_type_hints(type(obj))
-    for key, value in values.items():
-        if key not in known:
-            raise KeyError(f"Unknown config key: {prefix}{key}")
-        current = getattr(obj, key)
-        if is_dataclass(current):
-            _update(current, value, f"{prefix}{key}.")
-        else:
-            setattr(obj, key, _coerce(value, hints.get(key), f"{prefix}{key}"))
-
-
-def _normalize(obj, prefix: str = ""):
-    """Apply ``_coerce`` to a config that was built directly from YAML, and resolve ``None`` defaults."""
-    hints = get_type_hints(type(obj))
-    for f in fields(obj):
-        current = getattr(obj, f.name)
-        if is_dataclass(current):
-            _normalize(current, f"{prefix}{f.name}.")
-        else:
-            setattr(obj, f.name, _coerce(current, hints.get(f.name), f"{prefix}{f.name}"))
-    if hasattr(obj, "__post_init__"):  # e.g. ``num_workers: null`` means "choose automatically"
-        obj.__post_init__()
-    return obj
-
-
 def config_from_dict(values: dict) -> ITrackerExperimentConfig:
     cfg = ITrackerExperimentConfig()
-    _update(cfg, values)
-    return _normalize(cfg)
-
-
-def parse_overrides(cfg: ITrackerExperimentConfig, overrides: list[str] | None):
-    for item in overrides or []:
-        if "=" not in item:
-            raise ValueError(f"Override must look like section.key=value, got {item!r}")
-        key, raw = item.split("=", 1)
-        value = yaml.safe_load(raw) if raw.strip() else ""  # ``key=`` sets an empty string, ``key=null`` None
-        for part in reversed(key.split(".")):
-            value = {part: value}
-        _update(cfg, value)
-    _normalize(cfg)
+    update_config(cfg, values)
+    return normalize_config(cfg)
 
 
 def load_experiment_config(path: str | Path, arch: str = "itracker") -> ITrackerExperimentConfig:
@@ -146,7 +83,7 @@ def load_experiment_config(path: str | Path, arch: str = "itracker") -> ITracker
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         dump_yaml(default_config(arch), path)
-    return _normalize(load_yaml(path, ITrackerExperimentConfig))
+    return normalize_config(load_yaml(path, ITrackerExperimentConfig))
 
 
 def load_config(
@@ -159,10 +96,9 @@ def load_config(
         cfg = load_experiment_config(path)
     else:
         cfg = default_config()
-    parse_overrides(cfg, overrides)
+    apply_overrides(cfg, overrides)
+    normalize_config(cfg)
     return cfg
 
 
-def save_config(cfg: ITrackerExperimentConfig, path: Path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    dump_yaml(cfg, path)
+save_config = dump_yaml  # creates the parent directory

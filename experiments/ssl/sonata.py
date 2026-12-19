@@ -76,7 +76,6 @@ must be isotropic. An anisotropic output grid requires per-axis GridPooling supp
 from __future__ import annotations
 
 import argparse
-import logging
 import math
 import os
 from collections.abc import Callable, Iterable
@@ -103,11 +102,11 @@ from components.mmperc.encoder.point_transformer_v3 import (
 )
 from components.utils.config import load_yaml
 from components.utils.device import get_device
-from components.utils.logger import configure_logger, logger
+from components.utils.logger import logger
+from components.utils.run import setup_run
 from components.utils.onnx_export import export_onnx
 from torch.utils.data import DataLoader, Dataset
 
-log = logging.getLogger("sonata")
 
 DEFAULT_FEATURE_FIELDS = ("intensity",)
 
@@ -1403,7 +1402,7 @@ if __name__ == "__main__":
     _validate_run_config(cfg)
     cfg.model = apply_attention_overrides(cfg.model, args.encoder_attention, args.deformable_points)
     model_cfg, points_per_cloud = _prepare_model_config(cfg, args)
-    configure_logger("sonata")
+    setup_run("sonata", cfg.train.out_dir, cfg)
 
     device = get_device()
 

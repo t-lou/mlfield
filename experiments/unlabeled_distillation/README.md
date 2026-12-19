@@ -69,7 +69,7 @@ authors' code (GitHub blocked automated access), so details beyond the paper tex
 
 ## Config
 
-`config.example.json` (ViT) and `config_yolo.json` (CNN) show the main fields; `config.py` has all of them with comments.
+`default_distill.yaml` (ViT) and `default_distill_yolo.yaml` (CNN) are created with all fields on the first run; `config.py` has all of them with comments.
 `lr` (absolute) overrides `base_lr` (scaled by global batch / 512). The old key `global_weight` still loads as `token_weight`,
 and old CNN `weights: {"global": …}` as `token`. Unknown keys raise an error.
 
@@ -80,7 +80,7 @@ python -m experiments.unlabeled_distillation.distill_yolo --config experiments/u
 ```
 
 `--data` takes folders, ZIP or TAR archives. Output directory: `last.pt` (resumable, `--resume`), `epoch_XXX.pt`, `student.pt`
-(plain DeiT weights / CNN backbone weights without heads, for the detector), `metrics.jsonl`, `config.json`.
+(plain DeiT weights / CNN backbone weights without heads, for the detector), `metrics.jsonl`, `config.yaml`, and the log file.
 Checkpoints of the first version cannot be resumed by the ViT branch (different heads); the CNN branch loads their weights.
 
 ## Monitoring (no labels needed)

@@ -7,7 +7,9 @@ from components.augmentation.dino import DINOTransform, dino_collate_fn
 from components.dataset.image_only_dataset import ImageOnlyDataset
 from components.utils.config import load_yaml
 from components.utils.fps_logger import FpsLogger
-from components.utils.logger import configure_logger, logger
+from components.utils.logger import logger
+from components.utils.run import setup_run
+from components.utils.train_utils import build_adamw, build_amp
 from components.utils.onnx_export import export_onnx
 from components.vit.deformable_attention import set_deformable_impl
 from components.vit.dino_defs import DINOConfig
@@ -36,29 +38,6 @@ def _build_loader(config: DINOConfig, device: torch.device) -> DataLoader:
         loader_kwargs["prefetch_factor"] = config.train_config.prefetch_factor
         loader_kwargs["persistent_workers"] = config.train_config.persistent_workers
     return DataLoader(**loader_kwargs)
-
-
-def _build_optimizer(student: torch.nn.Module, lr: float = 1e-4, weight_decay: float = 0.04) -> torch.optim.Optimizer:
-    """AdamW over the trainable parameters; no weight decay for biases, norms and tokens."""
-    decay, no_decay = [], []
-    for name, p in student.named_parameters():
-        if not p.requires_grad:  # e.g. the fixed weight-norm gain of the last layer
-            continue
-        (no_decay if p.ndim < 2 or "token" in name else decay).append(p)
-    groups = [
-        {"params": decay, "weight_decay": weight_decay},
-        {"params": no_decay, "weight_decay": 0.0},
-    ]
-    return torch.optim.AdamW(groups, lr=lr)
-
-
-def _build_amp(device: torch.device, use_amp: bool, amp_dtype: str):
-    """Return (autocast context, GradScaler or None). The scaler is only needed for float16."""
-    if device.type != "cuda" or not use_amp:
-        return nullcontext(), None
-    if amp_dtype == "bfloat16":
-        return torch.autocast(device_type="cuda", dtype=torch.bfloat16), None
-    return torch.autocast(device_type="cuda", dtype=torch.float16), torch.amp.GradScaler("cuda", enabled=True)
 
 
 def _train_one_epoch(
@@ -134,8 +113,8 @@ def train(
     loader = _build_loader(config, device)
 
     dino_session = DINOSession(config, device=device)
-    optimizer = _build_optimizer(dino_session.student)
-    amp_context, scaler = _build_amp(device, use_amp, amp_dtype)
+    optimizer = build_adamw(dino_session.student, lr=1e-4, weight_decay=0.04)
+    amp_context, scaler = build_amp(device, use_amp, amp_dtype)
 
     if start_epoch >= 0 and (dir_ckpt / f"epoch_{start_epoch:03d}.pth").exists():
         ckpt = dino_session.load(dir_ckpt / f"epoch_{start_epoch:03d}.pth")
@@ -184,8 +163,6 @@ def train(
 
 
 if __name__ == "__main__":
-    configure_logger("dino")
-
     argument_parser = argparse.ArgumentParser(description="DINO Training")
     argument_parser.add_argument(
         "--path-config", type=str, default="./experiments/image_dino/dino_config.yaml", help="Path for the configs"
@@ -205,6 +182,7 @@ if __name__ == "__main__":
     path_config = Path(args.path_config)
     config = load_yaml(path_config, DINOConfig)
     apply_encoder_attention_args(config, args)
+    setup_run("dino", config.train_config.dir_ckpts, config)
 
     train(
         config,

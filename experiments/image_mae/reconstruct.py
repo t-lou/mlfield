@@ -89,6 +89,7 @@ def main() -> None:
     )
     add_encoder_attention_args(parser)
     args = parser.parse_args()
+    configure_logger("mae_vis", log_dir=Path(args.path_output).parent)
 
     device = get_device()
 
@@ -117,5 +118,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    configure_logger("mae_vis")
     main()

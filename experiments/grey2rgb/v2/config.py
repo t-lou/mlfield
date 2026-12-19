@@ -4,13 +4,12 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import yaml
 from components.augmentation.luminance import AugmentConfig
 from components.cnn.context_unet_config import ContextUNetConfig
 from components.definitions.train_config import TrainConfig
-from components.utils.config import dump_yaml, load_yaml
+from components.utils.config import apply_overrides, dump_yaml, load_yaml, update_config
 
-from experiments.grey2rgb.v1.config import DataConfig, _update
+from experiments.grey2rgb.v1.config import DataConfig, migrate_training_fields
 from experiments.grey2rgb.v1.config import LossConfig as V1LossConfig
 
 VERSION = 2
@@ -84,21 +83,9 @@ MODEL_PRESETS = {
 
 
 def config_from_dict(values: dict) -> ColorizationConfigV2:
-    values = dict(values)
-    data = dict(values.get("data", {}))
-    train = dict(values.get("train", {}))
-    if "batch_size" in data:
-        train["batch_size"] = data.pop("batch_size")
-    if "num_workers" in data:
-        train["num_workers"] = data.pop("num_workers")
-    if data:
-        values["data"] = data
-    else:
-        values.pop("data", None)
-    if train:
-        values["train"] = train
+    values = migrate_training_fields(values)
     cfg = ColorizationConfigV2()
-    _update(cfg, values)
+    update_config(cfg, values)
     return cfg
 
 
@@ -116,15 +103,8 @@ def load_config(
     else:
         cfg = ColorizationConfigV2()
     if preset:
-        _update(cfg.model, MODEL_PRESETS[preset])
-    for item in overrides or []:
-        key, raw = item.split("=", 1)
-        value = yaml.safe_load(raw)
-        if value is None:
-            value = raw
-        for part in reversed(key.split(".")):
-            value = {part: value}
-        _update(cfg, value)
+        update_config(cfg.model, MODEL_PRESETS[preset])
+    apply_overrides(cfg, overrides)
     validate(cfg)
     return cfg
 
@@ -137,6 +117,4 @@ def validate(cfg: ColorizationConfigV2):
         raise ValueError("loss.distill_weight needs model.name=ctxunet (the semantic head sits on the context output)")
 
 
-def save_config(cfg: ColorizationConfigV2, path: Path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    dump_yaml(cfg, path)
+save_config = dump_yaml  # creates the parent directory

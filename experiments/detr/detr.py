@@ -13,7 +13,9 @@ from pathlib import Path
 
 import torch
 from components.utils.device import get_device
-from components.utils.logger import configure_logger, logger
+from components.utils.config import parse_args_with_yaml
+from components.utils.logger import logger
+from components.utils.run import setup_run
 from components.vit.detr import (
     DeTr,
     DetrArchConfig,
@@ -444,7 +446,8 @@ def main():
         help="Number of DataLoader workers. Defaults to automatic CPU-count based selection.",
     )
 
-    args = parser.parse_args()
+    args = parse_args_with_yaml(parser)
+    setup_run("detr", args.save_dir, args=args)
 
     train(
         data_root=args.data_root,
@@ -479,5 +482,4 @@ def main():
 
 
 if __name__ == "__main__":
-    configure_logger("detr")
     main()

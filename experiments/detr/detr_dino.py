@@ -11,7 +11,9 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 from components.utils.device import get_device
-from components.utils.logger import configure_logger, logger
+from components.utils.config import parse_args_with_yaml
+from components.utils.logger import logger
+from components.utils.run import setup_run
 from components.vit.detr import (
     DetrArchConfig,
     DetrDecoder,
@@ -285,9 +287,10 @@ def main() -> None:
     parser.add_argument("--disable-amp", action="store_true")
     parser.add_argument("--eval-map-every", type=int, default=1, help="Evaluate COCO AP every N epochs; 0 disables")
     parser.add_argument("--gradient-checkpointing", action="store_true", help="Checkpoint trainable DETR layers only")
-    train(parser.parse_args())
+    args = parse_args_with_yaml(parser)
+    setup_run("detr_dino", args.save_dir, args=args)
+    train(args)
 
 
 if __name__ == "__main__":
-    configure_logger("detr_dino")
     main()

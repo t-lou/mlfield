@@ -30,7 +30,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # project root -> `components`
 
 import argparse
-from dataclasses import fields
 
 import torch
 from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset, Mode
@@ -42,8 +41,9 @@ from components.semi_detr.semi_detr_data import LabeledDataset, UnlabeledDataset
 from components.semi_detr.semi_detr_defs import SemiDETRConfig
 from components.semi_detr.semi_detr_transform import SemiTransform
 from components.semi_detr.split import split_indices
-from components.utils.config import dump_yaml, load_yaml
-from components.utils.logger import configure_logger, logger
+from components.utils.config import parse_config_args
+from components.utils.logger import logger
+from components.utils.run import setup_run
 from experiments.semi_detr.evaluation import COCOEvaluator
 from experiments.semi_detr.semi_detr_trainer import SemiDETRTrainer
 from torch.utils.data import Dataset, Subset
@@ -134,12 +134,6 @@ def build_evaluator(cfg: SemiDETRConfig, labeled_base: Dataset) -> COCOEvaluator
 
 def parse_args() -> SemiDETRConfig:
     p = argparse.ArgumentParser(description="Train Semi-DETR using COCO data and optional external unlabeled images.")
-    p.add_argument(
-        "--path-config",
-        type=Path,
-        default=Path("experiments/semi_detr/default_semi_detr.yaml"),
-        help="Path to YAML configuration (missing files are created with defaults).",
-    )
     help_text = {
         "unlabeled_root": "External unlabeled image folder; omit to split the labeled COCO split.",
         "labeled_ratio": "Fraction labeled without an external folder; 1.0 is supervised-only (default: 0.1).",
@@ -156,29 +150,7 @@ def parse_args() -> SemiDETRConfig:
         "deformable_low_memory": "Deformable: recompute sampling in backward; less memory, slower, torch impl (default: false).",
         "deformable_impl": "Deformable: kernels = prebuilt hub CUDA kernel (default, pip install kernels, no fallback); torch = pure PyTorch (slower, explicit).",
     }
-    for f in fields(SemiDETRConfig):
-        flag = "--" + f.name.replace("_", "-")
-        if f.type == "bool":
-            p.add_argument(flag, type=_parse_bool, default=None, help=help_text.get(f.name))
-        else:
-            t = {"int": int, "float": float, "str": str}.get(str(f.type).split(" | ")[0], str)
-            p.add_argument(flag, type=t, default=None, help=help_text.get(f.name))
-    args = vars(p.parse_args())
-    config_path = args.pop("path_config")
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    cfg = load_yaml(config_path, SemiDETRConfig)
-    for name, value in args.items():
-        if value is not None:
-            setattr(cfg, name, value)
-    return cfg
-
-
-def _parse_bool(value: str) -> bool:
-    if value.lower() in ("1", "true", "yes"):
-        return True
-    if value.lower() in ("0", "false", "no"):
-        return False
-    raise argparse.ArgumentTypeError(f"expected true/false, got {value!r}")
+    return parse_config_args(p, SemiDETRConfig, "experiments/semi_detr/default_semi_detr.yaml", help_text=help_text)
 
 
 def main() -> None:
@@ -186,9 +158,7 @@ def main() -> None:
     if cfg.image_size < 1:
         raise ValueError("image_size must be positive")
     validate_resume_architecture(cfg)
-    configure_logger("semi_detr", log_dir=cfg.output_dir)
-    dump_yaml(cfg, Path(cfg.output_dir) / "config.yaml")
-    logger.info("Config: %s", cfg)
+    setup_run("semi_detr", cfg.output_dir, cfg)
     tf = SemiTransform()
     labeled_base, unlabeled_base = build_datasets(cfg)
     logger.info(

@@ -519,6 +519,7 @@ def parse_args():
 
 def main():
     args = parse_args()
+    configure_logger("yolo_inference", log_dir=Path(args.output).parent)
 
     assert args.checkpoint is not None
 
@@ -535,5 +536,4 @@ def main():
 
 
 if __name__ == "__main__":
-    configure_logger("yolo_inference", level="INFO")
     main()

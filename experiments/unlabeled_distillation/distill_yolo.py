@@ -6,7 +6,6 @@ pooled P5 map. The patch-level (masked-view) objective is ViT-specific and not u
 """
 
 import argparse
-import json
 import random
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -17,6 +16,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from components.cnn.yolo import ConvBlock
 from components.utils.logger import logger
+from components.utils.run import setup_run
 from components.vit.teacher_models import create_teacher_model
 
 from .common import (
@@ -29,7 +29,8 @@ from .common import (
     save_atomic,
     setup_distributed,
 )
-from .config import TrainConfig, _cfg_from_values
+from .config import TrainConfig
+from .config import load_config as _load_config
 from .data import build_datasets
 
 LEVELS = ("p3", "p4", "p5")
@@ -206,10 +207,7 @@ def teacher_native_targets(teacher, images: torch.Tensor, target_norm: str):
 
 
 def load_config(path: str | None = None, data_dirs: list[str] | None = None) -> YOLODistillationConfig:
-    values = json.loads(Path(path).read_text()) if path else {}
-    if data_dirs:
-        values["data_dirs"] = data_dirs
-    return _cfg_from_values(YOLODistillationConfig, values)
+    return _load_config(path, data_dirs, YOLODistillationConfig)
 
 
 def train(cfg: YOLODistillationConfig):
@@ -222,8 +220,7 @@ def train(cfg: YOLODistillationConfig):
 
     output_dir = Path(cfg.output_dir)
     if ctx.is_main:
-        output_dir.mkdir(parents=True, exist_ok=True)
-        (output_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
+        setup_run("distill_yolo", output_dir, cfg)  # log file and config.yaml in the output directory
 
     teacher_kwargs = {"registers": True} if cfg.teacher_registers else {}
     teacher = run_rank0_first(
@@ -315,7 +312,11 @@ def train(cfg: YOLODistillationConfig):
 
 def main():
     parser = argparse.ArgumentParser(description="Distill DINO/DINOv2 into a separate YOLO-like CNN")
-    parser.add_argument("--config")
+    parser.add_argument(
+        "--config",
+        default="experiments/unlabeled_distillation/default_distill_yolo.yaml",
+        help="YAML (or JSON) configuration; a missing file is created with the defaults",
+    )
     parser.add_argument("--data", nargs="+")
     parser.add_argument("--resume")
     parser.add_argument("--output-dir")

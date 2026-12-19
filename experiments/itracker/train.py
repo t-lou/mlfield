@@ -1,14 +1,13 @@
 """Training entry point: python -m experiments.itracker.train --gazecapture /path/to/GazeCapture [--arch gazetr]"""
 
 import argparse
-from dataclasses import asdict
 from pathlib import Path
 
-import yaml
 from components.utils.checkpoint_io import load_checkpoint
-from components.utils.logger import configure_logger, logger
+from components.utils.config import apply_overrides, normalize_config
+from components.utils.run import setup_run
 
-from .config import ARCHS, config_from_dict, load_experiment_config, parse_overrides
+from .config import ARCHS, config_from_dict, load_experiment_config
 from .trainer import Trainer
 
 
@@ -59,10 +58,10 @@ def main():
         cfg.data.val_sources = sources_from_args(args, "val", "test")
     if args.output_dir:
         cfg.train.output_dir = args.output_dir
-    parse_overrides(cfg, args.overrides)
+    apply_overrides(cfg, args.overrides)
+    normalize_config(cfg)
 
-    configure_logger("itracker train", log_dir=cfg.train.output_dir)
-    logger.info("Training setup:\n%s", yaml.safe_dump(asdict(cfg), sort_keys=False))
+    setup_run("itracker_train", cfg.train.output_dir, cfg)
     Trainer(cfg, resume=args.resume).fit()
 
 

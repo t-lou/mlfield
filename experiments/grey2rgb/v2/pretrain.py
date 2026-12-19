@@ -14,11 +14,11 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-import yaml
 from components.colorization.color import normalize_l, split_batch
 from components.dataset.crop_dataset import ResumableBatchSampler
 from components.utils.checkpoint_io import save_checkpoint
-from components.utils.logger import configure_logger, logger
+from components.utils.logger import logger
+from components.utils.run import setup_run
 from components.utils.train_utils import (
     autocast,
     get_device,
@@ -106,8 +106,7 @@ def main():
     cfg = load_config(args.config, args.preset, args.overrides)
     cfg.data.train_paths = args.data
     cfg.train.output_dir = args.output_dir
-    configure_logger("colorization v2 pretrain", log_dir=cfg.train.output_dir)
-    logger.info("Pretraining setup:\n%s", yaml.safe_dump(asdict(cfg), sort_keys=False))
+    setup_run("colorization_v2_pretrain", cfg.train.output_dir, cfg)
     pretrain(cfg)
 
 

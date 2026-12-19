@@ -26,7 +26,6 @@ import argparse
 import copy
 import math
 import re
-from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -35,7 +34,9 @@ from components.dataset.image_only_dataset import ImageOnlyDataset
 from components.definitions.train_config import TrainConfig
 from components.utils.config import load_yaml
 from components.utils.fps_logger import FpsLogger
-from components.utils.logger import configure_logger, logger
+from components.utils.logger import logger
+from components.utils.run import setup_run
+from components.utils.train_utils import build_adamw, build_amp
 from components.utils.onnx_export import export_onnx
 from components.vit.deformable_attention import set_deformable_impl
 from components.vit.mae import MAE
@@ -244,20 +245,6 @@ def find_latest_epoch(dir_ckpts: str | Path | None = None) -> int:
     return max(epochs, default=-1)
 
 
-def build_optimizer(model: MAE, config: MAEConfig) -> torch.optim.Optimizer:
-    """AdamW (betas 0.9 / 0.95); no weight decay for biases, norms and the CLS / mask tokens."""
-    decay, no_decay = [], []
-    for name, p in model.named_parameters():
-        if not p.requires_grad:
-            continue
-        (no_decay if p.ndim < 2 or "token" in name else decay).append(p)
-    groups = [
-        {"params": decay, "weight_decay": config.weight_decay},
-        {"params": no_decay, "weight_decay": 0.0},
-    ]
-    return torch.optim.AdamW(groups, lr=config.learning_rate, betas=(0.9, 0.95))
-
-
 def lr_at_step(step: int, total_steps: int, warmup_steps: int, config: MAEConfig, warmup: bool = True) -> float:
     """Learning rate for a (0-based) optimizer step; constant unless ``config.lr_schedule == "cosine"``."""
     base = config.learning_rate
@@ -268,15 +255,6 @@ def lr_at_step(step: int, total_steps: int, warmup_steps: int, config: MAEConfig
     start = warmup_steps if warmup else 0
     progress = min(1.0, (step - start) / max(1, total_steps - start))
     return config.min_lr + (base - config.min_lr) * 0.5 * (1.0 + math.cos(math.pi * progress))
-
-
-def _build_amp(device: torch.device, use_amp: bool, amp_dtype: str):
-    """Return (autocast context, GradScaler or None). The scaler is only needed for float16."""
-    if device.type != "cuda" or not use_amp:
-        return nullcontext(), None
-    if amp_dtype == "bfloat16":
-        return torch.autocast(device_type="cuda", dtype=torch.bfloat16), None
-    return torch.autocast(device_type="cuda", dtype=torch.float16), torch.amp.GradScaler("cuda", enabled=True)
 
 
 def _save_training_state(
@@ -359,8 +337,8 @@ def train(  # noqa: C901
                 image_size=config.image_size,
             )
 
-    optimizer = build_optimizer(model, config)
-    amp_context, scaler = _build_amp(device, use_amp, amp_dtype)
+    optimizer = build_adamw(model, config.learning_rate, config.weight_decay, betas=(0.9, 0.95))
+    amp_context, scaler = build_amp(device, use_amp, amp_dtype)
 
     if start_epoch > 0:
         previous = get_checkpoint_path(start_epoch - 1, dir_ckpts=config.train_config.dir_ckpts)
@@ -485,6 +463,7 @@ def main() -> None:
     else:
         config = copy.copy(MAE_MINI_CONFIG)
     apply_encoder_attention_args(config, args)
+    setup_run("mae_mini" if args.mini else "mae", config.train_config.dir_ckpts, config)
 
     model = MAE(config)
     resume_epoch = find_latest_epoch(config.train_config.dir_ckpts) if args.resume else args.start_epoch
@@ -510,5 +489,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    configure_logger("mae")
     main()

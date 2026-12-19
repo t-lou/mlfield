@@ -60,7 +60,7 @@ import argparse
 import math
 import random
 from collections import Counter
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 
 import numpy as np
 import torch
@@ -69,13 +69,13 @@ from components.semi_detr.detr_adapter import DeTrAdapter
 from components.semi_detr.semi_detr_data import LabeledDataset, UnlabeledDataset
 from components.semi_detr.semi_detr_defs import SemiDETRConfig, Stage
 from components.semi_detr.semi_detr_transform import SemiTransform
-from components.utils.config import dump_yaml, load_yaml
-from components.utils.logger import configure_logger, logger
+from components.utils.config import parse_config_args
+from components.utils.logger import logger
+from components.utils.run import setup_run
 from experiments.mixed_pl.model import MeanTeacher, MixedPseudoLabels
 from experiments.semi_detr.semi_detr_trainer import SemiDETRTrainer
 from experiments.semi_detr.train import (
     _COCOLabeledBase,
-    _parse_bool,
     build_datasets,
     build_detr,
     build_evaluator,
@@ -125,12 +125,6 @@ def labeled_repeat_factors(dataset: Dataset, power: float) -> torch.Tensor:
 
 def parse_args() -> MixPLConfig:
     parser = argparse.ArgumentParser(description="Train MixPL or supervised / mean-teacher baselines.")
-    parser.add_argument(
-        "--path-config",
-        type=Path,
-        default=Path("experiments/mixed_pl/default_mixed_pl.yaml"),
-        help="Path to an existing YAML configuration.",
-    )
     parser.add_argument(
         "--method",
         choices=("mixpl", "supervised", "mean-teacher"),
@@ -201,22 +195,13 @@ def parse_args() -> MixPLConfig:
         "train_seed",
         "detr_loss_recipe",
     }
-    for f in fields(MixPLConfig):
-        if f.name not in names:
-            continue
-        flag = "--" + f.name.replace("_", "-")
-        kind = str(f.type).split(" | ")[0]
-        value_type = {"bool": _parse_bool, "int": int, "float": float, "str": str}[kind]
-        parser.add_argument(flag, type=value_type, default=None, help=help_text.get(f.name))
-    args = vars(parser.parse_args())
-    config_path = args.pop("path_config")
-    if not config_path.is_file():
-        parser.error(f"configuration file not found: {config_path}")
-    cfg = load_yaml(config_path, MixPLConfig)
-    for name, value in args.items():
-        if value is not None:
-            setattr(cfg, name, value)
-    return cfg
+    return parse_config_args(
+        parser,
+        MixPLConfig,
+        "experiments/mixed_pl/default_mixed_pl.yaml",
+        include=names,
+        help_text=help_text,
+    )
 
 
 def _validate_teacher_config(cfg: MixPLConfig) -> None:
@@ -276,9 +261,7 @@ def main() -> None:
         random.seed(cfg.train_seed)
         np.random.seed(cfg.train_seed)
         torch.manual_seed(cfg.train_seed)
-    configure_logger("mixed_pl", log_dir=cfg.output_dir)
-    dump_yaml(cfg, Path(cfg.output_dir) / "config.yaml")
-    logger.info("Config: %s", cfg)
+    setup_run("mixed_pl", cfg.output_dir, cfg)
     if cfg.method == "supervised" and cfg.unlabeled_root:
         labeled, unlabeled = build_labeled_base(cfg), None
     else:

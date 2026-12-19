@@ -3,12 +3,11 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import yaml
 from components.cnn.time_unet_config import TimeUNetConfig
 from components.definitions.train_config import TrainConfig
-from components.utils.config import dump_yaml, load_yaml
+from components.utils.config import apply_overrides, dump_yaml, load_yaml, update_config
 
-from experiments.grey2rgb.v1.config import DataConfig, _update
+from experiments.grey2rgb.v1.config import DataConfig
 from experiments.grey2rgb.v2.config import MODEL_PRESETS, AugmentConfig  # noqa: F401  (same preset widths as v2)
 
 VERSION = 3
@@ -57,27 +56,15 @@ class ColorizationConfigV3:
 
 def config_from_dict(values: dict) -> ColorizationConfigV3:
     cfg = ColorizationConfigV3()
-    _update(cfg, values)
+    update_config(cfg, values)
     return cfg
-
-
-def apply_overrides(cfg: ColorizationConfigV3, overrides: list[str] | None):
-    """``section.key=value`` items, as in v1/v2."""
-    for item in overrides or []:
-        key, raw = item.split("=", 1)
-        value = yaml.safe_load(raw)
-        if value is None:
-            value = raw
-        for part in reversed(key.split(".")):
-            value = {part: value}
-        _update(cfg, value)
 
 
 def load_config(path: str | None = None, preset: str | None = None, overrides: list[str] | None = None):
     """Precedence: defaults < YAML file < preset < ``section.key=value`` overrides."""
     cfg = load_yaml(Path(path), ColorizationConfigV3) if path else ColorizationConfigV3()
     if preset:
-        _update(cfg.model, MODEL_PRESETS[preset])
+        update_config(cfg.model, MODEL_PRESETS[preset])
     apply_overrides(cfg, overrides)
     validate(cfg)
     return cfg
@@ -90,6 +77,4 @@ def validate(cfg: ColorizationConfigV3):
         raise ValueError("flow.num_samples, flow.sample_steps and flow.val_sample_steps must be >= 1")
 
 
-def save_config(cfg: ColorizationConfigV3, path: Path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    dump_yaml(cfg, path)
+save_config = dump_yaml  # creates the parent directory

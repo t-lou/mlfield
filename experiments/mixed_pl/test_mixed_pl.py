@@ -332,12 +332,11 @@ def test_cli_exposes_relevant_options(tmp_path):
     assert cfg.detr_loss_recipe == "improved"
 
 
-def test_missing_config_fails_instead_of_creating_defaults(tmp_path, capsys):
+def test_missing_config_is_created_with_defaults_then_loaded(tmp_path):
     path = tmp_path / "missing.yaml"
-    with patch.object(sys, "argv", ["train.py", "--path-config", str(path)]), pytest.raises(SystemExit) as exc:
-        parse_args()
-    assert exc.value.code == 2 and "configuration file not found" in capsys.readouterr().err
-    assert not path.exists()
+    with patch.object(sys, "argv", ["train.py", "--path-config", str(path)]):
+        cfg = parse_args()
+    assert path.exists() and isinstance(cfg, MixPLConfig)
 
 
 def test_improved_detr_loss_applies_to_student_and_teacher(tmp_path):

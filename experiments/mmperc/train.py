@@ -1,5 +1,4 @@
 import argparse
-import logging
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -10,12 +9,11 @@ from components.definitions.mmperc_params import MmpercParams
 from components.mmperc.model.transformer_model import SMALL_GPU_PTV3_CONFIG, SMALL_GPU_VIT_CONFIG, TransformerModel
 from components.mmperc.pipeline.train_a2d2 import train_model
 from components.utils.config import load_yaml
-from components.utils.logger import configure_logger
+from components.utils.logger import logger
+from components.utils.run import setup_run
 from torch import nn
 from torch.optim.lr_scheduler import CosineAnnealingLR
 from torch.utils.data import DataLoader, Dataset
-
-log = logging.getLogger(__name__)
 
 
 def _build_dataloader(
@@ -58,7 +56,7 @@ def main(params: MmpercParams, skip_eval: bool = False) -> None:
     # config copy so calling main does not mutate the caller's parameters.
     model_params = replace(params, image_scale=1.0)
     if params.image_scale != model_params.image_scale:
-        log.warning(
+        logger.warning(
             "TransformerModel requires image_scale=1.0; overriding configured value %.3f",
             params.image_scale,
         )
@@ -112,8 +110,6 @@ def main(params: MmpercParams, skip_eval: bool = False) -> None:
 
 
 if __name__ == "__main__":
-    configure_logger("mmperc_train")
-
     parser = argparse.ArgumentParser(description="MMPERC training (patched from proposal scaffold)")
     parser.add_argument(
         "--path-config",
@@ -126,4 +122,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     cfg = load_yaml(Path(args.path_config), MmpercParams)
+    setup_run("mmperc_train", Path(cfg.train_config.dir_ckpts) / "transformer_model", cfg)
     main(cfg, skip_eval=args.skip_eval)

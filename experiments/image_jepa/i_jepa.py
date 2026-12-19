@@ -1,7 +1,6 @@
 """I-JEPA trainer."""
 
 import argparse
-from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -11,7 +10,9 @@ from components.dataset.image_only_dataset import ImageOnlyDataset
 from components.dataset.mask_prefetch import collate_fn_with_masks
 from components.utils.config import load_yaml
 from components.utils.fps_logger import FpsLogger
-from components.utils.logger import configure_logger, logger
+from components.utils.logger import logger
+from components.utils.run import setup_run
+from components.utils.train_utils import build_adamw, build_amp
 from components.utils.onnx_export import export_onnx
 from components.vit.deformable_attention import set_deformable_impl
 from components.vit.i_jepa import I_JEPA
@@ -69,29 +70,6 @@ def _compute_i_jepa_loss(outputs: dict[str, object]) -> torch.Tensor:
 
     loss_per_token = F.mse_loss(pred, tgt, reduction="none").mean(dim=-1)  # (B, sum_T)
     return (loss_per_token * valid).sum() / valid.sum().clamp(min=1.0)
-
-
-def _build_optimizer(model: I_JEPA, lr: float = 1e-4, weight_decay: float = 0.04) -> torch.optim.Optimizer:
-    """AdamW over the trainable parameters; no weight decay for biases, norms and tokens."""
-    decay, no_decay = [], []
-    for name, p in model.named_parameters():
-        if not p.requires_grad:  # frozen EMA target encoder
-            continue
-        (no_decay if p.ndim < 2 or "token" in name else decay).append(p)
-    groups = [
-        {"params": decay, "weight_decay": weight_decay},
-        {"params": no_decay, "weight_decay": 0.0},
-    ]
-    return torch.optim.AdamW(groups, lr=lr)
-
-
-def _build_amp(device: torch.device, use_amp: bool, amp_dtype: str):
-    """Return (autocast context, GradScaler or None). The scaler is only needed for float16."""
-    if device.type != "cuda" or not use_amp:
-        return nullcontext(), None
-    if amp_dtype == "bfloat16":
-        return torch.autocast(device_type="cuda", dtype=torch.bfloat16), None
-    return torch.autocast(device_type="cuda", dtype=torch.float16), torch.amp.GradScaler("cuda", enabled=True)
 
 
 def _build_loader(config: IJEPAConfig, device: torch.device, use_mask_prefetch: bool) -> DataLoader:
@@ -237,10 +215,10 @@ def train(
     loader = _build_loader(config, device, use_mask_prefetch)
 
     model = I_JEPA(config).to(device)
-    optimizer = _build_optimizer(model)
+    optimizer = build_adamw(model, lr=1e-4, weight_decay=0.04)
 
     # SHARED FROM dino.py: AMP setup.
-    amp_context, scaler = _build_amp(device, use_amp, amp_dtype)
+    amp_context, scaler = build_amp(device, use_amp, amp_dtype)
 
     if start_epoch >= 0:
         ckpt_path = dir_ckpt / f"epoch_{start_epoch:03d}.pth"
@@ -282,8 +260,6 @@ def train(
 
 
 if __name__ == "__main__":
-    configure_logger("i_jepa")
-
     parser = argparse.ArgumentParser(description="I-JEPA training (patched from proposal scaffold)")
     parser.add_argument(
         "--path-config",
@@ -310,6 +286,7 @@ if __name__ == "__main__":
 
     cfg = load_yaml(Path(args.path_config), IJEPAConfig)
     apply_encoder_attention_args(cfg, args)
+    setup_run("i_jepa", cfg.train_config.dir_ckpts, cfg)
     train(
         cfg,
         start_epoch=args.start_epoch,

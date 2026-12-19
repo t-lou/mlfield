@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 from datetime import datetime
 
 # Create logger
@@ -25,7 +26,8 @@ def configure_logger(
 
     # Build log file path
     start_time = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S")
-    log_file = os.path.join(log_dir, f"{logger_name}_{start_time}.log")
+    file_stem = re.sub(r"[^\w.-]+", "_", logger_name)
+    log_file = os.path.join(log_dir, f"{file_stem}_{start_time}.log")
 
     # Formatter
     formatter = logging.Formatter("%(asctime)s | %(name)s | %(levelname)s | %(message)s", datefmt="%Y-%m-%d %H:%M:%S")

@@ -1,7 +1,9 @@
-import json
 import warnings
 from dataclasses import dataclass, fields
 from pathlib import Path
+
+import yaml
+from components.utils.config import dump_yaml, normalize_config
 
 TARGET_NORMS = {"none", "layernorm"}
 AUGMENTATIONS = {"crop", "deit"}
@@ -133,13 +135,20 @@ def _cfg_from_values(cls, values: dict):
     unknown = sorted(set(values) - known)
     if unknown:
         raise ValueError(f"Unknown config keys for {cls.__name__}: {unknown}")
-    cfg = cls(**values)
+    cfg = normalize_config(cls(**values))  # YAML reads 5e-4 as a string
     cfg.validate()
     return cfg
 
 
-def load_config(path: str | None = None, data_dirs: list[str] | None = None) -> DistillationConfig:
-    values = json.loads(Path(path).read_text()) if path else {}
+def load_config(path: str | Path | None = None, data_dirs: list[str] | None = None, cls=None):
+    """YAML (or JSON, which is YAML) file; a missing file is created with the defaults of ``cls``."""
+    cls = cls or DistillationConfig
+    values = {}
+    if path:
+        path = Path(path)
+        if not path.exists():
+            dump_yaml(cls(), path)
+        values = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     if data_dirs:
         values["data_dirs"] = data_dirs
-    return _cfg_from_values(DistillationConfig, values)
+    return _cfg_from_values(cls, values)

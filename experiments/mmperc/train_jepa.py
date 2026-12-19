@@ -22,7 +22,8 @@ from components.mmperc.model.transformer_model import (
     PointTransformerBEVEncoder,
 )
 from components.utils.config import load_yaml
-from components.utils.logger import configure_logger
+from components.utils.logger import logger
+from components.utils.run import setup_run
 from components.vit.vit_config import ViTConfig
 from torch.utils.data import DataLoader
 
@@ -225,7 +226,7 @@ def train(params: MmpercParams, checkpoint_dir: str = "checkpoints-jepa", use_ca
         epoch_values = (epoch_totals / batches).cpu().tolist()
         epoch_means = dict(zip(metric_names, epoch_values, strict=True))
 
-        print(
+        logger.info(
             f"epoch={epoch} loss={epoch_means['loss']:.4f} "
             f"prediction={epoch_means['prediction_loss']:.4f} "
             f"sigreg={epoch_means['sigreg_loss']:.4f}"
@@ -234,7 +235,6 @@ def train(params: MmpercParams, checkpoint_dir: str = "checkpoints-jepa", use_ca
 
 
 if __name__ == "__main__":
-    configure_logger("mmperc_jepa_train")
     parser = argparse.ArgumentParser(description="Multimodal LeJEPA pretraining")
     parser.add_argument(
         "--path-config",
@@ -245,8 +245,6 @@ if __name__ == "__main__":
     parser.add_argument("--checkpoint-dir", default="checkpoints-jepa")
     parser.add_argument("--no-can", action="store_true", help="Train without CAN signals")
     args = parser.parse_args()
-    train(
-        load_yaml(Path(args.path_config), MmpercParams),
-        checkpoint_dir=args.checkpoint_dir,
-        use_can=not args.no_can,
-    )
+    cfg = load_yaml(Path(args.path_config), MmpercParams)
+    setup_run("mmperc_jepa_train", args.checkpoint_dir, cfg)
+    train(cfg, checkpoint_dir=args.checkpoint_dir, use_can=not args.no_can)

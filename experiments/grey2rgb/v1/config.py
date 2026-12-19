@@ -1,12 +1,11 @@
 """Configuration dataclasses, model presets, YAML loading and CLI overrides."""
 
-from dataclasses import dataclass, field, fields, is_dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-import yaml
 from components.cnn.res_unet_config import ResUNetConfig
 from components.definitions.train_config import TrainConfig
-from components.utils.config import dump_yaml, load_yaml
+from components.utils.config import apply_overrides, dump_yaml, load_yaml, update_config
 
 
 @dataclass
@@ -58,27 +57,14 @@ MODEL_PRESETS = {
 }
 
 
-def _update(obj, values: dict, prefix: str = ""):
-    """Recursively apply a dict to a dataclass; unknown keys are errors."""
-    known = {f.name for f in fields(obj)}
-    for key, value in values.items():
-        if key not in known:
-            raise KeyError(f"Unknown config key: {prefix}{key}")
-        current = getattr(obj, key)
-        if is_dataclass(current):
-            _update(current, value, f"{prefix}{key}.")
-        else:
-            setattr(obj, key, value)
-
-
 def config_from_dict(values: dict) -> ColorizationConfig:
-    values = _migrate_training_fields(values)
+    values = migrate_training_fields(values)
     cfg = ColorizationConfig()
-    _update(cfg, values)
+    update_config(cfg, values)
     return cfg
 
 
-def _migrate_training_fields(values: dict) -> dict:
+def migrate_training_fields(values: dict) -> dict:
     values = dict(values)
     data = dict(values.get("data", {}))
     train = dict(values.get("train", {}))
@@ -109,18 +95,9 @@ def load_config(
     else:
         cfg = ColorizationConfig()
     if preset:
-        _update(cfg.model, MODEL_PRESETS[preset])
-    for item in overrides or []:
-        key, raw = item.split("=", 1)
-        value = yaml.safe_load(raw)
-        if value is None:
-            value = raw
-        for part in reversed(key.split(".")):
-            value = {part: value}
-        _update(cfg, value)
+        update_config(cfg.model, MODEL_PRESETS[preset])
+    apply_overrides(cfg, overrides)
     return cfg
 
 
-def save_config(cfg: ColorizationConfig, path: Path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    dump_yaml(cfg, path)
+save_config = dump_yaml  # creates the parent directory

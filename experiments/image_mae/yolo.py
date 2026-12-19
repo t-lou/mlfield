@@ -57,7 +57,9 @@ from components.cnn.yolo import (
 from components.dataset.coco_like_detection_dataset import IMAGENET_MEAN, IMAGENET_STD, COCOLikeDetectionDataset
 from components.efficient_teacher.losses import ciou_loss
 from components.utils.device import get_device, resolve_num_workers
-from components.utils.logger import configure_logger, logger
+from components.utils.config import parse_args_with_yaml
+from components.utils.logger import logger
+from components.utils.run import setup_run
 from components.vit.teacher_models import create_teacher_model
 from torch.utils.data import DataLoader, default_collate
 
@@ -1398,8 +1400,8 @@ def main():
         help="Number of DataLoader workers. Default: one per CPU usable by this container/cgroup, minus one (max 16).",
     )
 
-    args = parser.parse_args()
-    configure_logger("yolo", log_dir=args.save_dir)
+    args = parse_args_with_yaml(parser)
+    setup_run("yolo", args.save_dir, args=args)
 
     train(
         data_root=args.data_root,

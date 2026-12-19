@@ -19,7 +19,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # project root -> `components`
 
 import argparse
-from dataclasses import fields
 
 import torch
 from components.cnn.yolo import YOLOv8, YOLOVariant
@@ -29,8 +28,9 @@ from components.efficient_teacher.efficient_teacher import EfficientTeacher
 from components.efficient_teacher.efficient_teacher_defs import EfficientTeacherConfig
 from components.efficient_teacher.epoch_adaptor import check_supported
 from components.semi_detr.split import split_indices
-from components.utils.config import dump_yaml, load_yaml
-from components.utils.logger import configure_logger, logger
+from components.utils.config import parse_config_args
+from components.utils.logger import logger
+from components.utils.run import setup_run
 from torch.utils.data import Dataset, Subset
 from torchvision.transforms import Compose, PILToTensor, Resize
 
@@ -89,27 +89,9 @@ def load_initial_weights(student: YOLOv8, path: str) -> None:
 
 def parse_args() -> EfficientTeacherConfig:
     parser = argparse.ArgumentParser(description="Train YOLO with Efficient Teacher.")
-    parser.add_argument(
-        "--path-config",
-        type=Path,
-        default=Path("experiments/efficient_teacher/default_efficient_teacher.yaml"),
-        help="Path to YAML configuration (missing files are created with defaults).",
+    return parse_config_args(
+        parser, EfficientTeacherConfig, "experiments/efficient_teacher/default_efficient_teacher.yaml"
     )
-    for f in fields(EfficientTeacherConfig):
-        flag = "--" + f.name.replace("_", "-")
-        kind = str(f.type).split(" | ")[0]
-        if kind == "bool":
-            parser.add_argument(flag, action=argparse.BooleanOptionalAction, default=None)
-        else:
-            parser.add_argument(flag, type={"int": int, "float": float}.get(kind, str), default=None)
-    args = vars(parser.parse_args())
-    config_path = args.pop("path_config")
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    cfg = load_yaml(config_path, EfficientTeacherConfig)
-    for name, value in args.items():
-        if value is not None:
-            setattr(cfg, name, value)
-    return cfg
 
 
 def main() -> None:
@@ -119,15 +101,13 @@ def main() -> None:
         raise ValueError("labeled_ratio must be greater than 0 and at most 1")
     if not 0 < cfg.tau_low <= cfg.tau_high <= 1:
         raise ValueError("thresholds must satisfy 0 < tau_low <= tau_high <= 1")
-    configure_logger("efficient_teacher", log_dir=cfg.output_dir)
     torch.manual_seed(cfg.seed)
     cpu_count = _effective_cpu_count()
     if cfg.num_workers < 0:
         cfg.num_workers = max(1, min(cpu_count - 1, 16))
     # PyTorch sizes its thread pool by the host's cores, which oversubscribes a container's CPU quota
     torch.set_num_threads(max(1, min(8, cpu_count - cfg.num_workers)))
-    dump_yaml(cfg, Path(cfg.output_dir) / "config.yaml")
-    logger.info("Config: %s", cfg)
+    setup_run("efficient_teacher", cfg.output_dir, cfg)  # after the worker count above is resolved
 
     labeled, unlabeled = build_datasets(cfg)
     logger.info("Dataset: labeled=%d unlabeled=%d", len(labeled), 0 if unlabeled is None else len(unlabeled))

@@ -22,8 +22,6 @@ def main(params: MmpercParams, ckpt: Path, output: Path):
 
 
 if __name__ == "__main__":
-    configure_logger("mmperc_inf")
-
     parser = argparse.ArgumentParser(description="MMPERC inference")
     parser.add_argument(
         "--path-config",
@@ -45,8 +43,8 @@ if __name__ == "__main__":
         logger.error(f"Checkpoint not found: {args.ckpt}")
         sys.exit(1)
 
-    if not args.output.parent.exists():
-        args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    configure_logger("mmperc_inf", log_dir=args.output.parent)
 
     cfg = load_yaml(Path(args.path_config), MmpercParams)
     main(cfg, args.ckpt, args.output)

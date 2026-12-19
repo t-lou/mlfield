@@ -17,7 +17,6 @@ weight decay 0.05, 5 warm-up epochs, cosine) with gradient clipping 3.0.
 """
 
 import argparse
-import json
 import random
 from dataclasses import asdict
 from pathlib import Path
@@ -27,6 +26,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from components.utils.logger import logger
+from components.utils.run import setup_run
 from components.vit.deit import deit_base, deit_small, deit_tiny
 from components.vit.teacher_models import create_teacher_model
 
@@ -221,8 +221,7 @@ def train(cfg: DistillationConfig):  # noqa: C901
 
     output_dir = Path(cfg.output_dir)
     if ctx.is_main:
-        output_dir.mkdir(parents=True, exist_ok=True)
-        (output_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
+        setup_run("distill", output_dir, cfg)  # log file and config.yaml in the output directory
 
     teacher_kwargs = {"registers": True} if cfg.teacher_registers else {}
     teacher = run_rank0_first(
@@ -322,7 +321,11 @@ def main():
     parser = argparse.ArgumentParser(
         description="Proteus-style distillation of a frozen DINO/DINOv2 teacher into a ViT"
     )
-    parser.add_argument("--config", help="JSON configuration file")
+    parser.add_argument(
+        "--config",
+        default="experiments/unlabeled_distillation/default_distill.yaml",
+        help="YAML (or JSON) configuration; a missing file is created with the defaults",
+    )
     parser.add_argument("--data", nargs="+", help="folder, ZIP, or TAR image sources")
     parser.add_argument("--resume")
     parser.add_argument("--output-dir")
