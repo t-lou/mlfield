@@ -1,0 +1,121 @@
+"""Two-stage detector for the supervised baselines, and as teacher or student in semi-supervised experiments.
+
+The folder is called ``fast_rcnn``, the model is the RPN-based successor, Faster R-CNN: a Fast R-CNN box head on
+proposals from a learned region proposal network, on a ResNet + FPN backbone (torchvision building blocks). Fast R-CNN
+proper needs externally computed proposals (Selective Search), which nothing else in this repository provides.
+
+Conventions of this module:
+
+* Images are float tensors in [0, 1] (a list, or a ``(B, 3, H, W)`` batch). The model normalizes with the ImageNet
+  statistics itself, so callers that hold uint8 images only divide by 255.
+* Class indices are 0-based outside the model (as in ``COCOLikeDetectionDataset``); torchvision reserves index 0 for the
+  background, so ``to_torchvision_targets`` / ``predict`` shift by one.
+* Boxes are absolute XYXY pixels of the image that is fed to the model.
+
+Example:
+    >>> model = build_fast_rcnn(FastRCNNConfig(num_classes=80))
+    >>> losses = model(images, to_torchvision_targets(targets))      # train mode: dict of losses
+    >>> detections = predict(model, images, score_threshold=0.5)     # [(boxes, scores, labels)] per image
+"""
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import torchvision
+from components.dataset.coco_like_detection_dataset import IMAGENET_MEAN, IMAGENET_STD
+from components.utils.checkpoint_io import load_checkpoint
+from torchvision.models.detection import FasterRCNN
+from torchvision.models.detection.backbone_utils import resnet_fpn_backbone
+from torchvision.ops import misc as misc_nn_ops
+
+RESNET_BACKBONES = ("resnet18", "resnet34", "resnet50", "resnet101", "resnet152")
+
+
+@dataclass(frozen=True)
+class FastRCNNConfig:
+    num_classes: int = 80  # foreground classes; the background class is added by the model
+    backbone: str = "resnet50"  # one of RESNET_BACKBONES
+    pretrained_backbone: bool = False  # ImageNet weights for the backbone (downloaded by torchvision)
+    trainable_layers: int = 5  # ResNet stages to train, counted from the last (5 = all, 0 = none)
+    image_size: int = 640  # square input; the model's internal resize is fixed to this size
+    box_score_thresh: float = 0.05  # detections below this score are dropped inside the model
+    box_nms_thresh: float = 0.5
+    box_detections_per_img: int = 100
+
+    def __post_init__(self):
+        if self.backbone not in RESNET_BACKBONES:
+            raise ValueError(f"backbone must be one of {RESNET_BACKBONES}, got {self.backbone!r}")
+        if not 0 <= self.trainable_layers <= 5:
+            raise ValueError("trainable_layers must be in [0, 5]")
+
+
+def build_fast_rcnn(cfg: FastRCNNConfig, load_pretrained: bool = True) -> FasterRCNN:
+    """ResNet-FPN Faster R-CNN; BatchNorm is frozen with ``pretrained_backbone`` and trained from scratch otherwise.
+
+    ``load_pretrained=False`` builds the same architecture without downloading the ImageNet weights (the weights come
+    from a checkpoint instead).
+    """
+    weights = None
+    if cfg.pretrained_backbone and load_pretrained:
+        weights = torchvision.models.get_weight(f"ResNet{cfg.backbone.removeprefix('resnet')}_Weights.IMAGENET1K_V1")
+    backbone = resnet_fpn_backbone(
+        backbone_name=cfg.backbone,
+        weights=weights,
+        norm_layer=misc_nn_ops.FrozenBatchNorm2d if cfg.pretrained_backbone else nn.BatchNorm2d,
+        trainable_layers=cfg.trainable_layers,
+    )
+    return FasterRCNN(
+        backbone,
+        num_classes=cfg.num_classes + 1,
+        min_size=cfg.image_size,
+        max_size=cfg.image_size,
+        image_mean=list(IMAGENET_MEAN),
+        image_std=list(IMAGENET_STD),
+        box_score_thresh=cfg.box_score_thresh,
+        box_nms_thresh=cfg.box_nms_thresh,
+        box_detections_per_img=cfg.box_detections_per_img,
+    )
+
+
+def to_torchvision_targets(targets: list[dict[str, torch.Tensor]], device: torch.device | str = "cpu") -> list[dict]:
+    """Targets of ``COCOLikeDetectionDataset`` (DETR mode: absolute XYWH, 0-based labels) to torchvision's format.
+
+    Crowd regions and boxes thinner than one pixel are dropped; labels are shifted by one (0 is the background).
+    """
+    converted = []
+    for target in targets:
+        boxes = target["boxes"].float().reshape(-1, 4)
+        labels = target["labels"].long()
+        keep = (target["iscrowd"] == 0) & (boxes[:, 2] >= 1) & (boxes[:, 3] >= 1)
+        boxes, labels = boxes[keep], labels[keep]
+        xyxy = torch.cat((boxes[:, :2], boxes[:, :2] + boxes[:, 2:]), dim=1)
+        converted.append({"boxes": xyxy.to(device), "labels": (labels + 1).to(device)})
+    return converted
+
+
+@torch.inference_mode()
+def predict(
+    model: FasterRCNN, images: torch.Tensor | list[torch.Tensor], score_threshold: float = 0.0
+) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Detections per image as ``(boxes XYXY (n, 4), scores (n,), labels (n,))`` with 0-based labels.
+
+    Puts the model into eval mode (and leaves it there). ``score_threshold`` is applied on top of the model's own
+    ``box_score_thresh``, e.g. 0.5 or higher for pseudo labels of a teacher.
+    """
+    model.eval()
+    results = []
+    for output in model(list(images)):
+        keep = output["scores"] >= score_threshold
+        results.append((output["boxes"][keep], output["scores"][keep], output["labels"][keep] - 1))
+    return results
+
+
+def load_fast_rcnn(path: str | Path, device: torch.device | str = "cpu") -> tuple[FasterRCNN, FastRCNNConfig]:
+    """Rebuild a model from a checkpoint of ``fast_rcnn.py`` (the architecture comes from the saved config)."""
+    checkpoint = load_checkpoint(path)
+    cfg = FastRCNNConfig(**checkpoint["config"])
+    model = build_fast_rcnn(cfg, load_pretrained=False)  # the weights come from the checkpoint
+    model.load_state_dict(checkpoint["model"])
+    return model.to(device).eval(), cfg

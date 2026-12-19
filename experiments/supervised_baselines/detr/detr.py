@@ -32,7 +32,7 @@ from components.vit.detr import (
     _load_teacher_model as _component_load_teacher_model,
 )
 from components.vit.teacher_models import create_teacher_model
-from experiments.detr.evaluation import EvaluationDetector, build_evaluator
+from experiments.supervised_baselines.detr.evaluation import EvaluationDetector, build_evaluator
 
 
 def _load_teacher_model(teacher_model_name, teacher_checkpoint_path, teacher_variant, device, **teacher_kwargs):

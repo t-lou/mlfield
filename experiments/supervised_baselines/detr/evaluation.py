@@ -64,7 +64,7 @@ def load_model(checkpoint_path, device="cpu", image_size=None, backbone_checkpoi
         frozen = checkpoint.get("frozen_dino_settings")
         if frozen:
             from components.vit.detr import _load_teacher_model
-            from experiments.detr.detr_dino import FrozenDinoDetr
+            from experiments.supervised_baselines.detr.detr_dino import FrozenDinoDetr
 
             backbone = _load_teacher_model(
                 frozen["backbone"],

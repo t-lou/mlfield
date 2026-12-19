@@ -10,7 +10,7 @@ from components.cnn.yolo import YOLOv8 as SharedYOLOv8
 from components.vit.dino_defs import DINOConfig
 from components.vit.dino_model import DINOModel
 from components.vit.teacher_models import IMAGENET_MEAN, IMAGENET_STD, create_teacher_model
-from experiments.image_mae.yolo import (
+from experiments.supervised_baselines.yolo.yolo import (
     YOLOArchConfig,
     YOLOConfig,
     YOLOTrainingAugmentation,
@@ -25,7 +25,7 @@ from experiments.image_mae.yolo import (
     _write_training_report,
     decode_predictions,
 )
-from experiments.image_mae.yolo_inference import YOLOInference, inference_and_draw
+from experiments.supervised_baselines.yolo.yolo_inference import YOLOInference, inference_and_draw
 from PIL import Image
 from torchvision.transforms import v2
 
@@ -215,14 +215,14 @@ def test_yolo_selects_teacher_training_normalization(name, expected):
     fake = SimpleNamespace(
         to=lambda device: SimpleNamespace(model_name=name, feature_dim=16),
     )
-    with patch("experiments.image_mae.yolo.create_teacher_model", return_value=fake) as factory:
+    with patch("experiments.supervised_baselines.yolo.yolo.create_teacher_model", return_value=fake) as factory:
         _load_teacher_model(name, None, "auto", "cpu", input_norm=None)
     assert factory.call_args.kwargs["input_norm"] == expected
 
 
 def test_yolo_preserves_explicit_teacher_normalization():
     fake = SimpleNamespace(to=lambda device: SimpleNamespace(model_name="mae", feature_dim=16))
-    with patch("experiments.image_mae.yolo.create_teacher_model", return_value=fake) as factory:
+    with patch("experiments.supervised_baselines.yolo.yolo.create_teacher_model", return_value=fake) as factory:
         _load_teacher_model("mae", None, "auto", "cpu", input_norm="imagenet")
     assert factory.call_args.kwargs["input_norm"] == "imagenet"
 
@@ -426,7 +426,7 @@ def test_legacy_decoder_supports_both_head_sizes_and_ignores_untrained_anchors(t
 
 
 def test_inference_and_draw_forwards_requested_resolution():
-    with patch("experiments.image_mae.yolo_inference.YOLOInference") as inference:
+    with patch("experiments.supervised_baselines.yolo.yolo_inference.YOLOInference") as inference:
         inference_and_draw("checkpoint.pth", "input.png", "out.png", image_size=320)
     inference.return_value.infer.assert_called_once_with("input.png", image_size=320)
 
@@ -474,7 +474,7 @@ def test_yolo_draw_saves_image_and_reports_write_failure(tmp_path):
         assert drawn.size == (200, 100)
         assert drawn.getpixel((50, 25)) != (0, 0, 0)
     with (
-        patch("experiments.image_mae.yolo_inference.cv2.imwrite", return_value=False),
+        patch("experiments.supervised_baselines.yolo.yolo_inference.cv2.imwrite", return_value=False),
         pytest.raises(OSError, match="Could not save"),
     ):
         YOLOInference.draw_detections(str(image), detections, str(output))

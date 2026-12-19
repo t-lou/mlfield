@@ -25,9 +25,9 @@ from components.vit.detr import (
 )
 from components.vit.dino_defs import DINOConfig
 from components.vit.dino_model import DINOModel
-from experiments.detr.detr import train
-from experiments.detr.detr_dino import FrozenDinoDetr
-from experiments.detr.detr_dino import main as frozen_dino_main
+from experiments.supervised_baselines.detr.detr import train
+from experiments.supervised_baselines.detr.detr_dino import FrozenDinoDetr
+from experiments.supervised_baselines.detr.detr_dino import main as frozen_dino_main
 from PIL import Image
 from scipy.optimize import linear_sum_assignment
 
@@ -239,8 +239,8 @@ def test_baseline_training_saves_scheduler_and_resumes_without_teacher(tmp_path)
     targets = [{"boxes": torch.tensor([[8.0, 8, 8, 8]]), "labels": torch.tensor([0])}]
     loader = _DetectionLoader([(images, targets, [0])])
     with (
-        patch("experiments.detr.detr.get_device", return_value=torch.device("cpu")),
-        patch("experiments.detr.detr._create_detection_loaders", return_value=(loader, loader)),
+        patch("experiments.supervised_baselines.detr.detr.get_device", return_value=torch.device("cpu")),
+        patch("experiments.supervised_baselines.detr.detr._create_detection_loaders", return_value=(loader, loader)),
     ):
         train(
             epochs=2,
@@ -292,10 +292,12 @@ def test_improved_recipe_evaluates_map_and_checks_resume(tmp_path, with_teacher)
         return metrics
 
     with (
-        patch("experiments.detr.detr.get_device", return_value=torch.device("cpu")),
-        patch("experiments.detr.detr._create_detection_loaders", return_value=(loader, loader)),
-        patch("experiments.detr.detr._load_teacher_model", return_value=teacher),
-        patch("experiments.detr.evaluation.COCOEvaluator", return_value=evaluate) as evaluator_factory,
+        patch("experiments.supervised_baselines.detr.detr.get_device", return_value=torch.device("cpu")),
+        patch("experiments.supervised_baselines.detr.detr._create_detection_loaders", return_value=(loader, loader)),
+        patch("experiments.supervised_baselines.detr.detr._load_teacher_model", return_value=teacher),
+        patch(
+            "experiments.supervised_baselines.detr.evaluation.COCOEvaluator", return_value=evaluate
+        ) as evaluator_factory,
     ):
         train(
             epochs=2,
@@ -349,7 +351,7 @@ def test_improved_recipe_evaluates_real_coco_data(tmp_path, augment):
             ],
         }
         (root / "annotations" / f"instances_{split}2017.json").write_text(json.dumps(annotation), encoding="utf-8")
-    with patch("experiments.detr.detr.get_device", return_value=torch.device("cpu")):
+    with patch("experiments.supervised_baselines.detr.detr.get_device", return_value=torch.device("cpu")):
         train(
             data_root=str(root),
             epochs=1,
@@ -479,8 +481,8 @@ def test_teacher_training_saves_only_detector_weights_and_resumes(tmp_path):
     targets = [{"boxes": torch.tensor([[8.0, 8, 8, 8]]), "labels": torch.tensor([0])}]
     loader = _DetectionLoader([(images, targets, [0])])
     with (
-        patch("experiments.detr.detr.get_device", return_value=torch.device("cpu")),
-        patch("experiments.detr.detr._create_detection_loaders", return_value=(loader, loader)),
+        patch("experiments.supervised_baselines.detr.detr.get_device", return_value=torch.device("cpu")),
+        patch("experiments.supervised_baselines.detr.detr._create_detection_loaders", return_value=(loader, loader)),
         patch("components.vit.detr.create_teacher_model", side_effect=lambda **kwargs: _SpatialTeacher()),
     ):
         train(
@@ -567,11 +569,16 @@ def test_frozen_dino_script_saves_and_resumes_detector_without_refactoring(tmp_p
         "--augment",
     ]
     with (
-        patch("experiments.detr.detr_dino.get_device", return_value=torch.device("cpu")),
-        patch("experiments.detr.detr_dino._create_detection_loaders", return_value=(loader, loader)) as create_loaders,
-        patch("experiments.detr.detr_dino._load_teacher_model", side_effect=lambda *args, **kwargs: _SpatialTeacher()),
+        patch("experiments.supervised_baselines.detr.detr_dino.get_device", return_value=torch.device("cpu")),
         patch(
-            "experiments.detr.evaluation.COCOEvaluator",
+            "experiments.supervised_baselines.detr.detr_dino._create_detection_loaders", return_value=(loader, loader)
+        ) as create_loaders,
+        patch(
+            "experiments.supervised_baselines.detr.detr_dino._load_teacher_model",
+            side_effect=lambda *args, **kwargs: _SpatialTeacher(),
+        ),
+        patch(
+            "experiments.supervised_baselines.detr.evaluation.COCOEvaluator",
             return_value=lambda model: {"map": 0.2, "map50": 0.4, "map75": 0.1},
         ),
     ):
@@ -603,7 +610,7 @@ def test_frozen_dino_script_saves_and_resumes_detector_without_refactoring(tmp_p
 
 @pytest.mark.parametrize("with_teacher", [False, True])
 def test_inference_loads_legacy_detector_without_distillation_teacher(tmp_path, with_teacher):
-    from experiments.detr.evaluation import load_model
+    from experiments.supervised_baselines.detr.evaluation import load_model
 
     model = SharedDeTr(num_classes=2, teacher_model=_SpatialTeacher() if with_teacher else None).eval()
     path = tmp_path / "detector.pth"
@@ -624,7 +631,7 @@ def test_inference_loads_legacy_detector_without_distillation_teacher(tmp_path, 
 
 
 def test_frozen_dino_inference_reconstructs_required_backbone(tmp_path):
-    from experiments.detr.evaluation import load_model
+    from experiments.supervised_baselines.detr.evaluation import load_model
 
     backbone = _SpatialTeacher()
     model = FrozenDinoDetr(backbone, num_classes=2).eval()
@@ -658,7 +665,7 @@ def test_frozen_dino_inference_reconstructs_required_backbone(tmp_path):
 
 @pytest.mark.parametrize("teacher_ready", [False, True])
 def test_inference_selects_same_mixpl_role_as_training(tmp_path, teacher_ready):
-    from experiments.detr.evaluation import load_model
+    from experiments.supervised_baselines.detr.evaluation import load_model
 
     model = SharedDeTr(num_classes=2)
     student_state = model.state_dict()
@@ -683,10 +690,10 @@ def test_inference_selects_same_mixpl_role_as_training(tmp_path, teacher_ready):
 
 
 def test_checkpoint_evaluation_and_inference_cli_with_sparse_categories(tmp_path, monkeypatch):
-    from experiments.detr.detr_eval import evaluate
-    from experiments.detr.detr_eval import main as eval_main
-    from experiments.detr.detr_inference import DETRInference
-    from experiments.detr.detr_inference import main as inference_main
+    from experiments.supervised_baselines.detr.detr_eval import evaluate
+    from experiments.supervised_baselines.detr.detr_eval import main as eval_main
+    from experiments.supervised_baselines.detr.detr_inference import DETRInference
+    from experiments.supervised_baselines.detr.detr_inference import main as inference_main
 
     (tmp_path / "annotations").mkdir()
     (tmp_path / "val2017").mkdir()
@@ -774,7 +781,7 @@ def test_checkpoint_evaluation_and_inference_cli_with_sparse_categories(tmp_path
 
 @pytest.mark.parametrize("box_refine", [True, False])
 def test_deformable_training_saves_config_resumes_and_reloads(tmp_path, box_refine):
-    from experiments.detr.evaluation import load_model
+    from experiments.supervised_baselines.detr.evaluation import load_model
 
     images = torch.randn(1, 3, 32, 32)
     targets = [{"boxes": torch.tensor([[8.0, 8, 8, 8]]), "labels": torch.tensor([0])}]
@@ -792,8 +799,8 @@ def test_deformable_training_saves_config_resumes_and_reloads(tmp_path, box_refi
         "deformable_impl": "torch",
     }
     with (
-        patch("experiments.detr.detr.get_device", return_value=torch.device("cpu")),
-        patch("experiments.detr.detr._create_detection_loaders", return_value=(loader, loader)),
+        patch("experiments.supervised_baselines.detr.detr.get_device", return_value=torch.device("cpu")),
+        patch("experiments.supervised_baselines.detr.detr._create_detection_loaders", return_value=(loader, loader)),
     ):
         train(epochs=2, **options)
         saved = torch.load(tmp_path / "epoch_001.pth", weights_only=True)

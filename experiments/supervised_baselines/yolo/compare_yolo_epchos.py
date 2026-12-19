@@ -1,7 +1,8 @@
 """
 For the same model:
 
-    python -m image_mae.yolo_inference -i input.jpg -o output.png --conf-threshold 0.4 --iou-threshold 0.5
+    python -m experiments.supervised_baselines.yolo.yolo_inference -i input.jpg -o output.png \
+        --conf-threshold 0.4 --iou-threshold 0.5
 
 we need to compare the results of different epochs, so we can check the results of different epochs.
 """

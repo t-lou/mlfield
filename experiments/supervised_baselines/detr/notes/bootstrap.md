@@ -3,7 +3,7 @@
 Run from the project root:
 
 ```bash
-python -m experiments.detr.detr --teacher none --variant s \
+python -m experiments.supervised_baselines.detr.detr --teacher none --variant s \
   --data-root /path/to/coco --batch-size 2 --image-size 320 \
   --gradient-checkpointing
 ```
@@ -64,15 +64,15 @@ From the project root:
 
 ```bash
 # In-house DINO EMA teacher, architecture inferred from the checkpoint.
-python -m experiments.detr.detr --teacher dino \
+python -m experiments.supervised_baselines.detr.detr --teacher dino \
   --teacher-checkpoint /path/to/epoch_099.pth --batch-size 2
 
 # Official DINOv1 ViT-S/16.
-python -m experiments.detr.detr --teacher dino-v1 --teacher-variant small \
+python -m experiments.supervised_baselines.detr.detr --teacher dino-v1 --teacher-variant small \
   --batch-size 2
 
 # Official DINOv2 ViT-S/14; a smaller teacher input reduces its runtime cost.
-python -m experiments.detr.detr --teacher dino-v2 --teacher-variant small \
+python -m experiments.supervised_baselines.detr.detr --teacher dino-v2 --teacher-variant small \
   --teacher-input-size 224 --batch-size 2 --gradient-checkpointing
 ```
 
@@ -132,17 +132,17 @@ encoder, decoder, head, loss, dataset loaders, validation and resume helpers fro
 
 ```bash
 # Official DINOv2 is the frozen feature extractor, not a distillation teacher.
-python -m experiments.detr.detr_dino --backbone dino-v2 \
+python -m experiments.supervised_baselines.detr.detr_dino --backbone dino-v2 \
   --backbone-variant small --backbone-input-size 224 \
   --variant s --batch-size 2 --gradient-checkpointing \
   --data-root /path/to/coco --save-dir detr_dino_checkpoints
 
 # Official DINOv1 ViT-S/16.
-python -m experiments.detr.detr_dino --backbone dino-v1 \
+python -m experiments.supervised_baselines.detr.detr_dino --backbone dino-v1 \
   --backbone-variant small --batch-size 2
 
 # In-house DINO EMA backbone.
-python -m experiments.detr.detr_dino --backbone dino \
+python -m experiments.supervised_baselines.detr.detr_dino --backbone dino \
   --backbone-checkpoint /path/to/epoch_099.pth --batch-size 2
 ```
 

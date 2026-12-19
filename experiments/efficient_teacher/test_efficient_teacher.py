@@ -21,7 +21,7 @@ from torchvision.ops import complete_box_iou_loss
 
 from experiments.efficient_teacher.efficient_teacher_trainer import EfficientTeacherTrainer
 from experiments.efficient_teacher.train import load_initial_weights
-from experiments.image_mae.yolo import _assign_cells, compute_yolo_loss
+from experiments.supervised_baselines.yolo.yolo import _assign_cells, compute_yolo_loss
 
 CLASSES = 3
 

@@ -1,4 +1,4 @@
-"""COCO val AP with the same code as experiments/image_mae/yolo.py, so the numbers compare with that baseline."""
+"""COCO val AP with the same code as supervised_baselines/yolo/yolo.py, so the numbers compare with that baseline."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from components.efficient_teacher.efficient_teacher_defs import EfficientTeacher
 from torch import nn
 from torch.utils.data import DataLoader
 
-from experiments.image_mae.yolo import _collate_coco_detection, _split_flat_targets, average_precision
+from experiments.supervised_baselines.yolo.yolo import _collate_coco_detection, _split_flat_targets, average_precision
 
 
 class APEvaluator:

@@ -29,7 +29,7 @@ from components.vit.detr import (
     _restore_training_state,
 )
 from components.vit.teacher_models import TeacherModel
-from experiments.detr.evaluation import EvaluationDetector, build_evaluator
+from experiments.supervised_baselines.detr.evaluation import EvaluationDetector, build_evaluator
 
 
 class FrozenDinoDetr(nn.Module):

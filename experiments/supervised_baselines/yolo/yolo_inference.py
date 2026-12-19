@@ -2,7 +2,7 @@
 YOLOv8-s Inference Script
 
 Usage:
-    python -m experiments.image_mae.yolo_inference -i input.jpg -o output.png --checkpoint epoch_100.pth
+    python -m experiments.supervised_baselines.yolo.yolo_inference -i input.jpg -o output.png --checkpoint epoch_100.pth
 """
 
 import argparse

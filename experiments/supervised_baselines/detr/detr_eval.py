@@ -1,6 +1,6 @@
 """Evaluate a DETR checkpoint on COCO val2017.
 
-python -m experiments.detr.detr_eval --checkpoint detr_checkpoints/epoch_100.pth --data-root data/coco
+python -m experiments.supervised_baselines.detr.detr_eval --checkpoint detr_checkpoints/epoch_100.pth --data-root data/coco
 
 Reports official COCO mAP (IoU 0.50:0.95), AP50 and AP75 in [0, 1].
 No visualization threshold or NMS is applied. Supports standalone, frozen-DINO,
@@ -16,8 +16,8 @@ import torch
 from components.semi_detr.semi_detr_defs import SemiDETRConfig
 from components.utils.device import get_device
 from components.utils.logger import configure_logger, logger
-from experiments.detr.evaluation import load_model
 from experiments.semi_detr.evaluation import COCOEvaluator
+from experiments.supervised_baselines.detr.evaluation import load_model
 
 
 def evaluate(

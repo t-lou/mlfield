@@ -1,6 +1,11 @@
 import json
 
-from experiments.image_mae.report_yolo import Experiment, _write_plot, collect_experiment, generate_report
+from experiments.supervised_baselines.yolo.report_yolo import (
+    Experiment,
+    _write_plot,
+    collect_experiment,
+    generate_report,
+)
 
 
 def test_json_metrics_take_precedence_and_text_logs_fill_missing_epochs(tmp_path):
@@ -111,7 +116,7 @@ def test_report_handles_missing_metadata(tmp_path):
 
 
 def test_loss_plot_keeps_experiment_colors_and_distinguishes_train_eval(tmp_path, monkeypatch):
-    import experiments.image_mae.report_yolo as report_yolo
+    import experiments.supervised_baselines.yolo.report_yolo as report_yolo
 
     experiments = [
         Experiment("first", tmp_path, {}, {1: {"train_loss": 1.0, "val_loss": 0.8}}),

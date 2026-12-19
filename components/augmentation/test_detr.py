@@ -112,8 +112,8 @@ def test_detection_loaders_augment_only_training_before_normalization(tmp_path):
 
 @pytest.mark.parametrize("frozen_dino", [False, True])
 def test_augmented_detector_training_with_real_loaders_and_coco_evaluation(tmp_path, monkeypatch, frozen_dino):
-    from experiments.detr.detr import train
-    from experiments.detr.detr_dino import main as frozen_main
+    from experiments.supervised_baselines.detr.detr import train
+    from experiments.supervised_baselines.detr.detr_dino import main as frozen_main
 
     (tmp_path / "annotations").mkdir()
     for split in ("train", "val"):
@@ -150,8 +150,11 @@ def test_augmented_detector_training_with_real_loaders_and_coco_evaluation(tmp_p
                 assert not self.training and not torch.is_grad_enabled()
                 return torch.nn.functional.adaptive_avg_pool2d(images, (2, 2)), 3, 16
 
-        monkeypatch.setattr("experiments.detr.detr_dino.get_device", lambda: torch.device("cpu"))
-        monkeypatch.setattr("experiments.detr.detr_dino._load_teacher_model", lambda *args, **kwargs: Backbone().eval())
+        monkeypatch.setattr("experiments.supervised_baselines.detr.detr_dino.get_device", lambda: torch.device("cpu"))
+        monkeypatch.setattr(
+            "experiments.supervised_baselines.detr.detr_dino._load_teacher_model",
+            lambda *args, **kwargs: Backbone().eval(),
+        )
         monkeypatch.setattr(
             "sys.argv",
             [
@@ -174,7 +177,7 @@ def test_augmented_detector_training_with_real_loaders_and_coco_evaluation(tmp_p
         )
         frozen_main()
     else:
-        monkeypatch.setattr("experiments.detr.detr.get_device", lambda: torch.device("cpu"))
+        monkeypatch.setattr("experiments.supervised_baselines.detr.detr.get_device", lambda: torch.device("cpu"))
         train(
             data_root=str(tmp_path),
             save_dir=str(save_dir),

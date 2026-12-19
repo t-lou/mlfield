@@ -1,6 +1,6 @@
 """Run DETR image inference, without a distillation teacher or NMS.
 
-python -m experiments.detr.detr_inference --checkpoint detr_checkpoints/epoch_100.pth -i input.jpg -o output.png
+python -m experiments.supervised_baselines.detr.detr_inference --checkpoint detr_checkpoints/epoch_100.pth -i input.jpg -o output.png
 
 Use --data-root to show category names from COCO annotations. Without it, labels
 are category IDs from checkpoint metadata, or contiguous class indices for old
@@ -18,7 +18,7 @@ from components.dataset.coco_like_detection_dataset import IMAGENET_MEAN, IMAGEN
 from components.utils.device import get_device
 from components.utils.logger import configure_logger, logger
 from components.vit.detr import box_cxcywh_to_xyxy
-from experiments.detr.evaluation import load_model
+from experiments.supervised_baselines.detr.evaluation import load_model
 from PIL import Image, ImageDraw
 from torchvision.transforms.v2 import functional as TF
 

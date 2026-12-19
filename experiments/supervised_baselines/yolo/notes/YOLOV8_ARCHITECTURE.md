@@ -513,8 +513,7 @@ Result: Convergence 40% faster, better final accuracy
 ### File Structure
 
 ```
-image_mae/
-├── main.py                      # MAE pre-training
+supervised_baselines/yolo/
 ├── yolo.py                      # YOLOv8-s implementation
 ├── YOLOV8_ARCHITECTURE.md       # This document
 └── mae_checkpoints/

@@ -37,7 +37,8 @@ mlfield/
 │   ├── image_dino/     # DINO vision transformer experiments
 │   ├── image_jepa/     # iJEPA self-supervised learning
 │   ├── image_mae/      # Masked autoencoder experiments
-│   └── mmperc/         # Multi-modal perception training
+│   ├── mmperc/         # Multi-modal perception training
+│   └── supervised_baselines/  # YOLO, DETR, Faster R-CNN and image classifier baselines
 │
 ├── notes/              # Research notes, design sketches, learnings
 │   ├── ssl/            # Self-supervised learning notes
@@ -105,9 +106,42 @@ Use one of these patterns:
 python3 -m experiments.image_dino.dino
 ```
 
+### Supervised Baselines
+
+`experiments/supervised_baselines` holds the supervised detectors and the image classifier that the augmentation,
+distillation and teacher-student experiments are measured against. Every model has its own folder with trainer,
+tests and notes:
+
+```
+experiments/supervised_baselines/
+├── yolo/          # YOLOv8 with optional ViT-teacher distillation, inference, experiment reports
+├── detr/          # DETR / frozen-DINO DETR, COCO evaluation, inference, speed benchmark
+├── fast_rcnn/     # Faster R-CNN (ResNet-FPN): fast_rcnn_model.py (model, predict) and fast_rcnn.py (trainer)
+├── classifier/    # torchvision / DeiT classifiers: classifier_model.py and classifier.py (trainer)
+└── training_utils.py   # epoch_<n>.pth conventions shared by the trainers
+```
+
+`fast_rcnn` is the RPN-based successor of Fast R-CNN (Fast R-CNN proper needs external proposals). Both new trainers
+save `epoch_<n>.pth`, refuse to continue in a used `--save-dir` unless `--resume` is given, and reload as teachers:
+
+```bash
+python -m experiments.supervised_baselines.fast_rcnn.fast_rcnn --data-root data/kaggle/coco/coco2017 --augment
+python -m experiments.supervised_baselines.classifier.classifier --data-root data/imagenet --arch resnet50
+```
+
+```python
+from experiments.supervised_baselines.fast_rcnn.fast_rcnn_model import load_fast_rcnn, predict
+from experiments.supervised_baselines.classifier.classifier_model import load_classifier, preprocess
+
+detector, _ = load_fast_rcnn("frcnn_runs/a/epoch_12.pth", "cuda")
+pseudo_labels = predict(detector, images_in_0_1, score_threshold=0.7)  # [(boxes XYXY, scores, 0-based labels)]
+classifier, _ = load_classifier("classifier_checkpoints/epoch_100.pth", "cuda")  # EMA weights if the run kept them
+logits = classifier(preprocess(images_uint8))
+```
+
 ### DETR Evaluation and Inference
 
-Both DETR trainers (`experiments.detr.detr` and `experiments.detr.detr_dino`)
+Both DETR trainers (`experiments.supervised_baselines.detr.detr` and `experiments.supervised_baselines.detr.detr_dino`)
 report COCO mAP (IoU 0.50:0.95) and AP50 every epoch by default, alongside loss
 and the separately named foreground-rate proxy. Metrics are fractions, not
 percentages. COCO evaluation runs an additional validation pass without a
@@ -133,7 +167,7 @@ is rejected rather than loading SGD state into AdamW. To use the corrected
 recipe after a legacy run, start fresh in a separate directory:
 
 ```bash
-python -m experiments.detr.detr --recipe improved --save-dir detr_corrected
+python -m experiments.supervised_baselines.detr.detr --recipe improved --save-dir detr_corrected
 ```
 
 Fresh runs refuse to overwrite a directory containing epoch checkpoints.
@@ -151,8 +185,8 @@ Do not use image-only SSL crops or classification MixUp/CutMix directly on DETR
 targets; they require corresponding box handling.
 
 ```bash
-python -m experiments.detr.detr --augment --save-dir detr_augmented
-python -m experiments.detr.detr_dino --augment --save-dir detr_dino_augmented
+python -m experiments.supervised_baselines.detr.detr --augment --save-dir detr_augmented
+python -m experiments.supervised_baselines.detr.detr_dino --augment --save-dir detr_dino_augmented
 ```
 
 Checkpoints record `augmentation`; when resuming, pass `--augment` again to keep
@@ -165,9 +199,9 @@ measured in a fresh full run; a small training-set overfit test is not a forecas
 of COCO validation AP.
 
 ```bash
-python -m experiments.detr.detr_eval --checkpoint detr_checkpoints/epoch_100.pth \
+python -m experiments.supervised_baselines.detr.detr_eval --checkpoint detr_checkpoints/epoch_100.pth \
     --data-root data/kaggle/coco/coco2017 --output metrics.json
-python -m experiments.detr.detr_inference --checkpoint detr_checkpoints/epoch_100.pth \
+python -m experiments.supervised_baselines.detr.detr_inference --checkpoint detr_checkpoints/epoch_100.pth \
     -i input.jpg -o detections.png --json-output detections.json \
     --data-root data/kaggle/coco/coco2017 --conf-threshold 0.5
 ```
@@ -187,7 +221,7 @@ YOLO training validation still computes its COCO-style AP/AP50 for `v2` loss
 Image inference remains available with the checkpoint's matching decoder:
 
 ```bash
-python -m experiments.image_mae.yolo_inference --checkpoint yolo_checkpoints/epoch_100.pth \
+python -m experiments.supervised_baselines.yolo.yolo_inference --checkpoint yolo_checkpoints/epoch_100.pth \
     -i input.jpg -o detections.png --image-size 640
 ```
 

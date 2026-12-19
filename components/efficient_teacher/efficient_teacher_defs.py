@@ -15,7 +15,8 @@ class EfficientTeacherConfig:
     # --- detector ---
     variant: str = "s"  # components.cnn.yolo.YOLOVariant: s / m / l / xl
     num_classes: int = 80
-    init_checkpoint: str | None = None  # supervised experiments/image_mae/yolo.py checkpoint to start from
+    # supervised experiments/supervised_baselines/yolo/yolo.py checkpoint to start from
+    init_checkpoint: str | None = None
 
     # --- data / loading ---
     data_root: str = "./data/kaggle/coco/coco2017"
@@ -34,7 +35,7 @@ class EfficientTeacherConfig:
     burn_in_iters: int = 30_000  # set equal to total_iters for the supervised baseline
     total_iters: int = 120_000
     warmup_iters: int = 1_000
-    learning_rate: float = 1e-2  # SGD, as in experiments/image_mae/yolo.py
+    learning_rate: float = 1e-2  # SGD, as in experiments/supervised_baselines/yolo/yolo.py
     final_lr_fraction: float = 0.01
     weight_decay: float = 5e-4
     grad_clip: float = 10.0

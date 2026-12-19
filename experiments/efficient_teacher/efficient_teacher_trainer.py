@@ -18,7 +18,7 @@ from components.utils.logger import logger
 from torch import nn
 from torch.utils.data import Dataset, default_collate
 
-from experiments.image_mae.yolo import _build_optimizer, _collate_coco_detection, _ImagePreprocessor
+from experiments.supervised_baselines.yolo.yolo import _build_optimizer, _collate_coco_detection, _ImagePreprocessor
 
 
 class EfficientTeacherTrainer:

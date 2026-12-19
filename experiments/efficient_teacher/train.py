@@ -3,8 +3,8 @@
 Data splitting matches experiments/semi_detr: without --unlabeled-root the COCO train split is divided once by
 --labeled-ratio and --split-seed. For the supervised baseline set --burn-in-iters equal to --total-iters.
 
---init-checkpoint starts from a checkpoint of experiments/image_mae/yolo.py. Such a checkpoint must have been
-trained on the labeled subset only; one trained on all of COCO train has already seen the "unlabeled" labels.
+--init-checkpoint starts from a checkpoint of experiments/supervised_baselines/yolo/yolo.py. Such a checkpoint must
+have been trained on the labeled subset only; one trained on all of COCO train has already seen the "unlabeled" labels.
 
 python experiments/efficient_teacher/train.py --labeled-ratio 0.1
 python experiments/efficient_teacher/train.py --labeled-ratio 0.1 --burn-in-iters 120000
@@ -36,7 +36,7 @@ from torchvision.transforms import Compose, PILToTensor, Resize
 
 from experiments.efficient_teacher.efficient_teacher_trainer import EfficientTeacherTrainer
 from experiments.efficient_teacher.evaluation import APEvaluator
-from experiments.image_mae.yolo import (
+from experiments.supervised_baselines.yolo.yolo import (
     YOLOTrainingAugmentation,
     _assign_cells,
     _effective_cpu_count,

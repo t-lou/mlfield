@@ -12,7 +12,7 @@ Usage
 Run without grouping to compare all experiments, split into charts of at most
 eight experiments each::
 
-    python -m experiments.image_mae.report_yolo /path/to/experiments
+    python -m experiments.supervised_baselines.yolo.report_yolo /path/to/experiments
 
 The Markdown report and PNG charts are written to the experiment folder by
 default. Specify ``--output`` to choose a different Markdown path; its charts
@@ -24,7 +24,7 @@ Grouped comparisons
 Pass ``--groups`` with a YAML file to make separate train/evaluation loss, mAP,
 and AP50 plots for each named group::
 
-    python -m experiments.image_mae.report_yolo /path/to/experiments --groups groups.yaml
+    python -m experiments.supervised_baselines.yolo.report_yolo /path/to/experiments --groups groups.yaml
 
 The YAML document must be a list. Every group has a unique ``name`` and an
 ``experiments`` list containing experiment directory names (not paths)::
