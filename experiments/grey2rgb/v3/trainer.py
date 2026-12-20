@@ -1,5 +1,6 @@
 """v3 trainer: the v2 skeleton (checkpoint keys, resume, warm start, staged unfreezing, augmentation) with a
-flow-matching step. Saving, loading, parameter groups and logging are inherited from the v2 ``Trainer``."""
+flow-matching step, an optional color-bin classifier and an optional semantic teacher. Saving, loading, parameter
+groups and logging are inherited from the v2 ``Trainer``."""
 
 import copy
 import math
@@ -25,14 +26,16 @@ from components.utils.train_utils import (
 )
 from torch.utils.data import DataLoader
 
+from experiments.grey2rgb.v1.color_bins import build_bin_loss
 from experiments.grey2rgb.v1.data import build_datasets
+from experiments.grey2rgb.v2.teacher import SemanticTeacher
 from experiments.grey2rgb.v2.trainer import Trainer as TrainerV2
 
 from .checkpoint import warm_start
 from .config import ColorizationConfigV3
 from .engine import build_val_loader, evaluate_flow_loss, evaluate_samples
 from .losses import FlowMatchingLoss
-from .model import FlowColorizer, build_model, predict_velocity
+from .model import FlowColorizer, build_model, gray_features, predict, uses_color_bins
 
 
 class Trainer(TrainerV2):
@@ -48,11 +51,16 @@ class Trainer(TrainerV2):
         if not resume and (self.output_dir / "last.pt").exists():
             raise FileExistsError(f"{self.output_dir} already has last.pt: use --resume or a new train.output_dir")
 
+        self.teacher = SemanticTeacher(cfg.semantic, self.device) if cfg.semantic.teacher != "none" else None
+        if self.teacher is not None:  # feature sizes of the teacher decide the new layers (stored in the checkpoint)
+            cfg.model.cond_dim = self.teacher.dim if cfg.model.semantic_input else 0
+            cfg.model.repa_dim = self.teacher.dim if cfg.loss.repa_weight > 0 else 0
+
         self.train_set, val_set = build_datasets(cfg.data, t.seed)  # v1 pipeline, unchanged
         self.val_loader = build_val_loader(val_set, t.batch_size, t.num_workers)
         self.augment = LuminanceAugment(cfg.augment, t.seed)
 
-        self.model = build_model(cfg.model).to(self.device)
+        self.model = build_model(cfg.model, cfg.loss, cfg.flow).to(self.device)
         if t.channels_last:
             self.model.to(memory_format=torch.channels_last)
         self.init_loaded: set[str] = set()
@@ -68,7 +76,10 @@ class Trainer(TrainerV2):
             )
         self.ema = copy.deepcopy(self.model).eval().requires_grad_(False)
         self.forward_model = torch.compile(self.model) if t.compile else self.model
-        self.criterion = FlowMatchingLoss(cfg.loss)
+        bin_loss = None
+        if uses_color_bins(cfg.loss):  # same prior estimate and cache file (color_prior.pt) as v1/v2
+            bin_loss = build_bin_loss(cfg.loss, self.train_set, cfg.data, t, self.device, self.output_dir)
+        self.criterion = FlowMatchingLoss(cfg.loss, self.teacher, bin_loss, cfg.flow.data_scale)
 
         self.optimizer = torch.optim.AdamW(
             self._param_groups(), lr=t.lr, betas=(0.9, 0.99), fused=self.device.type == "cuda"
@@ -97,18 +108,24 @@ class Trainer(TrainerV2):
         previews = self.output_dir / "previews"
         previews.mkdir(exist_ok=True)
         metrics, _ = evaluate_samples(
-            FlowColorizer(self.ema, replace(self.cfg.flow, sample_steps=self.cfg.flow.val_sample_steps)).eval(),
+            FlowColorizer.from_config(
+                self.ema,
+                self.cfg,
+                replace(self.cfg.flow, sample_steps=self.cfg.flow.val_sample_steps),
+                teacher=self.teacher,
+            ).eval(),
             self.val_loader,
             self.device,
             self.cfg.data.gray_mode,
             self.amp,
             self.cfg.flow.num_samples,
             self.cfg.flow.val_sample_batches,
+            teacher=self.teacher,
             preview_path=previews / f"step_{self.step:07d}.png",
             preview_images=self.cfg.train.preview_images,
         )
         metrics["flow_loss"] = evaluate_flow_loss(
-            self.ema, self.val_loader, self.device, self.cfg, self.criterion, self.amp
+            self.ema, self.val_loader, self.device, self.cfg, self.criterion, self.amp, self.teacher
         )
         self._log_record({"split": "val", **metrics})
         logger.info(f"[val step {self.step}] " + " ".join(f"{k}={v:.4f}" for k, v in metrics.items()))
@@ -142,9 +159,33 @@ class Trainer(TrainerV2):
             noise = torch.randn_like(x1)
             times = sample_times(len(x1), self.device, f.time_sampling)
             x_t, velocity = interpolate(x1, noise, times)
+            null = torch.rand(len(x1), device=self.device) < f.cond_dropout if f.cond_dropout > 0 else None
             with autocast(self.device, self.amp):
-                pred = predict_velocity(self.forward_model, x_t, condition, times, t.channels_last)
-            loss = self.criterion(pred, velocity, target_ab)
+                cond = gray_features(self.teacher, condition) if self.model.cond_proj is not None else None
+                pred, aux = predict(
+                    self.forward_model,
+                    x_t,
+                    condition,
+                    times,
+                    t.channels_last,
+                    cond=cond,
+                    null=null,
+                    prediction=f.prediction,
+                    x_floor=f.x_floor,
+                )
+            stop = self.cfg.loss.repa_stop_step
+            loss, parts = self.criterion(
+                pred,
+                velocity,
+                target_ab,
+                x_t=x_t,
+                t=times,
+                input_l=input_l,
+                target_rgb=rgb,
+                aux=aux,
+                null=null,
+                repa_active=not stop or self.step < stop,
+            )
 
             self.optimizer.zero_grad(set_to_none=True)
             self.scaler.scale(loss).backward()
@@ -162,6 +203,7 @@ class Trainer(TrainerV2):
                 record = {
                     "split": "train",
                     "loss": self._finite(running.item() / since),
+                    **{k: v.item() for k, v in parts.items()},  # of the last step
                     "grad_norm": grad_norm.item(),
                     "lr": max(self.scheduler.get_last_lr()),
                     "images_per_s": since * t.batch_size / (time.time() - start),

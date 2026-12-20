@@ -8,7 +8,7 @@ but never the other way round.
 |---|---|---|---|
 | **v1** | [`v1/`](v1/README.md) | Residual U-Net (CNN), bottleneck self-attention, regression loss on Lab `ab` | working baseline, smoke-tested, no quality numbers yet |
 | **v2** | [`v2/`](v2/README.md) | Hybrid: CNN encoder + **global context module** (transformer + scene tokens) + CNN decoder with global-to-local fusion; semantic/perceptual losses, luminance augmentation, optional self-supervised pretraining | **code complete and tested on CPU with synthetic data; no quality results yet** (see [`v2/README.md`](v2/README.md#status)) |
-| **v3** | [`v3/`](v3/README.md) | Generative: conditional flow matching on `ab` with the v2 hybrid network; several colorizations + uncertainty | basic implementation, no tests, no quality results |
+| **v3** | [`v3/`](v3/README.md) | Generative: conditional flow matching on `ab` with the v2 hybrid network; several colorizations + uncertainty; optional `color_bins` head, semantic teacher, and research measures (gray-feature input, REPA, classifier-free guidance, x-prediction, colorfulness loss; `v3/configs/strong.yaml`) | implemented, tested on CPU with synthetic data, no quality results |
 
 ## Run a version
 
@@ -25,7 +25,7 @@ python -m experiments.grey2rgb.v2.evaluate --checkpoint runs/v1/best.pt --data /
 python -m experiments.grey2rgb.v2.evaluate --checkpoint runs/v2/best.pt --data /data/test --ood art=/data/ood/art
 ```
 
-## Optional: color-bin loss and scale augmentation (v1 and v2, off by default)
+## Optional: color-bin loss and scale augmentation (v1, v2 and v3, off by default)
 
 ```bash
 --set loss.kind=color_bins                  # classification over ab colors with rare colors up-weighted
@@ -36,6 +36,9 @@ python -m experiments.grey2rgb.v2.evaluate --checkpoint runs/v2/best.pt --data /
 (`loss.bin_stride`), and `loss.temperature` sets how saturated the decoded color is. The first run estimates the
 color frequencies and stores them as `color_prior.pt` in the output folder. Loss values are not comparable with
 regression runs; compare the validation metrics. Neither option has been evaluated on real data.
+
+In v3 the same switch adds the classifier as an auxiliary head of the flow network (and `flow.bin_guidance` lets the
+sampler use it); further measures against weak results: [`v3/README.md`](v3/README.md#measures-from-recent-research-all-optional), see [`v3/README.md`](v3/README.md#color-bins-and-the-semantic-teacher-both-optional-off-by-default).
 
 Augmentations that change colors (hue / saturation jitter, RandAugment color ops) or blend images (MixUp) are
 deliberately not offered: they change or wash out the target.

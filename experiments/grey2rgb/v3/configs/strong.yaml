@@ -1,0 +1,24 @@
+# v3 with every research measure switched on (see README "Measures from recent research").
+# Fill in the two paths marked TODO, then:
+#   python -m experiments.grey2rgb.v3.train --path-config experiments/grey2rgb/v3/configs/strong.yaml \
+#       --preset small --data /data/photos --output-dir runs/v3_strong
+# Every block can be reverted with one --set (the ablation ladder in the README does exactly that).
+model:
+  semantic_input: true            # A: frozen-DINO features of the gray image as conditioning at the bottleneck
+semantic:
+  teacher: dino-v2
+  checkpoint: null                # TODO: weights of the teacher (also needed again for evaluate / colorize)
+loss:
+  kind: color_bins                # v1/v2 color-bin classifier on the same network, steers the sampler
+  bin_weight: 0.2
+  perceptual_weight: 0.1          # teacher-feature loss on the clean estimate (lower than v2: "old photo" look)
+  repa_weight: 0.5                # B: align bottleneck features with the teacher's color-image features
+  repa_gamma: 0.7
+  repa_stop_step: 40000           # B: HASTE-style early stop; about 40 % of the default 100k steps
+  colorfulness_weight: 0.3        # E: only penalizes estimates that are less colorful than the truth
+  colorfulness_mode: deficit
+flow:
+  prediction: x                   # D: network predicts the clean ab (JiT); the loss stays the velocity MSE
+  cond_dropout: 0.1               # C: 10 % of the samples are trained without the image
+  guidance_scale: 1.5             # C: classifier-free guidance, sweep with --cfg after training
+  bin_guidance: 0.5

@@ -67,6 +67,9 @@ def main():
     parser.add_argument("--size", type=int, help="shorter side used for color prediction")
     parser.add_argument("--num-samples", type=int)
     parser.add_argument("--steps", type=int, help="sampler steps")
+    parser.add_argument("--bin-guidance", type=float, help="color_bins checkpoints: 0 = pure flow ... 1 = bin colors")
+    parser.add_argument("--cfg", type=float, help="classifier-free guidance scale (needs flow.cond_dropout > 0)")
+    parser.add_argument("--teacher-checkpoint", help="teacher weights for model.semantic_input (replaces stored path)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--parallel", type=int, help="samples per forward pass (default: all on GPU, 1 on CPU)")
     default_amp = "bf16" if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else "off"
@@ -77,11 +80,19 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     configure_logger("colorization v3 inference", log_dir=output)
     device = get_device()
-    model, cfg = load_model(args.checkpoint, device)
+    model, cfg = load_model(args.checkpoint, device, teacher_checkpoint=args.teacher_checkpoint)
     if not isinstance(model, FlowColorizer):
         parser.error("not a v3 checkpoint: use v2.colorize")
     if args.steps:
         model.cfg.sample_steps = args.steps
+    if args.bin_guidance is not None:
+        if model.bins is None:
+            parser.error("--bin-guidance needs a checkpoint trained with loss.kind=color_bins")
+        model.cfg.bin_guidance = args.bin_guidance
+    if args.cfg is not None:
+        if getattr(model.net, "null_emb", None) is None:
+            parser.error("--cfg needs a checkpoint trained with flow.cond_dropout > 0")
+        model.cfg.guidance_scale = args.cfg
     num_samples = args.num_samples or cfg.flow.num_samples
     source = Path(args.input)
     root = source if source.is_dir() else source.parent

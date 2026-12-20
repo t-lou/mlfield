@@ -126,6 +126,27 @@ def use_bin_head(net: nn.Module, num_bins: int, stride: int) -> nn.Module:
     return net
 
 
+def add_aux_bin_head(net: nn.Module, num_bins: int, stride: int) -> nn.Module:
+    """Add a color-bin classifier next to the existing head, in place (generative models: the main head stays).
+
+    The classifier reads the features in front of ``net.head`` and returns logits at 1/``stride`` resolution as
+    a second output; ``net.aux_head`` must be used by the network's ``forward`` (``TimeContextUNet`` does).
+    New parameters only, zero-initialized: starts from the uniform distribution and changes no existing key.
+    """
+    from components.cnn.blocks import group_norm  # local: keeps this module free of the cnn package at import
+
+    if net.patch != 1:
+        raise ValueError("The color-bin head needs model.patch_size=1")
+    channels = net.head[-1].in_channels
+    conv = nn.Conv2d(channels, num_bins, 3, padding=1)
+    nn.init.zeros_(conv.weight)
+    nn.init.zeros_(conv.bias)
+    if stride > 1:
+        conv.register_forward_pre_hook(partial(_pool_input, stride))
+    net.aux_head = nn.Sequential(group_norm(channels), nn.SiLU(), conv)
+    return net
+
+
 class BinnedColorizer(nn.Module):
     """Wraps a classifier into the regression contract: normalized L -> ab / AB_MAX at input resolution."""
 

@@ -1,5 +1,6 @@
 """Rebuild trained models. v3 checkpoints become a ``FlowColorizer``; v1/v2 checkpoints go through v2."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import torch
@@ -7,20 +8,30 @@ from components.utils.checkpoint_io import load_checkpoint
 
 from experiments.grey2rgb.v2.checkpoint import load_model as load_older_model
 from experiments.grey2rgb.v2.checkpoint import load_pretrained
+from experiments.grey2rgb.v2.teacher import SemanticTeacher
 
 from .config import VERSION, config_from_dict
 from .model import FlowColorizer, build_model
 
 
-def load_model(path: str | Path, device: torch.device, use_ema: bool = True):
-    """Returns (model in eval mode, config). Every returned model maps normalized L to ab / AB_SCALE."""
+def load_model(path: str | Path, device: torch.device, use_ema: bool = True, teacher_checkpoint: str | None = None):
+    """Returns (model in eval mode, config). Every returned model maps normalized L to ab / AB_SCALE.
+
+    A model trained with ``model.semantic_input`` also needs its frozen teacher: it is built from the stored
+    ``semantic`` section; ``teacher_checkpoint`` replaces the stored weights path (e.g. on another machine)."""
     checkpoint = load_checkpoint(path, mmap=True)
     if checkpoint["config"].get("version") != VERSION:
         return load_older_model(path, device, use_ema)
     cfg = config_from_dict(checkpoint["config"])
-    net = build_model(cfg.model)
+    net = build_model(cfg.model, cfg.loss, cfg.flow)
     net.load_state_dict(checkpoint["ema"] if use_ema and checkpoint.get("ema") else checkpoint["model"])
-    return FlowColorizer(net, cfg.flow).to(device).eval(), cfg
+    teacher = None
+    if cfg.model.cond_dim > 0:
+        semantic = replace(cfg.semantic, checkpoint=teacher_checkpoint or cfg.semantic.checkpoint)
+        teacher = SemanticTeacher(semantic, device)
+        if teacher.dim != cfg.model.cond_dim:
+            raise ValueError(f"teacher feature size {teacher.dim} does not match the model's {cfg.model.cond_dim}")
+    return FlowColorizer.from_config(net, cfg, teacher=teacher).to(device).eval(), cfg
 
 
 def warm_start(model: torch.nn.Module, path: str | Path, use_ema: bool = True) -> dict[str, list[str]]:

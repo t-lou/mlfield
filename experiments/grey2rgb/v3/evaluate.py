@@ -33,20 +33,47 @@ def main():
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--num-samples", type=int, help="v3 only")
     parser.add_argument("--steps", type=int, help="v3 only: sampler steps")
+    parser.add_argument(
+        "--bin-guidance",
+        type=float,
+        help="v3 + loss.kind=color_bins only: share of the color-bin estimate in the sampler (0 = pure flow), "
+        "needs no retraining: run once per value into different --output-dir folders",
+    )
+    parser.add_argument(
+        "--cfg",
+        type=float,
+        help="v3 trained with flow.cond_dropout > 0 only: classifier-free guidance scale (1 = off), "
+        "needs no retraining",
+    )
     parser.add_argument("--parallel", type=int, default=1, help="v3 only: samples per forward pass (more memory)")
     parser.add_argument("--no-ema", action="store_true")
     parser.add_argument("--teacher", default="none", help="dino / dino-v2 / mae / ijepa: enables sem_dist")
-    parser.add_argument("--teacher-checkpoint")
+    parser.add_argument(
+        "--teacher-checkpoint",
+        help="weights of the teacher; also replaces the stored path of a model trained with model.semantic_input",
+    )
     args = parser.parse_args()
 
     output = Path(args.output_dir)
     output.mkdir(parents=True, exist_ok=True)
     configure_logger("colorization v3 evaluate", log_dir=output)
     device = get_device()
-    model, cfg = load_model(args.checkpoint, device, use_ema=not args.no_ema)
+    model, cfg = load_model(args.checkpoint, device, not args.no_ema, args.teacher_checkpoint)
     generative = isinstance(model, FlowColorizer)
     if generative and args.steps:
         model.cfg.sample_steps = args.steps
+    if args.bin_guidance is not None:
+        if not generative or model.bins is None:
+            parser.error("--bin-guidance needs a v3 checkpoint trained with loss.kind=color_bins")
+        if not 0 <= args.bin_guidance <= 1:
+            parser.error("--bin-guidance must be in [0, 1]")
+        model.cfg.bin_guidance = args.bin_guidance
+    if args.cfg is not None:
+        if not generative or getattr(model.net, "null_emb", None) is None:
+            parser.error("--cfg needs a v3 checkpoint trained with flow.cond_dropout > 0")
+        if args.cfg < 0:
+            parser.error("--cfg must be >= 0")
+        model.cfg.guidance_scale = args.cfg
     d = cfg.data
     teacher = (
         SemanticTeacher(SemanticConfig(args.teacher, args.teacher_checkpoint), device)
@@ -84,7 +111,16 @@ def main():
 
     version = getattr(cfg, "version", 1)
     (output / "report.json").write_text(
-        json.dumps({"checkpoint": args.checkpoint, "version": version, "sets": report}, indent=2)
+        json.dumps(
+            {
+                "checkpoint": args.checkpoint,
+                "version": version,
+                "bin_guidance": model.cfg.bin_guidance if generative and model.bins is not None else None,
+                "guidance_scale": model.cfg.guidance_scale if generative else None,
+                "sets": report,
+            },
+            indent=2,
+        )
     )
     (output / "per_image.json").write_text(json.dumps(per_image))
     logger.info(json.dumps(report, indent=2))

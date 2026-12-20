@@ -16,13 +16,15 @@ from experiments.grey2rgb.v2.metrics import compute_metrics_v2
 from experiments.grey2rgb.v2.teacher import SemanticTeacher
 
 from .config import ColorizationConfigV3
-from .model import FlowColorizer, predict_velocity
+from .model import FlowColorizer, gray_features, predict_velocity
 
 UNCERTAINTY_VMAX = 30.0  # ab units shown as full red in previews
 
 
 @torch.inference_mode()
-def evaluate_flow_loss(net, loader, device, cfg: ColorizationConfigV3, criterion, amp: str) -> float:
+def evaluate_flow_loss(
+    net, loader, device, cfg: ColorizationConfigV3, criterion, amp: str, teacher: SemanticTeacher | None = None
+) -> float:
     """Same noise and times on every call, so values are comparable between validation steps."""
     was_training = net.training
     net.eval()
@@ -38,9 +40,13 @@ def evaluate_flow_loss(net, loader, device, cfg: ColorizationConfigV3, criterion
         t = sample_times(len(x1), device, cfg.flow.time_sampling, generator)
         x_t, velocity = interpolate(x1, noise, t)
         with autocast(device, amp):
-            pred = predict_velocity(net, x_t, normalize_l(input_l), t)
+            l_norm = normalize_l(input_l)
+            cond = gray_features(teacher, l_norm) if net.cond_proj is not None else None
+            pred = predict_velocity(
+                net, x_t, l_norm, t, cond=cond, prediction=cfg.flow.prediction, x_floor=cfg.flow.x_floor
+            )
         colored = int(criterion.keep(target_ab).sum())
-        total += float(criterion(pred, velocity, target_ab)) * colored
+        total += float(criterion.flow(pred, velocity, target_ab)) * colored
         count += colored
     net.train(was_training)
     if count == 0:
