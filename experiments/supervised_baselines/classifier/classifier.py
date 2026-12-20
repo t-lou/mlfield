@@ -3,8 +3,9 @@
 A baseline next to ``yolo``, ``detr`` and ``fast_rcnn`` in this experiment, and the supervised starting point for
 teacher-student classification: ``classifier_model.load_classifier`` turns a checkpoint into a teacher.
 
-Data layout (``torchvision.datasets.ImageFolder``): ``<data-root>/train/<class>/*.jpg`` and
-``<data-root>/val/<class>/*.jpg``; both splits must have the same classes.
+Data layout (``torchvision.datasets.ImageFolder``): ``<data-root>/train/<class>/*.jpg`` and either
+``<data-root>/val/<class>/*.jpg`` or ``<data-root>/test/<class>/*.jpg``. Nested roots such as the Kaggle CIFAR
+datasets under ``versions/<n>/...`` are discovered automatically; both splits must have the same classes.
 
 Recipe: AdamW (or SGD) with linear warm-up and cosine decay per step, no weight decay on biases / norms / tokens,
 label smoothing, optional Mixup / CutMix (``components.vit.deit_recipe``), optional weight EMA that is evaluated
@@ -20,6 +21,7 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from components.dataset.classifier_dataset import make_classifier_datasets
 from components.utils.checkpoint_io import load_checkpoint, save_checkpoint
 from components.utils.config import parse_args_with_yaml
 from components.utils.device import get_device, resolve_num_workers
@@ -39,7 +41,6 @@ from experiments.supervised_baselines.training_utils import (
     refuse_to_overwrite,
 )
 from torch.utils.data import DataLoader
-from torchvision import datasets
 from torchvision.transforms import v2
 
 _FINITE_CHECK_INTERVAL = 50  # steps between the (synchronizing) checks for a diverged loss
@@ -57,10 +58,7 @@ def _create_loaders(data_root, batch_size, num_workers, seed, image_size):
     val_transform = v2.Compose(
         [v2.Resize(int(image_size / 0.875), antialias=True), v2.CenterCrop(image_size), v2.PILToTensor()]
     )
-    train_dataset = datasets.ImageFolder(Path(data_root) / "train", transform=train_transform)
-    val_dataset = datasets.ImageFolder(Path(data_root) / "val", transform=val_transform)
-    if train_dataset.classes != val_dataset.classes:
-        raise ValueError("train and val must contain the same class folders")
+    train_dataset, val_dataset = make_classifier_datasets(data_root, train_transform, val_transform)
 
     workers = resolve_num_workers(num_workers)
     common = {"batch_size": batch_size, "pin_memory": torch.cuda.is_available()}
@@ -238,8 +236,13 @@ def train(  # noqa: C901
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Supervised image classification on a train/val folder dataset")
-    parser.add_argument("--data-root", type=str, required=True, help="Folder with train/ and val/ class folders")
+    parser = argparse.ArgumentParser(description="Supervised image classification on a class-folder dataset")
+    parser.add_argument(
+        "--data-root",
+        type=str,
+        required=True,
+        help="Dataset root containing train/ and val/ or test/ class folders (may be nested)",
+    )
     parser.add_argument("--save-dir", type=str, default="classifier_checkpoints")
     parser.add_argument("--arch", type=str, default="resnet50", help="torchvision model name or deit_tiny/small/base")
     parser.add_argument("--pretrained", action="store_true", help="torchvision ImageNet weights (not for DeiT)")

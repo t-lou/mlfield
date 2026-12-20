@@ -19,6 +19,8 @@ Run everything as modules from the repository root (see the top-level README), e
 * `fast_rcnn` and `classifier` save `epoch_<n>.pth` with the model config, so `load_fast_rcnn` / `load_classifier` can
   rebuild them as teachers without extra arguments. Fresh runs refuse a `--save-dir` with epoch checkpoints; use
   `--resume` to continue.
+* `classifier` reads `train/` plus `val/` or `test/` class-folder splits; nested roots are supported, including
+  `data/cifar10` and `data/cifar-100-dataset-original`.
 * Notes live in `yolo/notes` and `detr/notes`.
 
 Tests: `python -m pytest experiments/supervised_baselines`.

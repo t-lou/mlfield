@@ -3,6 +3,7 @@ from dataclasses import asdict
 import pytest
 import torch
 import torch.nn as nn
+from components.dataset.classifier_dataset import make_classifier_datasets
 from experiments.supervised_baselines.classifier import classifier
 from experiments.supervised_baselines.classifier.classifier_model import (
     ClassifierConfig,
@@ -33,6 +34,33 @@ def test_config_validation():
         ClassifierConfig(arch="not_a_model")
     with pytest.raises(ValueError, match="pretrained"):
         ClassifierConfig(arch="deit_tiny", pretrained=True)
+
+
+def test_nested_train_test_folder_dataset(tmp_path):
+    root = tmp_path / "versions" / "2" / "cifar10"
+    for split in ("train", "test"):
+        for name in ("cat", "dog"):
+            directory = root / split / name
+            directory.mkdir(parents=True)
+            Image.new("RGB", (32, 32), color=(1, 2, 3)).save(directory / "image.png")
+
+    train_dataset, eval_dataset = make_classifier_datasets(tmp_path)
+
+    assert train_dataset.classes == ["cat", "dog"]
+    assert eval_dataset.classes == train_dataset.classes
+    assert len(train_dataset) == len(eval_dataset) == 2
+    assert eval_dataset.root == root / "test"
+
+
+def test_classifier_datasets_reject_mismatched_classes(tmp_path):
+    for split, names in (("train", ("cat", "dog")), ("val", ("cat",))):
+        for name in names:
+            directory = tmp_path / split / name
+            directory.mkdir(parents=True)
+            Image.new("RGB", (32, 32)).save(directory / "image.png")
+
+    with pytest.raises(ValueError, match="do not match"):
+        make_classifier_datasets(tmp_path)
 
 
 @pytest.mark.parametrize("arch", ["resnet18", "mobilenet_v3_small", "convnext_tiny", "deit_tiny"])
