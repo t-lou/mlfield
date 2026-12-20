@@ -134,8 +134,58 @@ class Trainer(TrainerV2):
             self.best = metrics[key]
             self._save("best.pt")
 
-    def fit(self):
+    def train_step(self, batch) -> tuple[torch.Tensor, dict, torch.Tensor]:
+        """One optimizer step on a batch of images: (loss, loss parts, gradient norm), all still on the device."""
         t, d, f = self.cfg.train, self.cfg.data, self.cfg.flow
+        rgb = to_float(batch, self.device)
+        input_l, target_ab = split_batch(rgb, d.gray_mode)
+        condition = self.augment(normalize_l(input_l), self.step)
+
+        x1 = target_ab / AB_SCALE * f.data_scale
+        noise = torch.randn_like(x1)
+        times = sample_times(len(x1), self.device, f.time_sampling)
+        x_t, velocity = interpolate(x1, noise, times)
+        null = torch.rand(len(x1), device=self.device) < f.cond_dropout if f.cond_dropout > 0 else None
+        with autocast(self.device, self.amp):
+            cond = gray_features(self.teacher, condition) if self.model.cond_proj is not None else None
+            pred, aux = predict(
+                self.forward_model,
+                x_t,
+                condition,
+                times,
+                t.channels_last,
+                cond=cond,
+                null=null,
+                prediction=f.prediction,
+                x_floor=f.x_floor,
+            )
+        stop = self.cfg.loss.repa_stop_step
+        loss, parts = self.criterion(
+            pred,
+            velocity,
+            target_ab,
+            x_t=x_t,
+            t=times,
+            input_l=input_l,
+            target_rgb=rgb,
+            aux=aux,
+            null=null,
+            repa_active=not stop or self.step < stop,
+        )
+
+        self.optimizer.zero_grad(set_to_none=True)
+        self.scaler.scale(loss).backward()
+        self.scaler.unscale_(self.optimizer)
+        grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), t.grad_clip)
+        self.scaler.step(self.optimizer)
+        self.scaler.update()
+        self.scheduler.step()
+        self.step += 1
+        update_ema(self.ema, self.model, self.step, t.ema_decay)
+        return loss, parts, grad_norm
+
+    def fit(self):
+        t = self.cfg.train
         sampler = ResumableBatchSampler(len(self.train_set), t.batch_size, t.seed, self.step, t.max_steps)
         loader = DataLoader(
             self.train_set,
@@ -151,51 +201,7 @@ class Trainer(TrainerV2):
         for batch in loader:
             if self.step == self.freeze_steps:
                 self._set_init_frozen(False)
-            rgb = to_float(batch, self.device)
-            input_l, target_ab = split_batch(rgb, d.gray_mode)
-            condition = self.augment(normalize_l(input_l), self.step)
-
-            x1 = target_ab / AB_SCALE * f.data_scale
-            noise = torch.randn_like(x1)
-            times = sample_times(len(x1), self.device, f.time_sampling)
-            x_t, velocity = interpolate(x1, noise, times)
-            null = torch.rand(len(x1), device=self.device) < f.cond_dropout if f.cond_dropout > 0 else None
-            with autocast(self.device, self.amp):
-                cond = gray_features(self.teacher, condition) if self.model.cond_proj is not None else None
-                pred, aux = predict(
-                    self.forward_model,
-                    x_t,
-                    condition,
-                    times,
-                    t.channels_last,
-                    cond=cond,
-                    null=null,
-                    prediction=f.prediction,
-                    x_floor=f.x_floor,
-                )
-            stop = self.cfg.loss.repa_stop_step
-            loss, parts = self.criterion(
-                pred,
-                velocity,
-                target_ab,
-                x_t=x_t,
-                t=times,
-                input_l=input_l,
-                target_rgb=rgb,
-                aux=aux,
-                null=null,
-                repa_active=not stop or self.step < stop,
-            )
-
-            self.optimizer.zero_grad(set_to_none=True)
-            self.scaler.scale(loss).backward()
-            self.scaler.unscale_(self.optimizer)
-            grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), t.grad_clip)
-            self.scaler.step(self.optimizer)
-            self.scaler.update()
-            self.scheduler.step()
-            self.step += 1
-            update_ema(self.ema, self.model, self.step, t.ema_decay)
+            loss, parts, grad_norm = self.train_step(batch)
             running += loss.detach()
             since += 1
 

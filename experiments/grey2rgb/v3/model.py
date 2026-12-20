@@ -8,7 +8,7 @@ alignment head (``loss.repa_weight``) and a null condition for classifier-free g
 inference code works.
 """
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 
 import torch
 import torch.nn.functional as F
@@ -55,10 +55,15 @@ def build_model(cfg: ModelConfig, loss_cfg: LossConfig | None = None, flow_cfg: 
 
 
 def gray_features(teacher, l_norm: torch.Tensor) -> torch.Tensor:
-    """Teacher features (B, D, h, w) of the gray image that belongs to normalized ``l_norm`` (no gradient)."""
-    lightness = l_norm.float() * L_SCALE + L_CENTER
-    rgb = lab_to_rgb(torch.cat((lightness, torch.zeros_like(lightness).repeat(1, 2, 1, 1)), dim=1))
-    return teacher.features(rgb)
+    """Teacher features (B, D, h, w) of the gray image that belongs to normalized ``l_norm`` (no gradient).
+
+    The color conversion runs in float32 outside autocast: under bf16 it would round the gray values, and the
+    teacher's resizing is not implemented for bf16 on the CPU (the teacher applies its own mixed precision)."""
+    device_type = l_norm.device.type
+    with torch.autocast(device_type, enabled=False) if device_type in ("cuda", "cpu") else nullcontext():
+        lightness = l_norm.float() * L_SCALE + L_CENTER
+        rgb = lab_to_rgb(torch.cat((lightness, torch.zeros_like(lightness).repeat(1, 2, 1, 1)), dim=1))
+        return teacher.features(rgb)
 
 
 def predict(
@@ -95,6 +100,26 @@ def predict_velocity(
     net: nn.Module, x_t: torch.Tensor, l_norm: torch.Tensor, t: torch.Tensor, channels_last: bool = False, **kwargs
 ) -> torch.Tensor:
     return predict(net, x_t, l_norm, t, channels_last, **kwargs)[0]
+
+
+@contextmanager
+def cached_autocast_weights(net: nn.Module):
+    """Let autocast keep its bf16 / fp16 copies of the weights for the whole ``with autocast(...)`` block.
+
+    Autocast caches a weight's low-precision copy only for leaf tensors that require grad. A frozen network (the
+    EMA copy, a checkpoint loaded for inference) does not, so every one of the ~100 forward passes of a sampling run
+    converted all weights again. Marking them as requiring grad changes nothing else under ``no_grad`` /
+    ``inference_mode`` (outputs are identical); it costs one low-precision copy of the weights in memory while
+    sampling. The flags are restored on exit.
+    """
+    frozen = [p for p in net.parameters() if not p.requires_grad]
+    for p in frozen:
+        p.requires_grad_(True)
+    try:
+        yield
+    finally:
+        for p in frozen:
+            p.requires_grad_(False)
 
 
 class FlowColorizer(nn.Module):
@@ -144,15 +169,19 @@ class FlowColorizer(nn.Module):
         ``v_null + w * (v_cond - v_null)``; the bin estimate comes from the conditional branch."""
         g = self.cfg.bin_guidance if self.bins is not None else 0.0
         floor = 1.0 / self.cfg.sample_steps  # never extrapolate past the end of the path
+        options = {"prediction": self.cfg.prediction, "x_floor": self.cfg.x_floor}
+        guided = self._guided()
+        if guided:  # the doubled batch is the same in every step: build it once, not 2 x steps times
+            n = len(condition)
+            null = torch.cat((torch.zeros(n, dtype=torch.bool), torch.ones(n, dtype=torch.bool))).to(condition.device)
+            condition2 = torch.cat((condition, condition))
+            dense2 = None if cond is None else torch.cat((cond, cond))
 
         def fn(x_t: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
-            options = {"prediction": self.cfg.prediction, "x_floor": self.cfg.x_floor}
-            if self._guided():
+            if guided:
                 n = len(x_t)
-                null = torch.cat((torch.zeros(n, dtype=torch.bool), torch.ones(n, dtype=torch.bool))).to(x_t.device)
-                both = torch.cat((x_t, x_t)), torch.cat((condition, condition)), torch.cat((t, t))
-                dense = None if cond is None else torch.cat((cond, cond))
-                velocity, aux = predict(self.net, *both, cond=dense, null=null, **options)
+                both = torch.cat((x_t, x_t)), condition2, torch.cat((t, t))
+                velocity, aux = predict(self.net, *both, cond=dense2, null=null, **options)
                 conditional, unconditional = velocity.float().chunk(2)
                 velocity = unconditional + self.cfg.guidance_scale * (conditional - unconditional)
                 logits = aux["bins"][:n] if "bins" in aux else None
@@ -178,28 +207,31 @@ class FlowColorizer(nn.Module):
         seed = self.seed if seed is None else seed
         b, _, h, w = l_norm.shape
         parallel = max(1, parallel)
-        dense_once = None
-        if getattr(self.net, "cond_proj", None) is not None:  # the features of the gray image are shared by all samples
-            if self.teacher is None:
-                raise ValueError("this model uses model.semantic_input: set FlowColorizer.teacher (--teacher ...)")
-            dense_once = gray_features(self.teacher, l_norm)
-        samples = []
-        for first in range(0, num_samples, parallel):
-            group = range(first, min(first + parallel, num_samples))
-            noise = torch.cat(
-                [
-                    torch.randn(
-                        (b, 2, h, w),
-                        device=l_norm.device,
-                        generator=torch.Generator(device=l_norm.device).manual_seed(seed + i),
-                    )
-                    for i in group
-                ]
-            )
-            condition = l_norm.repeat(len(group), 1, 1, 1)
-            dense = None if dense_once is None else dense_once.repeat(len(group), 1, 1, 1)
-            x = integrate(self._velocity_fn(condition, dense), noise, self.cfg.sample_steps, self.cfg.solver)
-            samples.extend((x / self.cfg.data_scale).clamp(-1, 1).split(b))
+        with cached_autocast_weights(self.net):
+            dense_once = None
+            if (
+                getattr(self.net, "cond_proj", None) is not None
+            ):  # the features of the gray image are shared by all samples
+                if self.teacher is None:
+                    raise ValueError("this model uses model.semantic_input: set FlowColorizer.teacher (--teacher ...)")
+                dense_once = gray_features(self.teacher, l_norm)
+            samples = []
+            for first in range(0, num_samples, parallel):
+                group = range(first, min(first + parallel, num_samples))
+                noise = torch.cat(
+                    [
+                        torch.randn(
+                            (b, 2, h, w),
+                            device=l_norm.device,
+                            generator=torch.Generator(device=l_norm.device).manual_seed(seed + i),
+                        )
+                        for i in group
+                    ]
+                )
+                condition = l_norm.repeat(len(group), 1, 1, 1)
+                dense = None if dense_once is None else dense_once.repeat(len(group), 1, 1, 1)
+                x = integrate(self._velocity_fn(condition, dense), noise, self.cfg.sample_steps, self.cfg.solver)
+                samples.extend((x / self.cfg.data_scale).clamp(-1, 1).split(b))
         return torch.stack(samples)
 
     def forward(self, l_norm: torch.Tensor) -> torch.Tensor:

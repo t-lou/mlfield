@@ -145,6 +145,79 @@ def test_efficient_res_block_keeps_dropout_rng_semantics():
     assert torch.equal(y0, y1)
 
 
+def saved_feature_maps(model, x) -> float:
+    """Bytes autograd keeps for backward (parameters excluded, shared storage counted once), in input-sized maps."""
+    params = {p.data_ptr() for p in model.parameters()}
+    seen, total = set(), [0]
+
+    def pack(t):
+        key = t.untyped_storage().data_ptr()
+        if t.data_ptr() not in params and key not in seen:
+            seen.add(key)
+            total[0] += t.untyped_storage().nbytes()
+        return t
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+        model.train()(x)
+    return total[0] / (x.numel() * x.element_size())
+
+
+def test_efficient_res_block_saves_two_feature_maps_instead_of_six():
+    x = torch.randn(2, 16, 16, 16, requires_grad=True)
+    assert saved_feature_maps(ResBlock(16, 16), x) == pytest.approx(6, abs=0.01)
+    assert saved_feature_maps(EfficientResBlock(16, 16), x) == pytest.approx(2, abs=0.01)  # the inputs of both halves
+
+
+@pytest.mark.parametrize("autocast", [False, True])
+@pytest.mark.parametrize("channels_last", [False, True])
+@pytest.mark.parametrize("frozen", [False, True])  # warm starts freeze parts of a block for a while
+@pytest.mark.parametrize("input_grad", [False, True])
+@pytest.mark.parametrize("sizes", [(8, 8), (8, 16)])
+def test_efficient_res_block_gradients_equal_res_block(sizes, input_grad, frozen, channels_last, autocast):
+    torch.manual_seed(0)
+    plain, lean = ResBlock(*sizes), EfficientResBlock(*sizes)
+    randomize(plain)
+    lean.load_state_dict(plain.state_dict())
+    x = torch.randn(2, sizes[0], 10, 10)
+    if channels_last:
+        x = x.contiguous(memory_format=torch.channels_last)
+        plain, lean = plain.to(memory_format=torch.channels_last), lean.to(memory_format=torch.channels_last)
+    x.requires_grad_(input_grad)
+    results = []
+    for block in (plain, lean):
+        if frozen:
+            block.norm1.weight.requires_grad_(False)
+            block.conv1.weight.requires_grad_(False)
+            block.conv2.bias.requires_grad_(False)
+        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast):
+            y = block.train()(x)
+        trainable = [p for p in block.parameters() if p.requires_grad]
+        grads = torch.autograd.grad(
+            y.float().square().sum() + y.float().abs().sum(), [*([x] if input_grad else []), *trainable]
+        )
+        results.append((y.detach(), grads))
+    (y0, g0), (y1, g1) = results
+    torch.testing.assert_close(y1, y0, atol=0, rtol=0)  # same kernels, same inputs: the recomputation is exact
+    for a, b in zip(g0, g1):
+        torch.testing.assert_close(b, a, atol=1e-6 if not autocast else 1e-2, rtol=1e-5 if not autocast else 1e-2)
+
+
+def test_efficient_res_block_trains_like_res_block_for_several_steps():
+    torch.manual_seed(0)
+    plain, lean = ResBlock(8, 16), EfficientResBlock(8, 16)
+    randomize(plain)
+    lean.load_state_dict(plain.state_dict())
+    optimizers = [torch.optim.SGD(m.parameters(), lr=0.05) for m in (plain, lean)]
+    x = torch.randn(4, 8, 8, 8)
+    for _ in range(5):
+        for model, optimizer in zip((plain, lean), optimizers):
+            optimizer.zero_grad()
+            model.train()(x).square().mean().backward()
+            optimizer.step()
+    for a, b in zip(plain.parameters(), lean.parameters()):
+        torch.testing.assert_close(b, a, atol=1e-6, rtol=1e-5)
+
+
 @pytest.mark.parametrize("size", [(8, 8), (7, 5), (1, 1), (3, 10)])
 @pytest.mark.parametrize("bias", [True, False])
 def test_upsample_conv_equals_upsample_then_conv(size, bias):

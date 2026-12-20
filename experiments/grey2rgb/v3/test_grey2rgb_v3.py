@@ -589,3 +589,97 @@ def test_strong_recipe_file_loads_and_turns_every_measure_on():
     assert cfg.model.semantic_input and cfg.flow.prediction == "x" and cfg.flow.guidance_scale > 1
     assert cfg.loss.repa_weight > 0 and cfg.loss.colorfulness_weight > 0 and cfg.loss.kind == "color_bins"
     assert 0 < cfg.loss.repa_stop_step < cfg.train.max_steps
+
+
+# --- runtime and memory: the optimizations must not change any result ----------------------------------------
+
+
+def test_sampling_with_cached_autocast_weights_is_identical_and_restores_the_flags():
+    model = guided_colorizer(1.5)
+    model.net.requires_grad_(False)  # like the EMA copy
+    during = []
+    forward = model.net.forward
+
+    def spy(*args, **kwargs):
+        during.append(all(p.requires_grad for p in model.net.parameters()))
+        return forward(*args, **kwargs)
+
+    model.net.forward = spy
+    l_norm = torch.randn(1, 1, 32, 32)
+    with torch.inference_mode():
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            cached = model.sample(l_norm, 2, seed=4)
+        with torch.autocast("cpu", dtype=torch.bfloat16, cache_enabled=False):  # the behavior before the change
+            reference = model.sample(l_norm, 2, seed=4)
+    assert torch.equal(cached, reference) and during and all(during)
+    assert not any(p.requires_grad for p in model.net.parameters())  # restored
+    model.net.null_emb.requires_grad_(True)  # a partly trainable net keeps exactly its own flags
+    with torch.inference_mode():
+        model.sample(l_norm, 1)
+    assert [p.requires_grad for p in model.net.parameters()].count(True) == 1
+
+
+def test_evaluate_samples_scores_the_target_features_once_and_gets_the_same_numbers():
+    from components.colorization.color import split_batch
+    from components.utils.train_utils import to_float
+
+    from . import engine
+
+    class Counting(StubTeacher):
+        calls = 0
+
+        def features(self, rgb, grad=False):
+            Counting.calls += 1
+            return super().features(rgb, grad)
+
+    model = guided_colorizer(1.0)
+    rgb = torch.rand(4, 3, 32, 32)
+    loader = [(rgb * 255).to(torch.uint8)]
+    metrics, _ = engine.evaluate_samples(model, loader, torch.device("cpu"), "lab", "off", 3, teacher=Counting())
+    assert Counting.calls == 1 + 3  # target once, then one call per sample (before: 3 x (prediction + target))
+
+    # the cached features give exactly the metric of the old per-sample computation
+    from experiments.grey2rgb.v2.metrics import compute_metrics_v2
+
+    input_l, _ = split_batch(to_float(loader[0], torch.device("cpu")), "lab")
+    ab = torch.randn(4, 2, 32, 32) * 20
+    teacher = StubTeacher()
+    old = compute_metrics_v2(input_l, ab, to_float(loader[0], torch.device("cpu")), teacher)
+    new = compute_metrics_v2(
+        input_l,
+        ab,
+        to_float(loader[0], torch.device("cpu")),
+        teacher,
+        teacher.features(to_float(loader[0], torch.device("cpu"))),
+    )
+    assert all(torch.equal(old[k], new[k]) for k in old) and "sem_dist" in metrics
+
+
+def test_gray_features_run_in_float32_under_autocast():
+    from .model import gray_features
+
+    seen = []
+
+    class Spy(StubTeacher):
+        def features(self, rgb, grad=False):
+            seen.append(rgb.dtype)
+            return super().features(rgb, grad)
+
+    l_norm = torch.rand(2, 1, 16, 16) * 2 - 1
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        inside = gray_features(Spy(), l_norm)
+    assert seen == [torch.float32] and torch.equal(inside, gray_features(Spy(), l_norm))
+
+
+def test_benchmark_tool_runs_both_scenarios_with_the_stand_in_teacher(monkeypatch, capsys):
+    from . import benchmark
+
+    common = ["--preset", "tiny", "--batch-size", "4", "--image-size", "32", "--steps", "2", "--num-samples", "2",
+              "--warmup", "0", "--repeat", "1", "--amp", "off", "--teacher-size", "T",
+              "--set", *TINY_MODEL, 'semantic.teacher="dino"', "model.semantic_input=true", "loss.repa_weight=0.5"]  # fmt: skip
+    for scenario in ("train", "sample"):
+        monkeypatch.setattr(sys, "argv", ["benchmark", "--scenario", scenario, *common])
+        benchmark.main()
+        result = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert result["scenario"] == scenario and result["median_s"] > 0 and result["peak_mb"] > 0
+    assert "checksum" in result and "images_per_s" not in result

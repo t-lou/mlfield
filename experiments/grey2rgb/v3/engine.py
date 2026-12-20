@@ -90,7 +90,8 @@ def evaluate_samples(
             samples = model.sample(normalize_l(input_l), num_samples, seed=i * num_samples, parallel=parallel)
         samples_ab = samples.float() * AB_SCALE
 
-        scored = [compute_metrics_v2(input_l, ab, rgb, teacher) for ab in samples_ab]
+        target_features = teacher.features(rgb) if teacher is not None else None  # once, not once per sample
+        scored = [compute_metrics_v2(input_l, ab, rgb, teacher, target_features) for ab in samples_ab]
         metrics = {name: torch.stack([s[name] for s in scored]).mean(0) for name in scored[0]}
         metrics["delta_e_best"] = torch.stack([s["delta_e"] for s in scored]).amin(0)
         metrics["delta_e_ensemble"] = compute_metrics_v2(input_l, samples_ab.mean(0), rgb)["delta_e"]

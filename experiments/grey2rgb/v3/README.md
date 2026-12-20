@@ -187,7 +187,46 @@ Sampling dominates: `samples x (2 x steps - 1)` forward passes per image with He
 | `loss.kind=color_bins` | + logits `(B, ~300, H/4, W/4)` in training; the sampler decodes them every step (cheap next to the network) |
 | `semantic.teacher`, `loss.perceptual_weight` | + one teacher forward/backward per step; `semantic.recompute_grad=true` trades time for memory |
 
-Inference loads checkpoints memory-mapped.
+Inference loads checkpoints memory-mapped. Measured numbers and the changes behind them: next section.
+
+## Measuring and reducing runtime and memory
+
+```bash
+python -m experiments.grey2rgb.v3.benchmark --matrix --preset small --batch-size 8 --image-size 96   # table
+python -m experiments.grey2rgb.v3.benchmark --scenario train --preset small --set <overrides>       # one scenario
+```
+
+One scenario per process (own peak memory), synthetic images, no data needed. Scenarios that use the semantic
+teacher use a random ViT-S/16 at 224 px as stand-in (timing only). **Run it on the GPU you train on**: the numbers
+below are from a 2-core CPU without GPU (preset `small`, 96 px, batch 8), so they show shares and memory, not GPU
+speed.
+
+Where the time goes (CPU, fp32, plain config; the shares are what carries over):
+
+| Part | Finding |
+|---|---|
+| Training step | network forward + backward; with teacher losses one ViT pass each for the gray input, the color target and (with gradient) the prediction: with a ViT-S/224 stand-in the teacher is about 40 % of the step |
+| Validation | sampling is 92 % of it (`val_sample_batches` x `num_samples` x `2 x val_sample_steps - 1` network passes), one validation costs about 75 training steps at the defaults; the metrics only 8 % |
+| Network | evenly spread over stages (no single hot spot): decoder 38 %, encoder 28 %, refine 9 %, context 8 % |
+| Memory, training | parameters + gradients + AdamW state + EMA are 5 copies of the weights (56M parameters: 1.1 GB); activations saved for backward were 816 MB, 70 % of them at full resolution |
+
+Changes (all give identical results, see the tests):
+
+| Change | Effect (measured) | Why it is exact |
+|---|---|---|
+| `EfficientResBlock` keeps two feature maps per block instead of four (`components/cnn/efficient_blocks.py`; also used by v1/v2) | saved activations 816 to 579 MB (-29 %); peak training memory 1.81 to 1.50 GB above baseline (-17 %), 1.80 to 1.56 GB (-13 %) with teacher, REPA and perceptual loss; step time unchanged | forward is the same expression; backward recomputes only norm and SiLU (as before) and calls the convolution's backward directly; outputs equal, gradients equal (fp32 and bf16 autocast, frozen parameters, channels-last) |
+| Sampling keeps autocast's low-precision weight copies for the whole run (`cached_autocast_weights`) | about 3 % on this CPU (noise level), more for small batches; the cost is one bf16 copy of the weights while sampling | the same casts, done once: samples are bit-identical |
+| Sampler builds the doubled CFG batch (image, features, null flags) once instead of in every step | removes a host-to-device copy per step on GPU; not measurable on CPU | same tensors |
+| Validation / evaluation computes the teacher features of the target once per batch instead of once per sample | 3 of 8 teacher passes less per batch with 4 samples (about 3 % of a validation with the teacher) | same values |
+| `gray_features` convert Lab to RGB in float32 outside autocast | no speed change; fixes a rounding of the gray values under bf16 and a failure of the teacher's resize on CPU with bf16 | float32 is what the fp32 path computed already |
+
+Not changed, because it would change results or cannot be verified without a GPU: sampler steps, solver, precision,
+`torch.compile`, channels-last. Levers you can pull without touching quality, in order of effect: `--parallel`
+(samples per forward pass, better GPU use), `flow.val_sample_batches` / `flow.val_sample_steps` (validation only,
+`best.pt` uses `flow_loss`), `val_every`, `semantic.recompute_grad=true` (teacher activations are about a third of the
+saved memory with the perceptual loss), `model.activation_checkpointing`.
+
+Sampling cost per image is `num_samples x (2 x steps - 1)` network passes, doubled by `flow.guidance_scale != 1`.
 
 ## Metrics
 

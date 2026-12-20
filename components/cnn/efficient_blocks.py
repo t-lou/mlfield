@@ -12,29 +12,98 @@ from torch.utils.checkpoint import checkpoint
 from components.cnn.blocks import ResBlock
 
 
+def _autocast_state(device_type: str) -> tuple[bool, torch.dtype]:
+    return torch.is_autocast_enabled(device_type), torch.get_autocast_dtype(device_type)
+
+
+class _NormActConv(torch.autograd.Function):
+    """``conv(silu(norm(x)))`` that saves only ``x`` for the backward pass.
+
+    Plain autograd keeps the convolution input ``silu(norm(x))`` next to ``x``. Here backward recomputes the cheap
+    pointwise part (norm, SiLU) from ``x`` and calls the convolution's backward directly, so the convolution is not
+    run a second time: the result is the same as without the function, and no work is added compared to
+    checkpointing just the norm and SiLU, but one full-size feature map less stays in memory.
+    Parameters are inputs of the function, so autograd accumulates their gradients as usual. Double backward is not
+    supported (it is not used in training).
+    """
+
+    @staticmethod
+    def forward(ctx, x, norm, conv, *params):
+        ctx.norm, ctx.conv = norm, conv
+        ctx.autocast = _autocast_state(x.device.type)
+        ctx.save_for_backward(x, *params)
+        return conv(F.silu(norm(x)))
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        x, *_ = ctx.saved_tensors
+        norm, conv = ctx.norm, ctx.conv
+        enabled, dtype = ctx.autocast
+        need_x, need_nw, need_nb, need_cw, need_cb = ctx.needs_input_grad[0], *ctx.needs_input_grad[3:7]
+        with torch.enable_grad(), torch.autocast(x.device.type, dtype=dtype, enabled=enabled):
+            x_in = x.detach().requires_grad_(need_x)
+            activated = F.silu(norm(x_in))
+        # The forward convolution ran on ``activated`` cast to the output dtype (autocast): do the same here.
+        compute = grad_out.dtype
+        has_bias = conv.bias is not None
+        grad_a, grad_w, grad_b = torch.ops.aten.convolution_backward(
+            grad_out,
+            activated.detach().to(compute),
+            conv.weight.to(compute),
+            [conv.out_channels] if has_bias else None,
+            list(conv.stride),
+            list(conv.padding),
+            list(conv.dilation),
+            False,
+            [0, 0],
+            conv.groups,
+            [True, need_cw, has_bias and need_cb],
+        )
+        wanted = [t for t, need in ((x_in, need_x), (norm.weight, need_nw), (norm.bias, need_nb)) if need]
+        grad_x = grad_nw = grad_nb = None
+        if wanted:
+            found = iter(torch.autograd.grad(activated, wanted, grad_a.to(activated.dtype), allow_unused=True))
+            grad_x = next(found) if need_x else None
+            grad_nw = next(found) if need_nw else None
+            grad_nb = next(found) if need_nb else None
+        return (
+            grad_x,
+            None,
+            None,
+            grad_nw,
+            grad_nb,
+            grad_w.to(conv.weight.dtype) if need_cw else None,
+            grad_b.to(conv.bias.dtype) if has_bias and need_cb else None,
+        )
+
+
 class EfficientResBlock(ResBlock):
-    """``ResBlock`` that does not keep the GroupNorm and SiLU outputs for the backward pass.
+    """``ResBlock`` that keeps only what the backward pass cannot recompute cheaply.
 
     Autograd normally stores, per block, the input, the norm output and the SiLU output of both halves. The
     norm and SiLU outputs are cheap to recompute (pointwise plus a reduction, a few percent of the convolution
-    cost) but each is a full-size feature map. Here the pair is recomputed during backward, so only the
-    convolution inputs stay in memory: about a third fewer saved activations per block (more under autocast,
-    where the float32 norm output would otherwise be stored next to the half-precision convolution input).
-    Evaluation and ``no_grad`` runs take the plain path.
+    cost) but each is a full-size feature map. Each ``norm -> SiLU -> convolution`` half is therefore one function
+    (``_NormActConv``) that saves just its input and recomputes the rest during backward: per block two feature
+    maps stay in memory instead of four (the input of each half), more under autocast, where the float32 norm
+    output would otherwise be stored next to the half-precision convolution input. Evaluation and ``no_grad`` runs
+    take the plain path. With dropout between SiLU and the second convolution (training, ``p > 0``) that half
+    falls back to recomputing only the norm and SiLU: the dropout mask must not be redrawn.
     """
 
-    def _norm_act(self, norm, x: torch.Tensor) -> torch.Tensor:
-        if self.training and torch.is_grad_enabled():
-            return checkpoint(self._silu_of_norm, norm, x, use_reentrant=False)
-        return F.silu(norm(x))
+    def _half(self, norm, conv, x: torch.Tensor, dropout: bool = False) -> torch.Tensor:
+        if not (self.training and torch.is_grad_enabled()):
+            return conv(self.dropout(F.silu(norm(x))) if dropout else F.silu(norm(x)))
+        if dropout and self.dropout.p > 0:
+            return conv(self.dropout(checkpoint(self._silu_of_norm, norm, x, use_reentrant=False)))
+        return _NormActConv.apply(x, norm, conv, norm.weight, norm.bias, conv.weight, conv.bias)
 
     @staticmethod
     def _silu_of_norm(norm, x: torch.Tensor) -> torch.Tensor:
         return F.silu(norm(x))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.conv1(self._norm_act(self.norm1, x))
-        h = self.conv2(self.dropout(self._norm_act(self.norm2, h)))  # dropout stays outside: RNG is not replayed
+        h = self._half(self.norm1, self.conv1, x)
+        h = self._half(self.norm2, self.conv2, h, dropout=True)
         return self.skip(x) + h
 
 
