@@ -113,9 +113,8 @@ class ITracker(nn.Module):
         self, face: torch.Tensor, left_eye: torch.Tensor, right_eye: torch.Tensor, face_grid: torch.Tensor
     ) -> torch.Tensor:
         """``face`` / eyes ``(B, 3, S, S)``, ``face_grid`` ``(B, G, G)`` -> gaze ``(B, 2)``."""
-        batch = face.shape[0]
         eyes = self.eye_stream(self._prepare(torch.cat([left_eye, right_eye])))  # one pass for both eyes
-        eyes = self.eye_fc(torch.cat(eyes.split(batch), dim=1))
+        eyes = self.eye_fc(torch.cat(eyes.chunk(2), dim=1))
         face_features = self.face_fc(self.face_stream(self._prepare(face)))
         grid = self.grid_fc(face_grid.flatten(1).float())
         return self.head(torch.cat([eyes, face_features, grid], dim=1))

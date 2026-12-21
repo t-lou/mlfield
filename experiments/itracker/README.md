@@ -27,12 +27,37 @@ python -m experiments.itracker.train --resume runs/itracker1/last.pt
 
 # evaluate (mean Euclidean error in cm)
 python -m experiments.itracker.evaluate --checkpoint runs/itracker1/best.pt --gazecapture /data/GazeCapture --split test
+
+# export either architecture, then process a folder of photos on CPU
+python -m experiments.itracker.export_onnx --checkpoint runs/itracker1/best.pt --output runs/itracker1/model.onnx
+python -m experiments.itracker.visualize --onnx runs/itracker1/model.onnx --input-dir /data/photos \
+    --output-dir runs/itracker1/visualizations
 ```
 Sources can also be listed in YAML under `data.train_sources` / `data.val_sources`, e.g.
 `{name: gazecapture, root: /data/GazeCapture, split: train, eye_scale: 1.2}`. First check on a new setup:
 overfit a few samples, e.g. `--set data.max_train_samples=8 train.max_steps=300 train.lr_drop_step=200
 train.val_every=100 data.max_val_samples=64`. Validation remains on the separate validation split, so it
 need not improve when overfitting. Training and validation fail early if any configured source is empty.
+
+## ONNX and visualization
+Export requires `onnx`; visualization additionally requires `onnxruntime` and OpenCV 4 with Haar cascades
+(`opencv-python-headless>=4.12,<5` or the corresponding `opencv-python` package). OpenCV 5 does not provide
+the Haar cascade API. Run the commands from the project root using an environment with these dependencies.
+The ONNX inputs are batched RGB uint8 face and eye crops `(B, 3, S, S)` and a float32 face grid `(B, G, G)`;
+the output `gaze` is `(B, 2)` in cm. Normalization is included in the exported graph. GazeTR exports omit
+unused eye inputs and, when disabled, the grid input. Image and grid sizes are saved in ONNX metadata.
+
+The visualizer scans the input folder (not subfolders) for JPEG, PNG, BMP and WebP files. It detects the
+largest frontal face and, for iTracker, both eyes with OpenCV's Haar cascades. It writes one PNG per image
+named `<original filename>.png`, with crop boxes and a separate camera-relative coordinate plot (x right,
+y up). The plot auto-scales and is **not** a gaze arrow or a pixel position in the photo: screen dimensions
+and camera calibration are not available. Detection failures are logged and saved as annotated images;
+if every image fails, the command exits with an error.
+
+Detector boxes differ from the training datasets' annotations, so results may be inaccurate and are not
+validated on real images. Use `--face-scale`, `--eye-scale` and `--square-eyes` to adjust the detected
+crops for the checkpoint; these default to 1, 1 and false, respectively. Training-source preprocessing
+options are not applied automatically. Mirrored images, rotated faces and occlusions may not be detected.
 
 ## Paper to code
 | Paper | Here |
