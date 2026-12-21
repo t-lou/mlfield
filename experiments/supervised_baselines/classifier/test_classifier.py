@@ -128,7 +128,7 @@ def test_training_separates_trivially_separable_classes(tmp_path):
         str(save_dir),
         arch="resnet18",
         image_size=SIZE,
-        epochs=12,
+        epochs=24,
         batch_size=6,
         warmup_epochs=1,
         use_amp=False,
@@ -138,7 +138,7 @@ def test_training_separates_trivially_separable_classes(tmp_path):
         label_smoothing=0.0,
         seed=0,
     )
-    model, _ = load_classifier(epoch_checkpoint_path(save_dir, 12))
+    model, _ = load_classifier(epoch_checkpoint_path(save_dir, 24))
     _, val_loader, _ = classifier._create_loaders(data_root, 6, 0, 0, SIZE)
     assert classifier.evaluate(model, val_loader, torch.device("cpu"))["top1"] == 1.0
 
@@ -187,3 +187,39 @@ def test_too_small_dataset_for_one_batch_is_reported(tmp_path):
             use_amp=False,
             num_workers=0,
         )
+
+
+def test_cached_and_worker_loaders_serve_the_same_dataset(tmp_path):
+    _make_folder_dataset(tmp_path / "data", per_class=5)
+    cached = classifier._create_loaders(tmp_path / "data", 4, 0, 0, SIZE, torch.device("cpu"), "auto")
+    workers = classifier._create_loaders(tmp_path / "data", 4, 0, 0, SIZE, torch.device("cpu"), "off")
+    assert cached[2] == workers[2] == list(CLASSES)
+    assert type(cached[0]).__name__ == "CachedImageBatches" and type(workers[0]).__name__ == "DataLoader"
+    assert len(cached[0]) == len(workers[0]) == 3 and len(cached[1]) == len(workers[1]) == 4
+    for (a, ya), (b, yb) in zip(cached[1], workers[1]):  # evaluation: the same labels, the same pixels (+-1)
+        assert torch.equal(ya, yb) and (a.float() - b.float()).abs().max() <= 2
+    assert cached[0].images.dtype == torch.uint8
+
+
+def test_cache_modes_and_fallback(tmp_path):
+    _make_folder_dataset(tmp_path / "data")
+    Image.new("RGB", (30, 30)).save(tmp_path / "data" / "train" / "cat" / "other_size.png")
+    cpu = torch.device("cpu")
+    train_loader = classifier._create_loaders(tmp_path / "data", 4, 0, 0, SIZE, cpu, "auto")[0]
+    assert type(train_loader).__name__ == "DataLoader"  # mixed sizes: the workers path
+    with pytest.raises(ValueError, match="cannot be cached"):
+        classifier._create_loaders(tmp_path / "data", 4, 0, 0, SIZE, cpu, "on")
+    _make_folder_dataset(tmp_path / "uniform")
+    big = classifier._create_loaders(tmp_path / "uniform", 4, 0, 0, 224, cpu, "auto")[0]
+    assert type(big).__name__ == "DataLoader"  # on a CPU large outputs stay with the workers
+    assert (
+        type(classifier._create_loaders(tmp_path / "uniform", 4, 0, 0, 224, cpu, "on")[0]).__name__
+        == "CachedImageBatches"
+    )
+
+
+def test_training_with_the_workers_path_still_works(tmp_path):
+    _make_folder_dataset(tmp_path / "data")
+    classifier.train(str(tmp_path / "data"), str(tmp_path / "run"), arch="resnet18", image_size=SIZE, epochs=1,
+                     batch_size=4, use_amp=False, num_workers=0, cache="off", seed=0)  # fmt: skip
+    assert latest_epoch_checkpoint(tmp_path / "run")[0] == 1

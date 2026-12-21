@@ -13,6 +13,7 @@ Example:
     >>> logits = model(preprocess(images_uint8))
 """
 
+import functools
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -65,10 +66,17 @@ def model_num_outputs(model: nn.Module) -> int:
     return [m for m in model.modules() if isinstance(m, nn.Linear)][-1].out_features
 
 
+@functools.cache
+def _normalization(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Mean and std on the 0-255 scale, built once per device (creating them per call is a host-to-device copy)."""
+    mean = torch.tensor(IMAGENET_MEAN, device=device).view(1, 3, 1, 1) * 255
+    std = torch.tensor(IMAGENET_STD, device=device).view(1, 3, 1, 1) * 255
+    return mean, std
+
+
 def preprocess(images: torch.Tensor) -> torch.Tensor:
     """uint8 ``(B, 3, H, W)`` (or float in [0, 255]) to the ImageNet-normalized float input of the classifiers."""
-    mean = torch.tensor(IMAGENET_MEAN, device=images.device).view(1, 3, 1, 1) * 255
-    std = torch.tensor(IMAGENET_STD, device=images.device).view(1, 3, 1, 1) * 255
+    mean, std = _normalization(images.device)
     return (images.float() - mean) / std
 
 

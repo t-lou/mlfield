@@ -20,7 +20,15 @@ Run everything as modules from the repository root (see the top-level README), e
   rebuild them as teachers without extra arguments. Fresh runs refuse a `--save-dir` with epoch checkpoints; use
   `--resume` to continue.
 * `classifier` reads `train/` plus `val/` or `test/` class-folder splits; nested roots are supported, including
-  `data/cifar10` and `data/cifar-100-dataset-original`.
+  `data/cifar10` and `data/cifar-100-dataset-original`. The split search is a bounded folder-only walk (it never
+  lists class folders, so ImageNet-sized roots are fast and a CIFAR-100 class called `train` is no split), and hidden
+  entries (`.ipynb_checkpoints`, `__MACOSX`, `._*`, `.DS_Store`) are ignored instead of becoming classes or crashing PIL.
+* `classifier --cache {auto,on,off}` (default `auto`): small datasets whose images share one size (CIFAR) are decoded
+  once into a uint8 tensor (`--cache-max-mb`, default 4096) and augmented in batches on the training device (random
+  resized crop + flip, evaluation resize + center crop), instead of per-image PIL work in worker processes. On a CPU
+  `auto` does this only for `--image-size` up to 64. On 2 CPU cores with synthetic 32x32 PNGs the loader went from about
+  10k to about 100k images/s after the first epoch; GPU speed was not measured. The batched crop is an approximation of
+  torchvision's (crop clamped to the image, mild 2x2 averaging when shrinking); `--cache off` restores the exact PIL path.
 * Notes live in `yolo/notes` and `detr/notes`.
 
 Tests: `python -m pytest experiments/supervised_baselines`.

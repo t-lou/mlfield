@@ -7,6 +7,11 @@ Data layout (``torchvision.datasets.ImageFolder``): ``<data-root>/train/<class>/
 ``<data-root>/val/<class>/*.jpg`` or ``<data-root>/test/<class>/*.jpg``. Nested roots such as the Kaggle CIFAR
 datasets under ``versions/<n>/...`` are discovered automatically; both splits must have the same classes.
 
+Loading: when all images of a split have the same size and fit in ``--cache-max-mb`` (CIFAR, small crops), they are
+decoded once into one uint8 tensor, kept on the GPU if there is room, and cropped / flipped / resized in batches on
+the device (``components.dataset.cached_image_batches``): no per-epoch decoding, no worker processes. Larger or mixed
+size datasets use ``DataLoader`` workers with PIL transforms (``--cache off`` forces that).
+
 Recipe: AdamW (or SGD) with linear warm-up and cosine decay per step, no weight decay on biases / norms / tokens,
 label smoothing, optional Mixup / CutMix (``components.vit.deit_recipe``), optional weight EMA that is evaluated
 instead of the raw weights.
@@ -21,6 +26,7 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from components.dataset.cached_image_batches import CachedImageBatches, cache_uint8_images
 from components.dataset.classifier_dataset import make_classifier_datasets
 from components.utils.checkpoint_io import load_checkpoint, save_checkpoint
 from components.utils.config import parse_args_with_yaml
@@ -43,11 +49,43 @@ from experiments.supervised_baselines.training_utils import (
 from torch.utils.data import DataLoader
 from torchvision.transforms import v2
 
+_CPU_CACHE_MAX_IMAGE_SIZE = 64
 _FINITE_CHECK_INTERVAL = 50  # steps between the (synchronizing) checks for a diverged loss
 
 
-def _create_loaders(data_root, batch_size, num_workers, seed, image_size):
-    """Train / val loaders over uint8 images (normalized on the device by ``preprocess``)."""
+def _cached_loaders(train_dataset, val_dataset, batch_size, seed, image_size, device, max_mb):
+    """(train, val) ``CachedImageBatches``, or ``(None, reason)`` if the datasets do not qualify."""
+    budget = max_mb * 2**20
+    train, reason = cache_uint8_images(train_dataset.samples, budget)
+    if train is None:
+        return None, f"train split: {reason}"
+    val, reason = cache_uint8_images(val_dataset.samples, budget - train[0].numel())
+    if val is None:
+        return None, f"validation split: {reason}"
+    keep_on_device = False
+    if device.type == "cuda":  # the whole dataset on the GPU if it takes at most a quarter of the free memory
+        keep_on_device = train[0].numel() + val[0].numel() <= torch.cuda.mem_get_info(device)[0] // 4
+    common = {"batch_size": batch_size, "image_size": image_size, "device": device, "keep_on_device": keep_on_device}
+    logger.info(
+        "Cached %d + %d images (%.0f MB) as uint8 tensors on the %s",
+        len(train[1]),
+        len(val[1]),
+        (train[0].numel() + val[0].numel()) / 2**20,
+        "GPU" if keep_on_device else "host",
+    )
+    return (
+        CachedImageBatches(*train, train=True, seed=seed, **common),
+        CachedImageBatches(*val, train=False, **common),
+    ), ""
+
+
+def _create_loaders(data_root, batch_size, num_workers, seed, image_size, device=None, cache="auto", cache_max_mb=4096):
+    """Train / val loaders over uint8 images (normalized on the device by ``preprocess``) and the class names.
+
+    ``cache``: ``auto`` decodes small equal-size datasets once and augments on ``device`` (see the module docstring; on a CPU
+    only for images up to 64 px),
+    ``off`` always uses ``DataLoader`` workers, ``on`` raises if the dataset does not qualify.
+    """
     train_transform = v2.Compose(
         [
             v2.RandomResizedCrop(image_size, scale=(0.25, 1.0), antialias=True),
@@ -59,14 +97,32 @@ def _create_loaders(data_root, batch_size, num_workers, seed, image_size):
         [v2.Resize(int(image_size / 0.875), antialias=True), v2.CenterCrop(image_size), v2.PILToTensor()]
     )
     train_dataset, val_dataset = make_classifier_datasets(data_root, train_transform, val_transform)
+    device = device or torch.device("cpu")
+    # on a CPU the batched augmentation of large outputs is slower than worker processes (but the model is slower
+    # still): ``auto`` only caches there when the images are small
+    if cache == "on" or (cache == "auto" and (device.type != "cpu" or image_size <= _CPU_CACHE_MAX_IMAGE_SIZE)):
+        loaders, reason = _cached_loaders(
+            train_dataset, val_dataset, batch_size, seed, image_size, device, cache_max_mb
+        )
+        if loaders is not None:
+            return *loaders, train_dataset.classes
+        if cache == "on":
+            raise ValueError(f"--cache on, but the dataset cannot be cached: {reason}")
+        logger.info("Not caching (%s): using DataLoader workers", reason)
 
     workers = resolve_num_workers(num_workers)
     common = {"batch_size": batch_size, "pin_memory": torch.cuda.is_available()}
     if workers > 0:
-        common.update({"num_workers": workers, "prefetch_factor": 2, "persistent_workers": True})
+        common.update({"num_workers": workers, "prefetch_factor": 4})
     train_loader = DataLoader(
-        train_dataset, shuffle=True, drop_last=True, generator=torch.Generator().manual_seed(seed), **common
+        train_dataset,
+        shuffle=True,
+        drop_last=True,
+        generator=torch.Generator().manual_seed(seed),
+        persistent_workers=workers > 0,
+        **common,
     )
+    # evaluation runs once per epoch: workers started for it need not stay (and hold memory) in between
     return train_loader, DataLoader(val_dataset, shuffle=False, **common), train_dataset.classes
 
 
@@ -117,6 +173,8 @@ def train(  # noqa: C901
     num_workers: int | None = None,
     seed: int = 42,
     resume: bool = False,
+    cache: str = "auto",
+    cache_max_mb: int = 4096,
 ) -> None:
     """Train and save ``epoch_<n>.pth`` after every epoch; ``num_classes`` comes from the train folders.
 
@@ -138,7 +196,7 @@ def train(  # noqa: C901
     latest = latest_epoch_checkpoint(save_path) if resume else None
     # a resumed run must not replay the shuffling (and augmentation randomness) of the epochs it already did
     train_loader, val_loader, classes = _create_loaders(
-        data_root, batch_size, num_workers, seed + (latest[0] if latest else 0), image_size
+        data_root, batch_size, num_workers, seed + (latest[0] if latest else 0), image_size, device, cache, cache_max_mb
     )
     if len(train_loader) == 0:
         raise ValueError(f"fewer training images than one batch of {batch_size}")
@@ -267,6 +325,14 @@ def main():
     parser.add_argument("--max-steps", type=int, default=-1, help="Steps (and val batches) per epoch, -1 = all")
     parser.add_argument("--num-workers", type=int, default=None)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--cache",
+        type=str,
+        default="auto",
+        choices=["auto", "on", "off"],
+        help="Decode small equal-size datasets (CIFAR) once and augment on the device; off = DataLoader workers",
+    )
+    parser.add_argument("--cache-max-mb", type=int, default=4096, help="Pixel budget of --cache (train + val)")
     parser.add_argument("--resume", action="store_true", help="Continue from the newest epoch checkpoint in --save-dir")
 
     args = parse_args_with_yaml(parser)
@@ -293,6 +359,8 @@ def main():
         num_workers=args.num_workers,
         seed=args.seed,
         resume=args.resume,
+        cache=args.cache,
+        cache_max_mb=args.cache_max_mb,
     )
 
 
