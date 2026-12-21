@@ -247,3 +247,138 @@ def test_salvage_python_drops_cut_off_tail():
     assert lp.salvage_python("def (") == ""
 
 
+# ---------------- memory detection and model proposals ----------------
+def fake_run(stdout):
+    return lambda *a, **kw: SimpleNamespace(stdout=stdout, returncode=0)
+
+
+def test_vram_and_unified_memory_budgets():
+    assert lp.usable_vram_gb(3.6) == pytest.approx(3.24)  # small cards: 10 % margin
+    assert lp.usable_vram_gb(11.7) == pytest.approx(10.9)  # 12 GB card: fixed 0.8 GB reserve, not 1.2 GB
+    assert lp.usable_vram_gb(47.0) == pytest.approx(46.2)
+    assert [lp.metal_budget_gb(r) for r in (8, 16, 32)] == pytest.approx([5.2, 10.4, 20.8])
+    assert [lp.metal_budget_gb(r) for r in (48, 64)] == [36.0, 48.0]  # 3/4 from 48 GB on
+    assert lp.metal_budget_gb(64, wired_limit_gb=56) == 55.5  # a limit raised with iogpu.wired_limit_mb
+    assert lp.metal_budget_gb(16, wired_limit_gb=40) == 15.5  # never more than the RAM
+
+
+def test_nvidia_smi_output_is_parsed_per_gpu(monkeypatch):
+    out = "NVIDIA GeForce RTX 3060, 12288, 11800\nNVIDIA RTX A4000, 16376, 15000\n"
+    monkeypatch.setattr(lp.subprocess, "run", fake_run(out))
+    devices = lp._cuda_devices()
+    assert [d[0] for d in devices] == ["NVIDIA GeForce RTX 3060", "NVIDIA RTX A4000"]
+    assert devices[0][1:] == pytest.approx((12.0, 11800 / 1024))
+    assert lp._cuda_free_gb() == pytest.approx((11800 + 15000) / 1024)
+    monkeypatch.setattr(lp.subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError()))
+    assert lp._cuda_devices() == [] and lp._cuda_free_gb() is None
+
+
+def test_multi_gpu_budget_adds_up_and_report_lists_every_card(monkeypatch):
+    monkeypatch.setattr(lp, "_cuda_devices", lambda: [("A", 24.0, 23.0), ("B", 24.0, 22.0)])
+    monkeypatch.setattr(lp, "_cuda_free_gb", lambda: 45.0)
+    h = lp.detect_hardware()
+    assert h.backend == "cuda" and h.name == "A + B" and h.total_gb == 48.0
+    assert h.budget_gb == pytest.approx(lp.usable_vram_gb(23) + lp.usable_vram_gb(22))
+    report = lp.hardware_report(h)
+    assert "GPU A: 24.0 GB total, 23.0 GB free" in report and "GPU B" in report
+    assert lp.detect_hardware(30.0).budget_gb == 30.0 and lp.detect_hardware(30.0).gpus  # override keeps the details
+
+
+def test_apple_silicon_budget_chip_and_free_ram(monkeypatch):
+    monkeypatch.setattr(lp, "_cuda_devices", list)
+    monkeypatch.setattr(lp, "_cuda_free_gb", lambda: None)
+    monkeypatch.setattr(lp, "_is_apple_silicon", lambda: True)
+    monkeypatch.setattr(lp, "_system_ram_gb", lambda: 48.0)
+    monkeypatch.setattr(lp, "_mac_wired_limit_gb", lambda: None)
+    monkeypatch.setattr(lp, "_mac_chip", lambda: "Apple M4 Max")
+    monkeypatch.setattr(lp, "_mac_ram_available_gb", lambda: 20.0)
+    h = lp.detect_hardware()
+    assert (h.backend, h.budget_gb, h.name, h.total_gb, h.available_gb) == ("metal", 36.0, "Apple M4 Max", 48.0, 20.0)
+    assert "only 20.0 GB of RAM are free" in lp.hardware_report(h)  # less free than the budget: warn
+    monkeypatch.setattr(lp, "_mac_wired_limit_gb", lambda: 44.0)
+    assert lp.detect_hardware().budget_gb == 43.5
+
+
+def test_vm_stat_and_wired_limit_parsing(monkeypatch):
+    vm = (
+        "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:      100000.\n"
+        "Pages inactive:  50000.\nPages speculative: 10000.\nPages purgeable: 5000.\nPages wired down: 99999.\n"
+    )
+    monkeypatch.setattr(lp.subprocess, "run", fake_run(vm))
+    assert lp._mac_ram_available_gb() == pytest.approx(165000 * 16384 / 2**30)
+    monkeypatch.setattr(lp.subprocess, "run", fake_run("0\n"))
+    assert lp._mac_wired_limit_gb() is None  # 0 = macOS default
+    monkeypatch.setattr(lp.subprocess, "run", fake_run("57344\n"))
+    assert lp._mac_wired_limit_gb() == 56.0
+
+
+@pytest.mark.parametrize(
+    "backend, gb, expected_first",
+    [
+        ("cuda", lp.usable_vram_gb(11.7), "qwen2.5-coder-14b"),  # headless 12 GB card
+        ("cuda", lp.usable_vram_gb(10.2), "qwen2.5-coder-7b-q8"),  # 12 GB card with a desktop running
+        ("metal", lp.metal_budget_gb(16), "qwen2.5-coder-14b"),  # 16 GB Mac
+        ("metal", lp.metal_budget_gb(32), "qwen3-coder-30b-a3b"),
+        ("cuda", lp.usable_vram_gb(23.5), "qwen3-coder-30b-a3b"),  # 24 GB card
+        ("cuda", lp.usable_vram_gb(47.0), "qwen3-coder-30b-a3b-q8"),  # 48 GB card
+        ("metal", lp.metal_budget_gb(48), "qwen3-coder-30b-a3b-q8"),  # 48 GB Mac: 36 GB for the GPU
+        ("metal", lp.metal_budget_gb(64), "qwen3-coder-30b-a3b-q8"),
+    ],
+)
+def test_memory_tiers_get_their_model(backend, gb, expected_first):
+    assert lp.select_models(hw(backend, gb))[0].key == expected_first
+
+
+def test_the_32b_dense_model_is_the_fallback_of_the_moe_on_big_machines():
+    keys = [m.key for m in lp.select_models(hw("cuda", 46.2))]
+    assert keys[:4] == ["qwen3-coder-30b-a3b-q8", "qwen2.5-coder-32b-q6", "qwen3-coder-30b-a3b", "qwen2.5-coder-32b"]
+
+
+def test_context_length_changes_what_fits():
+    spec = next(m for m in lp.MODEL_CATALOG if m.key == "qwen2.5-coder-14b")
+    assert spec.needs_at(4096) == spec.needs_gb and spec.needs_at(8192) == pytest.approx(spec.needs_gb + spec.kv_gb_4k)
+    assert spec.needs_at(2048) < spec.needs_gb
+    budget = lp.usable_vram_gb(11.7)  # 10.9 GB
+    assert lp.select_models(hw("cuda", budget), 4096)[0].key == "qwen2.5-coder-14b"
+    assert lp.select_models(hw("cuda", budget), 8192)[0].key == "qwen2.5-coder-7b-q8"  # 11.1 GB no longer fit
+    assert lp.max_context(spec, budget) == 4096 and lp.max_context(spec, 5) == 0
+    phi = next(m for m in lp.MODEL_CATALOG if m.key == "phi-3-mini")
+    assert lp.max_context(phi, 100) == 4096  # trained for 4k only
+
+
+def test_proposals_and_report_for_a_12_gb_card():
+    h = hw("cuda", lp.usable_vram_gb(11.7))
+    proposals = lp.propose_models(h)
+    assert [p.status for p in proposals].count("recommended") == 1
+    best = next(p for p in proposals if p.status == "recommended")
+    assert best.spec.key == "qwen2.5-coder-14b" and best.headroom_gb == pytest.approx(10.9 - 10.3)
+    assert all(p.status == "too big" for p in proposals if p.needs_gb > 10.9)
+    report = lp.hardware_report(h)
+    assert "qwen2.5-coder-14b" in report and "<- recommended" in report
+    assert "Next step up: qwen3-coder-30b-a3b needs 9.1 GB more" in report  # 20.0 - 10.9
+
+
+def test_catalog_numbers_are_consistent():
+    keys = [m.key for m in lp.MODEL_CATALOG]
+    assert len(keys) == len(set(keys))
+    for m in lp.MODEL_CATALOG:
+        overhead = m.needs_gb - m.file_gb - m.kv_gb_4k
+        assert 0.2 <= overhead <= 1.6, (m.key, overhead)  # compute buffers and runtime, not a typo
+        assert len({repo for repo, _ in m.sources}) == len(m.sources) >= 2
+
+
+def test_download_is_refused_up_front_without_disk_space(env, monkeypatch):
+    spec = next(m for m in lp.MODEL_CATALOG if m.key == "qwen3-coder-30b-a3b-q8")
+    monkeypatch.setattr(lp, "_hf_download", lambda *a: pytest.fail("must not start a 30 GB download"))
+    monkeypatch.setattr(lp.shutil, "disk_usage", lambda path: SimpleNamespace(free=10 * 2**30))
+    with pytest.raises(RuntimeError, match="needs about 32 GB of disk, 10 GB are free"):
+        lp.LlamaCppBackend._download(spec)
+
+
+def test_agent_hardware_flag_prints_the_report(monkeypatch, capsys):
+    import agent
+
+    monkeypatch.setattr(agent, "detect_hardware", lambda: hw("metal", 5.2))
+    assert agent.main(["--hardware", "--n-ctx", "8192"]) == 0
+    out = capsys.readouterr().out
+    assert "Backend: metal" in out and "context 8192 tokens" in out and "<- recommended" in out

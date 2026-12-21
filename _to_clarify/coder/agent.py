@@ -33,8 +33,10 @@ from llm_programmer import (
     LlamaCppBackend,
     ModelConfig,
     defined_names,
+    detect_hardware,
     extract_code,
     find_test_issues,
+    hardware_report,
     imported_names,
     salvage_python,
 )
@@ -381,7 +383,8 @@ class Coder:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate a module and tests for a requirements file")
-    parser.add_argument("--req", type=Path, required=True)
+    parser.add_argument("--req", type=Path, help="requirements file (not needed with --hardware)")
+    parser.add_argument("--hardware", action="store_true", help="show the detected memory and the models that fit")
     parser.add_argument("--workspace", type=Path, default=Path("coder_ws"))
     parser.add_argument("--model", default="auto", help="'auto', a catalog key or a .gguf path")
     parser.add_argument("--candidates", type=int, default=CoderConfig.n_candidates)
@@ -389,6 +392,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-seconds", type=float, default=CoderConfig.max_seconds)
     parser.add_argument("--n-ctx", type=int, default=ModelConfig.n_ctx)
     args = parser.parse_args(argv)
+    if args.hardware:
+        print(hardware_report(detect_hardware(), args.n_ctx))
+        return 0
+    if args.req is None:
+        parser.error("--req is required")
     backend = LlamaCppBackend(ModelConfig(model_name=args.model, n_ctx=args.n_ctx))
     config = CoderConfig(n_candidates=args.candidates, max_rounds=args.rounds, max_seconds=args.max_seconds)
     result = Coder(args.workspace, backend, config).solve(args.req.read_text())
