@@ -286,6 +286,34 @@ Both ONNX exports accept `features`, `grid_coord`, and `batch`; the encoder retu
 Exports use a fixed point count and serialization grid; re-export if geometry, channels, or
 model configuration change. PTv3 uses an ONNX-compatible neighborhood fallback during export.
 
+### Point-JEPA and SSL comparison
+
+Train the patch-based [Point-JEPA](https://arxiv.org/abs/2404.16432) alongside Sonata:
+
+```bash
+python -m experiments.ssl.point_jepa --config experiments/ssl/default_point_jepa.yml
+python -m experiments.ssl.compare_ssl \
+    --sonata-checkpoint checkpoints/sonata/step_0005000.pt \
+    --point-jepa-checkpoint checkpoints/point_jepa/step_0005000.pt \
+    --sonata-config experiments/ssl/sonata_config.yml \
+    --data-dir /path/to/held-out-clouds --output ssl_comparison.json
+```
+
+Point-JEPA reads data paths, fields, ROI and voxelization from the Sonata YAML specified in its
+config. It uses XYZ only and subsamples each voxelized scene to 1024 points by default. This is
+an application of the object-centric paper architecture to scenes, not a reproduction of its
+ShapeNet results or an implementation compatible with the official checkpoints. Its patch
+encoder and positional embeddings are shared; the target transformer is an EMA of the context
+transformer. Optimizer settings and scene preprocessing differ from the paper.
+
+The comparison computes the same geometry targets and held-out-by-cloud ridge probes on the
+same sampled input voxels. Sonata uses upcast teacher features; Point-JEPA uses context features
+assigned from the nearest patch center. Models have different feature dimensions and spatial
+resolutions, so probe scores are diagnostic rather than a controlled downstream benchmark.
+The report does not include a random-initialization baseline. Use held-out clouds, the matching
+Sonata training config, and multiple checkpoints/seeds. Resume Point-JEPA training by setting
+`train.resume` to a saved `step_*.pt` file.
+
 ### Visualizing Sonata Features
 
 Use the visualizer beside the Sonata training script to color a PCD/PLY cloud by its PTv3
