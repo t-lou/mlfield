@@ -1,16 +1,32 @@
 # Image DINO Experiment
 
+DINOv1 on the shared ViT encoder (`components/vit`): trainer, official-model comparison, attention-entropy analysis
+and visualization. Run as modules from the repository root.
+
+| Entry point | Purpose |
+| --- | --- |
+| `dino` | training (`--path-config`, default `experiments/image_dino/dino_config.yaml`; written with defaults if missing) |
+| `compare_with_official` | compare a checkpoint with official DINOv1 (see below) |
+| `compare_epoch_resolution`, `attention_entropy` | analysis of checkpoints across epochs / resolutions and of attention entropy |
+| `try_encoder`, `try_load`, `try_transforms` | small interactive checks |
+
+After training the teacher backbone is exported to `image_dino_teacher_backbone.onnx` in the checkpoint directory
+(needs `onnx`; NCHW input at the configured resolution, dynamic batch size). Notes: `notes/`, results: `reports/`.
+Tests: `python -m pytest experiments/image_dino`.
+
 ## 🧠 Introduction
-This experiment implements **DINOv1 (self‑distillation with no labels)** from scratch to explore how self‑supervised vision transformers learn visual features.  
+This experiment implements **DINOv1 (self‑distillation with no labels)** from scratch to explore how self‑supervised vision transformers learn visual features.
 The goal is to understand the internal mechanisms of **feature emergence** and **representation learning** through self‑distillation, and to evaluate how different datasets influence the learned embeddings.
 
 The visualization examples illustrate how the model interprets diverse scenes — from structured environments to natural and human‑made objects — and how feature maps evolve during training.
 
+| Dataset | License | Use | Source |
+| --- | --- | --- | --- |
 | **Open Images Dataset** | Apache 2.0 | Used for visualization examples (e.g., parking lot, lanterns, food, soldier) | Open Images [(storage.googleapis.com in Bing)](https://www.bing.com/search?q="https%3A%2F%2Fstorage.googleapis.com%2Fopenimages%2Fweb%2Findex.html") |
 | **Kaggle COCO Variant** | CC BY‑SA 4.0 | Used for additional training and evaluation | [Kaggle COCO](https://creativecommons.org/licenses/by-sa/4.0/) |
 | **ImageNet‑256 (Kaggle)** | CC0 1.0 | Used for main training and feature extraction | ImageNet‑256 [(kaggle.com in Bing)](https://www.bing.com/search?q="https%3A%2F%2Fwww.kaggle.com%2Fdatasets%2Fdimensi0n%2Fimagenet-256") |
 
-No dataset files are included in this repository.  
+No dataset files are included in this repository.
 Users must download datasets from their official sources and comply with their respective licenses.
 
 ---
@@ -29,7 +45,7 @@ No copyrighted is used or redistributed.
 From the project root:
 
 ```bash
-python -m experiments.image_dino.compare_official \
+python -m experiments.image_dino.compare_with_official \
   --path-config path/to/training_config.yaml \
   --checkpoint path/to/epoch_099.pth \
   --images path/to/image.jpg \
@@ -78,7 +94,7 @@ uses fixed sinusoidal embeddings; training data and optimization also differ.
 For a label-based usefulness check, supply class-organized images:
 
 ```bash
-python -m experiments.image_dino.compare_official \
+python -m experiments.image_dino.compare_with_official \
   --path-config training.yaml --checkpoint epoch_099.pth \
   --images evaluation_images --class-root evaluation_images --knn 1 \
   --features cls_features.npz --output comparison.json
@@ -100,7 +116,7 @@ backbone weights. Use only a trusted repository; `--official-repo
 facebookresearch/dino:<commit>` can pin the source revision. For offline use:
 
 ```bash
-python -m experiments.image_dino.compare_official \
+python -m experiments.image_dino.compare_with_official \
   --path-config training.yaml --checkpoint epoch_099.pth --images evaluation_images \
   --official-repo /path/to/official/dino --official-weights /path/to/backbone.pth
 ```

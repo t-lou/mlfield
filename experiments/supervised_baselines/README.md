@@ -13,7 +13,7 @@ Run everything as modules from the repository root (see the top-level README), e
 
 * Detectors report COCO-style AP / AP50 with `yolo.average_precision`, so `yolo`, `fast_rcnn` and the
   `efficient_teacher` YOLO runs compare with each other (not official COCO crowd/area evaluation).
-  DETR uses its own COCO evaluator, see the top-level README.
+  DETR uses its own COCO evaluator, see [`detr/README.md`](detr/README.md).
 * `fast_rcnn` is Faster R-CNN: a Fast R-CNN box head on proposals of a learned RPN. Fast R-CNN proper needs
   externally computed proposals (Selective Search), which this repository does not have.
 * `fast_rcnn` and `classifier` save `epoch_<n>.pth` with the model config, so `load_fast_rcnn` / `load_classifier` can
@@ -45,6 +45,26 @@ Run everything as modules from the repository root (see the top-level README), e
   with a 2 px CNN stem against a 4 px DeiT patch only about 0.2x. Pick the metric you want to control, and look at the table
   first: `python -m experiments.supervised_baselines.classifier.capacity --reference deit_small --image-size 32
   --num-classes 10 --reference-patch-size 4 --patch-size 2`. The total stride of a `convnet_*` is `8 * patch-size`.
-* Notes live in `yolo/notes` and `detr/notes`.
+* Per-model details: [`yolo/`](yolo/README.md), [`detr/`](detr/README.md). Notes live in `yolo/notes` and `detr/notes`.
+
+## Quick use
+
+`fast_rcnn` is the RPN-based successor of Fast R-CNN (Fast R-CNN proper needs external proposals). Both new trainers
+save `epoch_<n>.pth`, refuse to continue in a used `--save-dir` unless `--resume` is given, and reload as teachers:
+
+```bash
+python -m experiments.supervised_baselines.fast_rcnn.fast_rcnn --data-root data/kaggle/coco/coco2017 --augment
+python -m experiments.supervised_baselines.classifier.classifier --data-root data/imagenet --arch resnet50
+```
+
+```python
+from experiments.supervised_baselines.fast_rcnn.fast_rcnn_model import load_fast_rcnn, predict
+from experiments.supervised_baselines.classifier.classifier_model import load_classifier, preprocess
+
+detector, _ = load_fast_rcnn("frcnn_runs/a/epoch_12.pth", "cuda")
+pseudo_labels = predict(detector, images_in_0_1, score_threshold=0.7)  # [(boxes XYXY, scores, 0-based labels)]
+classifier, _ = load_classifier("classifier_checkpoints/epoch_100.pth", "cuda")  # EMA weights if the run kept them
+logits = classifier(preprocess(images_uint8))
+```
 
 Tests: `python -m pytest experiments/supervised_baselines`.

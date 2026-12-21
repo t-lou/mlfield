@@ -1,6 +1,6 @@
 """Compare an in-house DINO checkpoint with the official DINOv1 ViT features.
 
-Run from the project root; see readme.md for interpretation and examples.
+Run from the project root; see README.md for interpretation and examples.
 """
 
 from __future__ import annotations
