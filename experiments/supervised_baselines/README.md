@@ -29,6 +29,22 @@ Run everything as modules from the repository root (see the top-level README), e
   `auto` does this only for `--image-size` up to 64. On 2 CPU cores with synthetic 32x32 PNGs the loader went from about
   10k to about 100k images/s after the first epoch; GPU speed was not measured. The batched crop is an approximation of
   torchvision's (crop clamped to the image, mild 2x2 averaging when shrinking); `--cache off` restores the exact PIL path.
+* `fast_rcnn --backbone-checkpoint <classifier epoch_n.pth>` starts the ResNet body from a `classifier` run (EMA weights
+  if the run kept them; the architecture must match `--backbone`). BatchNorm is frozen then, as with
+  `--pretrained-backbone`; the FPN and heads start random. Rebuilding the detector from its own checkpoint does not need
+  the classifier file. A backbone trained at 32 px (CIFAR) transfers poorly to 640 px detection; train it at a larger
+  `--image-size` if it is meant for detection.
+* The classifier builds torchvision ViT / MaxViT for the configured `--image-size` and returns plain logits for
+  Inception / GoogLeNet (no auxiliary heads); resuming with `--ema-decay` newly enabled starts the average from the
+  resumed weights.
+* Transformer versus CNN at equal capacity: `--arch deit_tiny|small|base` (attention) and `--arch convnet_tiny|small|base`
+  (ConvNeXt with `--width-mult` and a `--patch-size` stem) share the recipe, drop path 0.1 and optimizer groups.
+  `--match-capacity-of deit_small [--match-metric params|flops] [--reference-patch-size N]` solves the CNN width for the
+  chosen metric and logs the achieved ratios; the width is stored in the checkpoint config. Parameters and FLOPs cannot
+  both match: at 224 px a CNN with the parameters of DeiT-S/B has about 0.8x its FLOPs (0.73x for DeiT-Ti), and at 32 px
+  with a 2 px CNN stem against a 4 px DeiT patch only about 0.2x. Pick the metric you want to control, and look at the table
+  first: `python -m experiments.supervised_baselines.classifier.capacity --reference deit_small --image-size 32
+  --num-classes 10 --reference-patch-size 4 --patch-size 2`. The total stride of a `convnet_*` is `8 * patch-size`.
 * Notes live in `yolo/notes` and `detr/notes`.
 
 Tests: `python -m pytest experiments/supervised_baselines`.

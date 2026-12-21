@@ -36,6 +36,7 @@ from components.utils.run import setup_run
 from components.utils.train_utils import build_amp, seed_everything, warmup_cosine
 from components.vit.deit import deit_param_groups, soft_target_cross_entropy
 from components.vit.deit_recipe import MixupCutmix, ModelEMA
+from experiments.supervised_baselines.classifier.capacity import capacity_ratio, match_capacity, measure_capacity
 from experiments.supervised_baselines.classifier.classifier_model import (
     ClassifierConfig,
     build_classifier,
@@ -175,11 +176,21 @@ def train(  # noqa: C901
     resume: bool = False,
     cache: str = "auto",
     cache_max_mb: int = 4096,
+    patch_size: int = 0,
+    width_mult: float = 1.0,
+    match_capacity_of: str = "",
+    match_metric: str = "params",
+    reference_patch_size: int = 0,
 ) -> None:
     """Train and save ``epoch_<n>.pth`` after every epoch; ``num_classes`` comes from the train folders.
 
     ``learning_rate`` / ``weight_decay`` default per optimizer, with the learning rate scaled linearly with the batch
     size: AdamW 1e-3 per 1024 images and 0.05 (the DeiT recipe), SGD 0.1 per 256 images and 5e-5.
+
+    Transformer versus CNN: ``arch`` ``deit_*`` or ``convnet_*``, both with the stem / patch size ``patch_size``.
+    ``match_capacity_of="deit_small"`` (with a ``convnet_*`` arch) sizes the CNN to the parameters (or, with
+    ``match_metric="flops"``, the forward FLOPs) of that model, built with ``reference_patch_size``; ``width_mult``
+    sets the width by hand instead.
     """
     save_path = Path(save_dir)
     save_path.mkdir(parents=True, exist_ok=True)
@@ -200,14 +211,33 @@ def train(  # noqa: C901
     )
     if len(train_loader) == 0:
         raise ValueError(f"fewer training images than one batch of {batch_size}")
-    cfg = ClassifierConfig(arch=arch, num_classes=len(classes), pretrained=pretrained, image_size=image_size)
+    cfg = ClassifierConfig(
+        arch=arch,
+        num_classes=len(classes),
+        pretrained=pretrained,
+        image_size=image_size,
+        patch_size=patch_size,
+        width_mult=width_mult,
+    )
+    if match_capacity_of:
+        reference = ClassifierConfig(
+            arch=match_capacity_of, num_classes=len(classes), image_size=image_size, patch_size=reference_patch_size
+        )
+        cfg = match_capacity(cfg, reference, match_metric)
+        ratio = capacity_ratio(cfg, reference)
+        logger.info(
+            "%s sized to %s: width_mult %.4f, %.3fx parameters, %.3fx FLOPs",
+            arch, match_capacity_of, cfg.width_mult, ratio["params"], ratio["flops"],
+        )  # fmt: skip
     model = build_classifier(cfg).to(device)
     if device.type == "cuda":  # faster convolutions under AMP; a no-op for the 4D handling of ViTs
         model = model.to(memory_format=torch.channels_last)
     optimizer = _build_optimizer(model, optimizer_name, learning_rate, weight_decay)
-    ema = ModelEMA(model, decay=ema_decay) if ema_decay > 0 else None
+    ema = None  # created after a resume loaded the weights: the average starts from them, not from the random init
     mixer = MixupCutmix(cfg.num_classes, label_smoothing=label_smoothing) if mixup_cutmix else None
     amp_context, scaler = build_amp(device, use_amp, amp_dtype)
+    capacity = measure_capacity(cfg)
+    logger.info("%s: %.2fM parameters, %.3f GFLOPs per image", cfg.arch, capacity.params / 1e6, capacity.flops / 1e9)
 
     steps_per_epoch = len(train_loader) if max_steps < 0 else min(max_steps, len(train_loader))
     total_steps = epochs * steps_per_epoch
@@ -215,13 +245,15 @@ def train(  # noqa: C901
     if latest is not None:
         start_epoch, path = latest
         state = load_checkpoint(path)
-        if state["config"] != asdict(cfg):
+        if asdict(ClassifierConfig(**state["config"])) != asdict(cfg):  # older checkpoints lack the newer fields
             raise ValueError(f"{path} was trained with a different model config: {state['config']}")
         model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
-        if ema is not None and "ema" in state:
-            ema.load_state_dict(state["ema"])
         logger.info("Resumed from %s (epoch %d)", path, start_epoch)
+    if ema_decay > 0:
+        ema = ModelEMA(model, decay=ema_decay)
+        if latest is not None and "ema" in state:
+            ema.load_state_dict(state["ema"])
 
     for epoch in range(start_epoch, epochs):
         model.train()
@@ -302,7 +334,26 @@ def main():
         help="Dataset root containing train/ and val/ or test/ class folders (may be nested)",
     )
     parser.add_argument("--save-dir", type=str, default="classifier_checkpoints")
-    parser.add_argument("--arch", type=str, default="resnet50", help="torchvision model name or deit_tiny/small/base")
+    parser.add_argument(
+        "--arch",
+        type=str,
+        default="resnet50",
+        help="torchvision model name, transformer deit_tiny/small/base or CNN convnet_tiny/small/base",
+    )
+    parser.add_argument(
+        "--patch-size", type=int, default=0, help="stem / patch size of deit_* and convnet_* (0 = default)"
+    )
+    parser.add_argument("--width-mult", type=float, default=1.0, help="channel multiplier of convnet_*")
+    parser.add_argument(
+        "--match-capacity-of",
+        type=str,
+        default="",
+        help="size a convnet_* arch like this model (e.g. deit_small), see capacity.py",
+    )
+    parser.add_argument("--match-metric", type=str, default="params", choices=["params", "flops"])
+    parser.add_argument(
+        "--reference-patch-size", type=int, default=0, help="patch size of the --match-capacity-of model (0 = default)"
+    )
     parser.add_argument("--pretrained", action="store_true", help="torchvision ImageNet weights (not for DeiT)")
     parser.add_argument("--image-size", type=int, default=224)
     parser.add_argument("--epochs", type=int, default=100)
@@ -343,6 +394,11 @@ def main():
         arch=args.arch,
         pretrained=args.pretrained,
         image_size=args.image_size,
+        patch_size=args.patch_size,
+        width_mult=args.width_mult,
+        match_capacity_of=args.match_capacity_of,
+        match_metric=args.match_metric,
+        reference_patch_size=args.reference_patch_size,
         epochs=args.epochs,
         batch_size=args.batch_size,
         optimizer_name=args.optimizer,

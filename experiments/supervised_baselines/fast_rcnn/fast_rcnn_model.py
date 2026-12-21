@@ -26,6 +26,7 @@ import torch.nn as nn
 import torchvision
 from components.dataset.coco_like_detection_dataset import IMAGENET_MEAN, IMAGENET_STD
 from components.utils.checkpoint_io import load_checkpoint
+from components.utils.logger import logger
 from torchvision.models.detection import FasterRCNN
 from torchvision.models.detection.backbone_utils import resnet_fpn_backbone
 from torchvision.ops import misc as misc_nn_ops
@@ -38,6 +39,7 @@ class FastRCNNConfig:
     num_classes: int = 80  # foreground classes; the background class is added by the model
     backbone: str = "resnet50"  # one of RESNET_BACKBONES
     pretrained_backbone: bool = False  # ImageNet weights for the backbone (downloaded by torchvision)
+    backbone_checkpoint: str = ""  # a ``classifier.py`` checkpoint (same ResNet) to start the backbone from
     trainable_layers: int = 5  # ResNet stages to train, counted from the last (5 = all, 0 = none)
     image_size: int = 640  # square input; the model's internal resize is fixed to this size
     box_score_thresh: float = 0.05  # detections below this score are dropped inside the model
@@ -47,25 +49,54 @@ class FastRCNNConfig:
     def __post_init__(self):
         if self.backbone not in RESNET_BACKBONES:
             raise ValueError(f"backbone must be one of {RESNET_BACKBONES}, got {self.backbone!r}")
+        if self.pretrained_backbone and self.backbone_checkpoint:
+            raise ValueError("use either pretrained_backbone or backbone_checkpoint, not both")
         if not 0 <= self.trainable_layers <= 5:
             raise ValueError("trainable_layers must be in [0, 5]")
+
+
+def load_backbone_from_classifier(backbone: nn.Module, path: str | Path, arch: str) -> None:
+    """Copy the ResNet weights of a ``classifier.py`` checkpoint (EMA weights if it has them) into a FPN backbone.
+
+    Only the ResNet body is taken (``conv1`` ... ``layer4``); the classification head is dropped and the FPN stays
+    randomly initialized. Raises if the checkpoint is a different architecture or lacks body weights.
+    """
+    from experiments.supervised_baselines.classifier.classifier_model import load_classifier
+
+    classifier, classifier_cfg = load_classifier(path)
+    if classifier_cfg.arch != arch:
+        raise ValueError(f"{path} holds a {classifier_cfg.arch}, but the detector backbone is a {arch}")
+    body = {k: v for k, v in classifier.state_dict().items() if not k.startswith("fc.")}
+    missing, unexpected = backbone.body.load_state_dict(body, strict=False)
+    if missing or unexpected:  # frozen layers of the body are not in the classifier's head, so this must be empty
+        raise ValueError(f"classifier weights do not fit the backbone: missing {missing}, unexpected {unexpected}")
+    if classifier_cfg.image_size < 112:
+        logger.warning(
+            "backbone %s was trained on %d px images; detection at larger scales usually needs a larger one",
+            path,
+            classifier_cfg.image_size,
+        )
 
 
 def build_fast_rcnn(cfg: FastRCNNConfig, load_pretrained: bool = True) -> FasterRCNN:
     """ResNet-FPN Faster R-CNN; BatchNorm is frozen with ``pretrained_backbone`` and trained from scratch otherwise.
 
-    ``load_pretrained=False`` builds the same architecture without downloading the ImageNet weights (the weights come
-    from a checkpoint instead).
+    ``load_pretrained=False`` builds the same architecture without downloading the ImageNet weights or reading the
+    ``backbone_checkpoint`` (the weights come from a detector checkpoint instead). Either source of backbone weights
+    freezes BatchNorm: its statistics are not re-estimated from detection batches of a few large images.
     """
     weights = None
+    frozen_norm = cfg.pretrained_backbone or bool(cfg.backbone_checkpoint)
     if cfg.pretrained_backbone and load_pretrained:
         weights = torchvision.models.get_weight(f"ResNet{cfg.backbone.removeprefix('resnet')}_Weights.IMAGENET1K_V1")
     backbone = resnet_fpn_backbone(
         backbone_name=cfg.backbone,
         weights=weights,
-        norm_layer=misc_nn_ops.FrozenBatchNorm2d if cfg.pretrained_backbone else nn.BatchNorm2d,
+        norm_layer=misc_nn_ops.FrozenBatchNorm2d if frozen_norm else nn.BatchNorm2d,
         trainable_layers=cfg.trainable_layers,
     )
+    if cfg.backbone_checkpoint and load_pretrained:
+        load_backbone_from_classifier(backbone, cfg.backbone_checkpoint, cfg.backbone)
     return FasterRCNN(
         backbone,
         num_classes=cfg.num_classes + 1,

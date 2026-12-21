@@ -223,3 +223,31 @@ def test_training_with_the_workers_path_still_works(tmp_path):
     classifier.train(str(tmp_path / "data"), str(tmp_path / "run"), arch="resnet18", image_size=SIZE, epochs=1,
                      batch_size=4, use_amp=False, num_workers=0, cache="off", seed=0)  # fmt: skip
     assert latest_epoch_checkpoint(tmp_path / "run")[0] == 1
+
+
+def test_networks_tied_to_an_input_size_or_returning_auxiliary_outputs():
+    vit = build_classifier(ClassifierConfig(arch="vit_b_16", num_classes=5, image_size=32))
+    assert vit(torch.randn(1, 3, 32, 32)).shape == (1, 5)  # torchvision's ViT is built for the configured size
+    with pytest.raises(ValueError, match="224"):
+        ClassifierConfig(arch="vit_b_16", pretrained=True, image_size=64)
+    for arch, size in (("googlenet", 64), ("inception_v3", 299)):
+        model = build_classifier(ClassifierConfig(arch=arch, num_classes=4, image_size=size)).train()
+        out = model(torch.randn(2, 3, size, size))
+        assert isinstance(out, torch.Tensor) and out.shape == (2, 4)  # no (logits, aux) tuple in train mode
+
+
+def test_resume_with_ema_enabled_later_averages_from_the_trained_weights(tmp_path, monkeypatch):
+    _make_folder_dataset(tmp_path / "data")
+    kwargs = dict(arch="resnet18", image_size=SIZE, batch_size=4, warmup_epochs=0, use_amp=False, num_workers=0, seed=0)
+    classifier.train(str(tmp_path / "data"), str(tmp_path / "run"), epochs=1, **kwargs)
+    trained, _ = load_classifier(epoch_checkpoint_path(tmp_path / "run", 1))
+    starts = []
+
+    class RecordingEMA(classifier.ModelEMA):
+        def __init__(self, model, decay):
+            super().__init__(model, decay)
+            starts.append(model.conv1.weight.detach().clone())
+
+    monkeypatch.setattr(classifier, "ModelEMA", RecordingEMA)
+    classifier.train(str(tmp_path / "data"), str(tmp_path / "run"), epochs=2, resume=True, ema_decay=0.5, **kwargs)
+    assert len(starts) == 1 and torch.equal(starts[0], trained.conv1.weight)  # not the random initialization

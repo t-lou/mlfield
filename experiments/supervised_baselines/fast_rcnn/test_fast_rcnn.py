@@ -237,3 +237,58 @@ def test_training_with_augmentation_and_resume_uses_a_new_shuffle(tmp_path):
     first_run, _ = fast_rcnn._create_detection_loaders(str(data_root), 2, 0, 0, 64)
     resumed, _ = fast_rcnn._create_detection_loaders(str(data_root), 2, 0, 1, 64)
     assert [ids for _, _, ids in first_run] != [ids for _, _, ids in resumed]
+
+
+def _classifier_checkpoint(path, arch="resnet18", with_ema=True):
+    from components.utils.checkpoint_io import save_checkpoint
+    from experiments.supervised_baselines.classifier.classifier_model import ClassifierConfig
+    from experiments.supervised_baselines.classifier.classifier_model import build_classifier as build_classifier_model
+
+    cfg = ClassifierConfig(arch=arch, num_classes=5, image_size=224)
+    model, ema = build_classifier_model(cfg), build_classifier_model(cfg)
+    extra = {"ema": {"module": ema.state_dict(), "updates": 1}} if with_ema else {}
+    save_checkpoint(path, asdict(cfg), model=model.state_dict(), **extra)
+    return model, ema
+
+
+def test_backbone_starts_from_a_classifier_checkpoint(tmp_path):
+    raw, ema = _classifier_checkpoint(tmp_path / "cls.pth")
+    cfg = _tiny_config(backbone_checkpoint=str(tmp_path / "cls.pth"), trainable_layers=3)
+    model = build_fast_rcnn(cfg)
+    body = model.backbone.body.state_dict()
+    for key, value in ema.state_dict().items():  # the EMA weights, as load_classifier uses them
+        if not key.startswith("fc.") and "num_batches_tracked" not in key:
+            assert torch.equal(body[key], value), key
+    assert not torch.equal(body["conv1.weight"], raw.state_dict()["conv1.weight"])
+    assert type(model.backbone.body.layer2[0].bn1).__name__ == "FrozenBatchNorm2d"  # statistics are not re-estimated
+    # a detector checkpoint carries the weights: rebuilding for it does not read the classifier file any more
+    (tmp_path / "cls.pth").unlink()
+    assert build_fast_rcnn(cfg, load_pretrained=False).backbone.body.conv1.weight.shape[0] == 64
+
+
+def test_backbone_checkpoint_must_match_the_detector(tmp_path):
+    _classifier_checkpoint(tmp_path / "r34.pth", arch="resnet34")
+    with pytest.raises(ValueError, match="resnet34"):
+        build_fast_rcnn(_tiny_config(backbone_checkpoint=str(tmp_path / "r34.pth")))
+    with pytest.raises(ValueError, match="either"):
+        _tiny_config(pretrained_backbone=True, backbone_checkpoint="x.pth")
+
+
+def test_training_from_a_classifier_backbone_keeps_the_frozen_statistics_and_loads_without_it(tmp_path):
+    _classifier_checkpoint(tmp_path / "cls.pth")
+    _make_coco(tmp_path / "coco")
+    cfg = _tiny_config(backbone_checkpoint=str(tmp_path / "cls.pth"), trainable_layers=3)
+    start = build_fast_rcnn(cfg).backbone.body.state_dict()
+    fast_rcnn.train(
+        str(tmp_path / "coco"), str(tmp_path / "run"), cfg, epochs=1, batch_size=2, warmup_iters=1, use_amp=False,
+        num_workers=0, eval_ap_interval=0, seed=0,
+    )  # fmt: skip
+    (tmp_path / "cls.pth").unlink()
+    model, loaded = load_fast_rcnn(epoch_checkpoint_path(tmp_path / "run", 1))  # needs only the detector checkpoint
+    trained = model.backbone.body.state_dict()
+    assert loaded.backbone_checkpoint == cfg.backbone_checkpoint
+    assert torch.equal(trained["layer1.0.bn1.running_mean"], start["layer1.0.bn1.running_mean"])  # frozen BatchNorm
+    assert torch.equal(
+        trained["layer1.0.conv1.weight"], start["layer1.0.conv1.weight"]
+    )  # stage frozen by trainable_layers=3
+    assert not torch.equal(trained["layer4.0.conv1.weight"], start["layer4.0.conv1.weight"])  # trained stage moved

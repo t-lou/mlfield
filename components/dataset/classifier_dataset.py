@@ -7,7 +7,6 @@ from pathlib import Path
 from torchvision.datasets import ImageFolder
 from torchvision.datasets.folder import has_file_allowed_extension
 
-
 _SPLIT_NAMES = ("train", "val", "test")
 _MAX_SEARCH_DEPTH = 6  # below the data root: ``versions/2/cifar10/train`` is 4 deep
 

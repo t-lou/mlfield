@@ -212,6 +212,12 @@ def main():
     parser.add_argument("--save-dir", type=str, default="fast_rcnn_checkpoints")
     parser.add_argument("--backbone", type=str, default="resnet50", choices=RESNET_BACKBONES)
     parser.add_argument("--pretrained-backbone", action="store_true", help="ImageNet weights for the backbone")
+    parser.add_argument(
+        "--backbone-checkpoint",
+        type=str,
+        default="",
+        help="classifier.py checkpoint of the same ResNet as the backbone start (instead of --pretrained-backbone)",
+    )
     parser.add_argument("--trainable-layers", type=int, default=5, help="ResNet stages to train (5 = all)")
     parser.add_argument("--num-classes", type=int, default=80)
     parser.add_argument("--image-size", type=int, default=640)
@@ -236,6 +242,7 @@ def main():
         num_classes=args.num_classes,
         backbone=args.backbone,
         pretrained_backbone=args.pretrained_backbone,
+        backbone_checkpoint=args.backbone_checkpoint,
         trainable_layers=args.trainable_layers,
         image_size=args.image_size,
     )
