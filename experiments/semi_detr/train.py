@@ -5,6 +5,9 @@ training. A ratio strictly between 0 and 1 (default 0.1) splits the COCO train s
 --split-seed (default 42); the labeled count is rounded down. Keep the annotation
 file and split options unchanged when resuming or comparing runs. For a supervised
 baseline on the same subset, set --burn-in-iters equal to --total-iters.
+The improved DETR loss uses background weight 0.1 and coordinate-summed L1.
+Exclude crowd boxes from supervised matching with --exclude-crowd true; queries
+over crowd regions are still treated as background when unmatched.
 With --unlabeled-root, use the whole labeled split and the external folder.
 After burn-in, logs include pseudo-labels per image, their count, and their mean
 teacher confidence (n/a when none pass the threshold). Confidence is not accuracy.
@@ -34,7 +37,7 @@ import argparse
 import torch
 from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset, Mode
 from components.dataset.image_only_dataset import ImageOnlyFolderDataset
-from components.semi_detr.checkpoint import validate_resume_architecture
+from components.semi_detr.checkpoint import validate_resume_architecture, validate_resume_training_config
 from components.semi_detr.detr_adapter import DeTrAdapter
 from components.semi_detr.semi_detr import SemiDETR
 from components.semi_detr.semi_detr_data import LabeledDataset, UnlabeledDataset
@@ -50,13 +53,23 @@ from torch.utils.data import Dataset, Subset
 from torchvision.transforms import Compose, PILToTensor, Resize
 
 
+def configure_detr_loss(detector: DeTrAdapter, recipe: str) -> DeTrAdapter:
+    if recipe not in ("legacy", "improved"):
+        raise ValueError("detr_loss_recipe must be 'legacy' or 'improved'")
+    if recipe == "improved":
+        detector.criterion_impl.background_weight = 0.1
+        detector.criterion_impl.bbox_coordinate_sum = True
+    return detector
+
+
 def build_detr(cfg: SemiDETRConfig) -> DeTrAdapter:
-    return DeTrAdapter.from_config(cfg)
+    return configure_detr_loss(DeTrAdapter.from_config(cfg), cfg.detr_loss_recipe)
 
 
 class _COCOLabeledBase(Dataset):
     def __init__(self, cfg: SemiDETRConfig):
         self.image_size = cfg.image_size
+        self.exclude_crowd = cfg.exclude_crowd
         self.dataset = COCOLikeDetectionDataset(
             cfg.data_root,
             split=cfg.labeled_split,
@@ -71,6 +84,10 @@ class _COCOLabeledBase(Dataset):
     def __getitem__(self, index):
         image, target, _ = self.dataset[index]
         boxes = target["boxes"]
+        labels = target["labels"]
+        if self.exclude_crowd:
+            keep = target["iscrowd"] == 0
+            boxes, labels = boxes[keep], labels[keep]
         x, y, width, height = boxes.unbind(-1)
         boxes = torch.stack(
             (
@@ -81,7 +98,7 @@ class _COCOLabeledBase(Dataset):
             ),
             dim=-1,
         )
-        return image, {"boxes": boxes, "labels": target["labels"]}
+        return image, {"boxes": boxes, "labels": labels}
 
 
 def build_labeled_base(cfg: SemiDETRConfig) -> Dataset:
@@ -138,6 +155,8 @@ def parse_args() -> SemiDETRConfig:
         "unlabeled_root": "External unlabeled image folder; omit to split the labeled COCO split.",
         "labeled_ratio": "Fraction labeled without an external folder; 1.0 is supervised-only (default: 0.1).",
         "split_seed": "Seed for the fixed COCO split (default: 42).",
+        "exclude_crowd": "Exclude COCO crowd annotations from supervised matching (default: false).",
+        "detr_loss_recipe": "Set loss recipe: legacy or improved (default: legacy).",
         "burn_in_iters": "Supervised-only iterations before semi-supervised training (default: 30000).",
         "total_iters": "Total training iterations (default: 120000).",
         "eval_interval": "Evaluate on COCO val2017 every N iterations and at the end (default: 5000).",
@@ -157,7 +176,17 @@ def main() -> None:
     cfg = parse_args()
     if cfg.image_size < 1:
         raise ValueError("image_size must be positive")
+    if cfg.detr_loss_recipe not in ("legacy", "improved"):
+        raise ValueError("detr_loss_recipe must be 'legacy' or 'improved'")
     validate_resume_architecture(cfg)
+    validate_resume_training_config(cfg)
+    output_dir = Path(cfg.output_dir)
+    if (
+        not cfg.resume
+        and output_dir.exists()
+        and ((output_dir / "final.pt").exists() or any(output_dir.glob("iter_*.pt")))
+    ):
+        raise FileExistsError(f"Training checkpoints already exist in {output_dir}; choose a fresh output directory")
     setup_run("semi_detr", cfg.output_dir, cfg)
     tf = SemiTransform()
     labeled_base, unlabeled_base = build_datasets(cfg)

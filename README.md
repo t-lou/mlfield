@@ -216,6 +216,27 @@ Old checkpoints without a saved mapping assume sorted annotation category IDs.
 Inference uses original-image XYXY coordinates, confidence filtering and no NMS.
 COCO evaluation uses all predictions, independent of the visualization threshold.
 
+### Semi-DETR 20% baseline
+
+`experiments/semi_detr/semi_detr_20.yaml` runs a supervised-only baseline on
+the original 20% split, in a new output directory. It uses the improved DETR
+loss (background weight 0.1 and coordinate-summed L1) and excludes COCO crowd
+boxes from supervised matching. Unmatched queries over crowd regions are still
+treated as background. Standard attention has no auxiliary decoder losses.
+Other configurations retain the legacy loss and crowd handling by default.
+
+```bash
+python -m experiments.semi_detr.train --path-config experiments/semi_detr/semi_detr_20.yaml
+```
+
+Compare validation AP and pseudo-label precision before starting a semi-supervised
+run. A selected baseline checkpoint can be resumed in a separate output directory
+with `--resume`, `--burn-in-iters` set to its iteration, and a larger `--total-iters`;
+the EMA teacher will initialize from the student. Keep the loss recipe, crowd
+handling and data split unchanged. New checkpoints record the loss and crowd
+settings and reject incompatible resumes; old checkpoints use their run config
+or legacy defaults.
+
 YOLO training validation still computes its COCO-style AP/AP50 for `v2` loss
 (not official COCO crowd/area evaluation); legacy loss does not report AP.
 Image inference remains available with the checkpoint's matching decoder:

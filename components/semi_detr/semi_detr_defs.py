@@ -47,11 +47,13 @@ class SemiDETRConfig:
     # "kernels": prebuilt hub CUDA kernel (default; needs `pip install kernels` + CUDA; errors instead of falling
     # back). "torch": pure PyTorch, the explicit alternative (CPU, no hub access, slower).
     deformable_impl: str = "kernels"
+    detr_loss_recipe: str = "legacy"  # legacy or improved (background weight 0.1 and summed L1)
 
     # --- data / loading ---
     num_classes: int = 80
     data_root: str = "./data/kaggle/coco/coco2017"
     labeled_split: str = "train"
+    exclude_crowd: bool = False
     unlabeled_root: str | None = None
     labeled_ratio: float = 0.1  # fraction labeled without unlabeled_root; 1.0 selects supervised-only training
     split_seed: int = 42

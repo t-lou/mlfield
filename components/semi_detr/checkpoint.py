@@ -89,3 +89,21 @@ def validate_resume_architecture(cfg) -> None:
                 f"Resume requires {name}={saved.get(name, default)!r} as in the checkpoint's run config, "
                 f"got {getattr(cfg, name)!r}"
             )
+
+
+def validate_training_config(cfg, checkpoint: dict, path: str | Path) -> None:
+    """Prevent accidentally resuming with different supervised targets or loss."""
+    saved = checkpoint.get("training_config")
+    if saved is None:
+        saved = read_run_config(Path(path))
+    for name, default in (("detr_loss_recipe", "legacy"), ("exclude_crowd", False)):
+        if saved.get(name, default) != getattr(cfg, name):
+            raise ValueError(
+                f"Resume requires {name}={saved.get(name, default)!r} as in the checkpoint, "
+                f"got {getattr(cfg, name)!r}; start a fresh run"
+            )
+
+
+def validate_resume_training_config(cfg) -> None:
+    if cfg.resume:
+        validate_training_config(cfg, load_checkpoint(cfg.resume, mmap=True), cfg.resume)

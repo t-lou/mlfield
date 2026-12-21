@@ -80,6 +80,7 @@ from experiments.semi_detr.train import (
     build_detr,
     build_evaluator,
     build_labeled_base,
+    configure_detr_loss,
 )
 from torch.utils.data import Dataset, Subset, WeightedRandomSampler
 
@@ -87,7 +88,6 @@ from torch.utils.data import Dataset, Subset, WeightedRandomSampler
 @dataclass
 class MixPLConfig(SemiDETRConfig):
     method: str = "mixpl"
-    detr_loss_recipe: str = "legacy"
     resample_power: float = 0.5
     resample_baselines: bool = False
     train_seed: int | None = None
@@ -245,11 +245,7 @@ def validate_resume_loss(cfg: MixPLConfig) -> None:
 
 
 def build_mixpl_detector(cfg: MixPLConfig) -> DeTrAdapter:
-    detector = build_detr(cfg)
-    if cfg.detr_loss_recipe == "improved":
-        detector.criterion_impl.background_weight = 0.1
-        detector.criterion_impl.bbox_coordinate_sum = True
-    return detector
+    return configure_detr_loss(build_detr(cfg), cfg.detr_loss_recipe)
 
 
 def main() -> None:

@@ -9,6 +9,7 @@ from collections import defaultdict
 from collections.abc import Callable
 
 import torch
+from components.semi_detr.checkpoint import validate_training_config
 from components.semi_detr.matching import stage_for_iter
 from components.semi_detr.semi_detr import SemiDETR
 from components.semi_detr.semi_detr_data import InfiniteIterator, build_loader, collate_labeled, collate_unlabeled
@@ -83,6 +84,10 @@ class SemiDETRTrainer:
                 "model": self.model.state_dict(),
                 "opt": self.opt.state_dict(),
                 "teacher_ready": self.model.teacher_ready,
+                "training_config": {
+                    "detr_loss_recipe": self.cfg.detr_loss_recipe,
+                    "exclude_crowd": self.cfg.exclude_crowd,
+                },
             },
             path,
         )
@@ -90,6 +95,7 @@ class SemiDETRTrainer:
 
     def load(self, path: str) -> None:
         ck = torch.load(path, map_location=self.device)
+        validate_training_config(self.cfg, ck, path)
         self.model.load_state_dict(ck["model"])
         self.opt.load_state_dict(ck["opt"])
         self.model.teacher_ready = ck["teacher_ready"]

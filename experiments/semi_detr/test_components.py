@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import pytest
 import torch
 from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset
+from components.semi_detr.checkpoint import validate_training_config
 from components.semi_detr.consistency import cqc_loss
 from components.semi_detr.detr_adapter import DeTrAdapter
 from components.semi_detr.losses import OneToManyLoss
@@ -37,7 +38,14 @@ from components.vit.detr import DeTr
 from experiments.semi_detr.evaluation import COCOEvaluator
 from experiments.semi_detr.semi_detr_trainer import SemiDETRTrainer
 from experiments.semi_detr.smoke_test import C, DummyDETR, FakeBase
-from experiments.semi_detr.train import build_datasets, build_labeled_base, build_unlabeled_base, main, parse_args
+from experiments.semi_detr.train import (
+    build_datasets,
+    build_detr,
+    build_labeled_base,
+    build_unlabeled_base,
+    main,
+    parse_args,
+)
 from PIL import Image
 
 
@@ -240,6 +248,86 @@ def test_dataset_builders():
         cfg.labeled_ratio = 1.0
         _, external_unlabeled = build_datasets(cfg)
         assert external_unlabeled is not None and len(external_unlabeled) == 1
+
+
+def test_labeled_dataset_excludes_crowd_and_preserves_empty_targets(tmp_path):
+    (tmp_path / "train2017").mkdir()
+    (tmp_path / "annotations").mkdir()
+    for image_id in (1, 2):
+        Image.new("RGB", (20, 10)).save(tmp_path / "train2017" / f"{image_id}.png")
+    annotations = {
+        "images": [{"id": i, "file_name": f"{i}.png"} for i in (1, 2)],
+        "categories": [{"id": 7}, {"id": 42}],
+        "annotations": [
+            {"image_id": 1, "category_id": 7, "bbox": [2, 1, 10, 4], "area": 40, "iscrowd": 0},
+            {"image_id": 1, "category_id": 42, "bbox": [0, 0, 8, 8], "area": 64, "iscrowd": 1},
+            {"image_id": 2, "category_id": 42, "bbox": [0, 0, 8, 8], "area": 64, "iscrowd": 1},
+        ],
+    }
+    (tmp_path / "annotations" / "instances_train2017.json").write_text(json.dumps(annotations), encoding="utf-8")
+    cfg = SemiDETRConfig(data_root=str(tmp_path), image_size=32, exclude_crowd=True)
+    dataset = build_labeled_base(cfg)
+    _, mixed = dataset[0]
+    assert mixed["labels"].tolist() == [0]
+    torch.testing.assert_close(mixed["boxes"], torch.tensor([[0.35, 0.3, 0.5, 0.4]]))
+    _, empty = dataset[1]
+    assert empty["boxes"].shape == (0, 4) and empty["labels"].shape == (0,)
+    cfg.exclude_crowd = False
+    assert build_labeled_base(cfg)[0][1]["labels"].tolist() == [0, 1]
+
+
+def test_improved_detr_loss_changes_classification_and_box_terms():
+    legacy = build_detr(SemiDETRConfig(num_classes=2, detr_loss_recipe="legacy"))
+    improved = build_detr(SemiDETRConfig(num_classes=2, detr_loss_recipe="improved"))
+    output = DETROutput(
+        torch.tensor([[[0.0, 1.0, 2.0], [1.0, 0.0, 1.0]]]),
+        torch.tensor([[[0.4, 0.4, 0.3, 0.3], [0.2, 0.2, 0.1, 0.1]]]),
+    )
+    targets = [{"labels": torch.tensor([1]), "boxes": torch.tensor([[0.5, 0.5, 0.2, 0.2]])}]
+    matches = [(torch.tensor([0]), torch.tensor([0]))]
+    legacy_loss = legacy.criterion(output, targets, matches)
+    improved_loss = improved.criterion(output, targets, matches)
+    expected_ce = torch.nn.functional.cross_entropy(
+        output.pred_logits.flatten(0, 1), torch.tensor([1, 2]), weight=torch.tensor([1.0, 1.0, 0.1])
+    )
+    torch.testing.assert_close(improved_loss["loss_ce"], expected_ce)
+    torch.testing.assert_close(improved_loss["loss_bbox"], 4 * legacy_loss["loss_bbox"])
+    torch.testing.assert_close(improved_loss["loss_giou"], legacy_loss["loss_giou"])
+    with pytest.raises(ValueError, match="detr_loss_recipe"):
+        build_detr(SemiDETRConfig(num_classes=2, detr_loss_recipe="invalid"))
+
+
+@pytest.mark.parametrize("changed", [{"detr_loss_recipe": "improved"}, {"exclude_crowd": True}])
+def test_resume_rejects_changed_loss_or_crowd_config(tmp_path, changed):
+    cfg = SemiDETRConfig(
+        num_classes=C, batch_labeled=2, num_workers=0, amp=False, total_iters=1, output_dir=str(tmp_path)
+    )
+    transform = SemiTransform()
+    trainer = SemiDETRTrainer(
+        SemiDETR(DummyDETR(), cfg), cfg, LabeledDataset(FakeBase(True), transform), None, device="cpu"
+    )
+    path = trainer.save()
+    incompatible = SemiDETRConfig(**{**cfg.__dict__, **changed, "resume": path})
+    with pytest.raises(ValueError, match="Resume requires"):
+        SemiDETRTrainer(
+            SemiDETR(DummyDETR(), incompatible),
+            incompatible,
+            LabeledDataset(FakeBase(True), transform),
+            None,
+            device="cpu",
+        )
+
+
+def test_legacy_checkpoint_uses_saved_loss_and_crowd_settings(tmp_path):
+    checkpoint = tmp_path / "old.pt"
+    cfg = SemiDETRConfig(detr_loss_recipe="improved", exclude_crowd=True)
+    with pytest.raises(ValueError, match="detr_loss_recipe"):
+        validate_training_config(cfg, {}, checkpoint)
+    dump_yaml(cfg, tmp_path / "config.yaml")
+    validate_training_config(cfg, {}, checkpoint)
+    cfg.exclude_crowd = False
+    with pytest.raises(ValueError, match="exclude_crowd"):
+        validate_training_config(cfg, {}, checkpoint)
 
 
 def test_coco_split_is_disjoint_reproducible_and_image_only(tmp_path):
