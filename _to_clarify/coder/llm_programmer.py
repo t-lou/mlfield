@@ -1,4 +1,4 @@
-"""Local LLM programmer: generates pytest tests + implementation with a llama.cpp (GGUF) model.
+"""Local model backend (llama.cpp / GGUF) and the text utilities of the coder; the pipeline is in ``agent.py``.
 
 The model is no longer hard-wired to one file. ``ModelConfig.model_name`` is one of
 
@@ -24,19 +24,15 @@ import platform
 import re
 import subprocess
 import sys
-from abc import ABC, abstractmethod
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 MODELS_DIR = Path("./models")
-
-
-@dataclass
-class TestRefinementResult:
-    needs_more_refinement: bool
-    issues: list[str] = field(default_factory=list)
-    suggestions: list[str] = field(default_factory=list)
+SYSTEM_PROMPT = (
+    "You are a careful Python programmer. Answer with exactly one ```python code block and no text before or after it."
+)
+SYSTEM_TOKENS_RESERVE = 120  # chat template + system prompt
 
 
 @dataclass
@@ -231,6 +227,12 @@ def select_models(hw: Hardware) -> list[ModelSpec]:
 _FENCE = re.compile(r"```[a-zA-Z0-9_+-]*[ \t]*\n(.*?)```", re.DOTALL)
 
 
+def is_degenerate(text: str, repeats: int = 6) -> bool:
+    """The answer ends in the same (non-trivial) line repeated ``repeats`` times: a loop that will never end."""
+    lines = [ln.strip() for ln in text.splitlines()[-repeats - 1 :]]
+    return len(lines) > repeats and len(set(lines[-repeats:])) == 1 and len(lines[-1]) > 8
+
+
 def extract_code(text: str) -> str:
     """Return the code of the longest markdown fence, or the stripped text if there is none."""
     blocks = _FENCE.findall(text)
@@ -274,110 +276,6 @@ def defined_names(code: str) -> set[str] | None:
     return names
 
 
-class LLMProgrammer(ABC):
-    def __init__(self, workspace: str, model: str, init_req: str):
-        self.workspace = Path(workspace)
-        if not self.workspace.exists():
-            self.workspace.mkdir(parents=True)
-        self.model = model
-
-        self.req_dir = self.workspace / "req"
-        self.tests_dir = self.workspace / "tests"
-        self.src_dir = self.workspace / "src"
-        self.logs_dir = self.workspace / "logs"
-
-        self._ensure_structure()
-
-        self.state = {
-            "requirements_loaded": False,
-            "tests_generated": False,
-            "tests_frozen": False,
-            "code_generated": False,
-            "tests_passed": False,
-        }
-
-    # ---------------------------------------------------------
-    # Workspace setup
-    # ---------------------------------------------------------
-    def _ensure_structure(self):
-        for d in [self.req_dir, self.tests_dir, self.src_dir, self.logs_dir]:
-            d.mkdir(parents=True, exist_ok=True)
-
-    # ---------------------------------------------------------
-    # Git helpers
-    # ---------------------------------------------------------
-    def _git(self, *args):
-        subprocess.run(["git", "-C", str(self.workspace), *args], check=True)
-
-    def commit(self, message: str):
-        return  # need to solve the gitignore conflict first
-        self._git("add", ".")
-        self._git("commit", "-m", message)
-
-    # ---------------------------------------------------------
-    # LLM call placeholder
-    # ---------------------------------------------------------
-    @abstractmethod
-    def _llm(self, prompt: str) -> str:
-        """
-        Replace this with your actual model call.
-        Could be local (llama.cpp, vLLM) or remote (OpenAI, etc.)
-        """
-
-    # ---------------------------------------------------------
-    # Stage 1: Load requirements
-    # ---------------------------------------------------------
-    def load_req(self, filename: Path = Path("raw.txt")) -> str:
-        if filename.exists():
-            req_path = filename
-        elif (self.req_dir / filename).exists():
-            req_path = self.req_dir / filename
-        else:
-            raise FileNotFoundError(f"File not found: {filename}")
-        text = req_path.read_text()
-        print(f"[load_req] Loaded requirements: {text}")
-        return text
-
-    # ---------------------------------------------------------
-    # Stage 2: Generate tests
-    # ---------------------------------------------------------
-    @abstractmethod
-    def generate_tests(self, req_text: str) -> str:
-        pass
-
-    # ---------------------------------------------------------
-    # Stage 3: Refine tests
-    # ---------------------------------------------------------
-    @abstractmethod
-    def refine_tests(self) -> TestRefinementResult:
-        pass
-
-    # ---------------------------------------------------------
-    # Stage 4: Generate initial API / code
-    # ---------------------------------------------------------
-    @abstractmethod
-    def generate_api(self, req_text: str) -> str:
-        pass
-
-    # ---------------------------------------------------------
-    # Stage 5: Update code (patching)
-    # ---------------------------------------------------------
-    @abstractmethod
-    def update_code(self, failing_output: str | None = None) -> str:
-        """
-        failing_output: pytest output or error message
-        """
-
-    # ---------------------------------------------------------
-    # Stage 6: Run tests
-    # ---------------------------------------------------------
-    @abstractmethod
-    def run_tests(self) -> bool:
-        """
-        Returns True if tests pass, False otherwise.
-        """
-
-
 # ---------------------------------------------------------
 # llama.cpp backend
 # ---------------------------------------------------------
@@ -407,6 +305,7 @@ class LlamaCppBackend:
     """
 
     def __init__(self, model_config: ModelConfig):
+        self.n_ctx = model_config.n_ctx
         self.max_tokens = min(model_config.max_tokens, model_config.n_ctx // 2)  # leave room for the prompt
         self.temperature = model_config.temperature
         self.repeat_penalty = model_config.repeat_penalty
@@ -425,12 +324,16 @@ class LlamaCppBackend:
                 "Reinstall with CMAKE_ARGS='-DGGML_CUDA=on' (or '-DGGML_METAL=on') pip install --force-reinstall "
                 "--no-cache-dir llama-cpp-python"
             )
-        self._llm = llama_cpp.Llama(
-            model_path=str(self.model_path),
-            n_ctx=model_config.n_ctx,
-            n_gpu_layers=-1 if offload else 0,  # the selected model fits the budget -> offload everything
-            verbose=False,
-        )
+        options = {
+            "model_path": str(self.model_path),
+            "n_ctx": model_config.n_ctx,
+            "n_gpu_layers": -1 if offload else 0,  # the selected model fits the budget -> offload everything
+            "verbose": False,
+        }
+        try:  # flash attention: faster prompt processing and a smaller compute buffer on Metal / CUDA
+            self._llm = llama_cpp.Llama(**options, flash_attn=offload)
+        except TypeError:  # llama-cpp-python builds without the option
+            self._llm = llama_cpp.Llama(**options)
 
     # ---------------------------------------------------------
     # Model resolution
@@ -506,288 +409,61 @@ class LlamaCppBackend:
                 print(f"[LlamaCppBackend] {spec.key} not available, trying next model.")
         raise RuntimeError("No model could be obtained:\n" + "\n".join(failures))
 
+    def prompt_char_budget(self, max_tokens: int | None = None) -> int:
+        """Characters of prompt that leave room for the answer (about 3 characters per token for code, minus margin)."""
+        answer = min(max_tokens or self.max_tokens, self.max_tokens)
+        return max(1000, (self.n_ctx - answer - SYSTEM_TOKENS_RESERVE) * 3)
+
     def generate(
         self,
         prompt: str,
         max_tokens: int | None = None,
         temperature: float | None = None,
         repeat_penalty: float | None = None,
+        seed: int | None = None,
+        system: str | None = SYSTEM_PROMPT,
+        stop_after_code: bool = True,
     ) -> str:
-        output = self._llm.create_chat_completion(
-            messages=[{"role": "user", "content": prompt}],
+        """Answer to ``prompt``. Streams, and with ``stop_after_code`` ends as soon as one code block is closed
+        (models like to append explanations: tokens that cost time and that nobody reads) or when the answer is
+        a repetition loop (``last_finish_reason`` is then ``"degenerate"``)."""
+        messages = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
+        stream = self._llm.create_chat_completion(
+            messages=messages,
             max_tokens=min(max_tokens or self.max_tokens, self.max_tokens),
             temperature=self.temperature if temperature is None else temperature,
             repeat_penalty=self.repeat_penalty if repeat_penalty is None else repeat_penalty,
+            seed=seed,
+            stream=True,
         )
-        choice = output["choices"][0]
-        self.last_finish_reason = choice.get("finish_reason")  # "length" = cut off by max_tokens
-        answer = choice["message"]["content"] or ""
+        parts: list[str] = []
+        finish = None
+        for chunk in stream:
+            choice = chunk["choices"][0]
+            delta = (choice.get("delta") or {}).get("content") or ""
+            parts.append(delta)
+            finish = choice.get("finish_reason") or finish
+            if "`" in delta or "\n" in delta:  # only these can complete a fence or a repeated line
+                text = "".join(parts)
+                if stop_after_code and _FENCE.search(text):
+                    finish = "stop"
+                    break
+                if is_degenerate(text):
+                    finish = "degenerate"
+                    break
+        if hasattr(stream, "close"):
+            stream.close()
+        self.last_finish_reason = finish  # "length" / "degenerate" = cut off
+        answer = "".join(parts)
         print(f"[LlamaCppBackend] Generated {len(answer)} chars ({self.last_finish_reason})")
         return answer
 
 
-class LlamaProgrammer(LLMProgrammer):
-    """
-    Concrete implementation for:
-    - Python code generation
-    - pytest test generation
-    - llama.cpp backend (any GGUF chat model)
-    """
-
-    MAX_LOG_CHARS = 3000  # tail of the pytest output handed back to the model
-    MAX_TEST_ATTEMPTS = 3
-    TESTS_MAX_TOKENS = 1024  # a test file longer than this is degenerate anyway
-    MAX_REPAIRS = 2  # re-prompts when module.py does not define what the tests import
-    CODE_RULES = (
-        "Define the functions/classes the tests import, with exactly those names and signatures. "
-        "No top-level side effects: no print/input/demo calls at import time "
-        '(put any demo under `if __name__ == "__main__":`).'
-    )
-
-    @staticmethod
-    def _read(path: Path) -> str:
-        return path.read_text() if path.exists() else ""
-
-    def _check_module(self, code: str) -> str | None:
-        """Cheap deterministic check before pytest: does module.py parse and define what the tests import?"""
-        defined = defined_names(code)
-        if defined is None:
-            return "it has a syntax error"
-        missing = sorted(imported_names(self._read(self.tests_dir / "test_generated.py")) - defined)
-        return f"it does not define: {', '.join(missing)}" if missing else None
-
-    def _write_module(self, code: str, prompt: str) -> str:
-        for attempt in range(self.MAX_REPAIRS + 1):
-            problem = self._check_module(code)
-            if problem is None:
-                break
-            if attempt == self.MAX_REPAIRS:
-                print(f"[LlamaProgrammer] WARNING: module.py still invalid: {problem}")
-                break
-            print(f"[LlamaProgrammer] module.py rejected ({problem}), re-prompting")
-            code = self._extract(
-                self._llm(
-                    f"{prompt}\nYour previous answer was rejected because {problem}.\n"
-                    f"Previous answer:\n```python\n{code}\n```\n"
-                    "Return the corrected full file in one python code block."
-                )
-            )
-        (self.src_dir / "module.py").write_text(code)
-        return code
-
-    def __init__(self, workspace: str, backend: LlamaCppBackend, init_req: str):
-        super().__init__(workspace, model=backend, init_req=init_req)
-        self.backend = backend
-        self.init_req = init_req
-
-    # -------------------------
-    # LLM call
-    # -------------------------
-    def _llm(self, prompt: str, **sampling) -> str:
-        return self.backend.generate(prompt, **sampling)
-
-    def _truncated(self) -> bool:
-        return getattr(self.backend, "last_finish_reason", None) == "length"
-
-    def _extract(self, raw: str) -> str:
-        """Code from an answer; if the answer was cut off, keep the part that still parses."""
-        code = extract_code(raw)
-        return salvage_python(code) if self._truncated() else code
-
-    # -------------------------
-    # Generate tests
-    # -------------------------
-    def generate_tests(self, req_text: str) -> str:
-        prompt = f"""
-Write a SHORT pytest test file for the requirements below.
-
-Rules:
-- Between 3 and {MAX_TESTS} test functions. Each tests ONE behaviour with 1-4 assert statements.
-- Derive expected values ONLY from the requirements: use the exact wording/format given there. Do not invent behaviour.
-- Fixed inputs only. Deterministic: no randomness, no current time, no network.
-- No loops and no near-identical copies of a test; use @pytest.mark.parametrize for several inputs.
-- Never test that outputs "differ each time" or that equal inputs give different outputs.
-- The implementation lives in the module `module` (src/module.py): `from module import ...`.
-  If the requirements do not name the functions, choose clear names; import every tested name explicitly.
-
-Shape of a good answer:
-```python
-import pytest
-from module import add
-
-
-def test_add_two_positive_numbers():
-    assert add(2, 3) == 5
-
-
-@pytest.mark.parametrize("a, b, expected", [(0, 0, 0), (-1, 1, 0)])
-def test_add_edge_cases(a, b, expected):
-    assert add(a, b) == expected
-```
-
-Return ONLY the test file in one python code block.
-
-Requirements:
-{req_text}
-"""
-        path = self.tests_dir / "test_generated.py"
-        best_code, best_issues = "", None  # best attempt = fewest issues
-        feedback = ""
-        for attempt in range(self.MAX_TEST_ATTEMPTS):
-            raw = self._llm(
-                prompt + feedback,
-                max_tokens=self.TESTS_MAX_TOKENS,
-                repeat_penalty=1.05 + 0.05 * attempt,  # stronger against loops on every retry
-            )
-            code = self._extract(raw)
-            cut_off = self._truncated()
-            path.write_text(code)
-            issues = self.refine_tests().issues + (["the answer was cut off, it is too long"] if cut_off else [])
-            if best_issues is None or len(issues) < len(best_issues):
-                best_code, best_issues = code, issues
-            if not issues:
-                break
-            print(f"[LlamaProgrammer] tests rejected ({'; '.join(issues)}), attempt {attempt + 1}")
-            feedback = (
-                "\n\nYour previous test file was rejected:\n- "
-                + "\n- ".join(issues)
-                + "\nWrite a shorter, corrected file."
-            )
-        if best_issues:
-            print(f"[LlamaProgrammer] WARNING: generated tests still have issues: {'; '.join(best_issues)}")
-        path.write_text(best_code)
-
-        self.state["tests_generated"] = True
-        self.commit("[tests] generated")
-        return best_code
-
-    # -------------------------
-    # Refine tests
-    # -------------------------
-    def refine_tests(self) -> TestRefinementResult:
-        """Deterministic review of tests/test_generated.py (syntax, size, repetition, asserts, imports)."""
-        issues = find_test_issues(self._read(self.tests_dir / "test_generated.py"))
-        suggestions = ["Rewrite the tests: fewer, focused, no repetition."] if issues else []
-        return TestRefinementResult(needs_more_refinement=bool(issues), issues=issues, suggestions=suggestions)
-
-    # -------------------------
-    # Generate initial code
-    # -------------------------
-    def generate_code(self, req_text: str) -> str:
-        tests = self._read(self.tests_dir / "test_generated.py")
-        tests_block = f"\nThe implementation must pass these tests:\n```python\n{tests}\n```\n" if tests else ""
-        prompt = f"""
-Write Python code that satisfies the following requirements.
-Do NOT write tests. Only write the implementation.
-{self.CODE_RULES}
-Return ONLY the content of the file in one python code block.
-
-Requirements:
-{req_text}
-{tests_block}"""
-        code = self._write_module(self._extract(self._llm(prompt)), prompt)
-
-        self.state["code_generated"] = True
-        self.commit("[src] initial implementation")
-        return code
-
-    # -------------------------
-    # Update code after failing tests
-    # -------------------------
-    def update_code(self, failing_output: str | None = None) -> str:
-        current = self._read(self.src_dir / "module.py")
-        tests = self._read(self.tests_dir / "test_generated.py")
-        failing = (failing_output or "")[-self.MAX_LOG_CHARS :]
-        prompt = f"""
-The tests below fail against the current implementation.
-
-Requirements:
-{self.init_req}
-
-Current module.py:
-```python
-{current}
-```
-
-Tests:
-```python
-{tests}
-```
-
-pytest output (tail):
-{failing}
-
-Provide a corrected full version of module.py that fixes the issues. Do not change the tests.
-{self.CODE_RULES}
-Return ONLY the full updated file content in one python code block.
-"""
-        new_code = self._write_module(self._extract(self._llm(prompt)), prompt)
-
-        self.commit("[src] patch after failing tests")
-        return new_code
-
-    # -------------------------
-    # Run tests
-    # -------------------------
-    def run_tests(self) -> bool:
-        # tests import `module` from src/, which is not a package
-        env = {
-            **os.environ,
-            # module.py is rewritten in place, possibly within the same second and with the same size:
-            # a stale .pyc would then be considered valid and pytest would test the old code
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "PYTHONPATH": os.pathsep.join(filter(None, [str(self.src_dir.resolve()), os.environ.get("PYTHONPATH")])),
-        }
-        result = subprocess.run(
-            [sys.executable, "-m", "pytest", str(self.tests_dir.resolve())],  # cwd differs from a relative workspace
-            cwd=self.workspace,
-            capture_output=True,
-            text=True,
-            env=env,
-            check=False,
-        )
-
-        log_path = self.logs_dir / "pytest_last.log"
-        log_path.write_text(result.stdout + "\n" + result.stderr)
-
-        if result.returncode == 0:
-            self.state["tests_passed"] = True
-            return True
-
-        return False
-
-    def generate_api(self, req_text: str) -> str:
-        # For this example, we skip separate API generation and do it in generate_code
-        return self.generate_code(req_text)
-
-
-# backwards compatible names
+# backwards compatible name of the backend
 Phi3MiniBackend = LlamaCppBackend
-Phi3MiniProgrammer = LlamaProgrammer
 
 
 if __name__ == "__main__":
-    # Example usage: python llm_programmer.py   (see the module docstring for setup)
-    dir_base = Path(__file__).parent
-    workspace = dir_base / "tests" / "ws"
-    path_init_req = dir_base / "tests" / "test1_req.txt"
-    assert path_init_req.exists(), f"Initial requirements file not found: {path_init_req}"
-    init_req = path_init_req.read_text()
+    from agent import main
 
-    model_config = ModelConfig(model_name="auto", temperature=0.2, max_tokens=2048)
-    backend = LlamaCppBackend(model_config)
-    programmer = LlamaProgrammer(workspace, backend, init_req)
-
-    req_text = programmer.load_req(path_init_req)
-    programmer.generate_tests(req_text)
-    programmer.generate_code(req_text)
-
-    MAX_ATTEMPTS = 5
-    for attempt in range(MAX_ATTEMPTS):
-        if programmer.run_tests():
-            print("All tests passed! Code is ready.")
-            break
-        print(f"Tests failing, patch attempt {attempt + 1}/{MAX_ATTEMPTS}")
-        programmer.update_code((programmer.logs_dir / "pytest_last.log").read_text())
-    else:
-        print(f"Tests still failing after {MAX_ATTEMPTS} attempts, see {programmer.logs_dir / 'pytest_last.log'}")
+    main()

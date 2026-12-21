@@ -1,0 +1,204 @@
+"""Pipeline tests with a scripted fake model: no llama_cpp, no network."""
+
+import json
+import tempfile
+
+import agent
+import sandbox
+import spec
+from agent import Coder, CoderConfig, fit_prompt, sources_of_tests
+
+REQ = """Write slugify(text) and word_count(text).
+- slugify("Hello World") -> "hello-world"
+- word_count("a b c") returns 3
+slugify lowercases and joins the words with "-"; word_count counts whitespace separated words.
+"""
+INTERFACE = "```python\ndef slugify(text: str) -> str: ...\ndef word_count(text: str) -> int: ...\n```"
+GOOD_CODE = (
+    "```python\ndef slugify(text):\n    return '-'.join(text.lower().split())\n\n\n"
+    "def word_count(text):\n    return len(text.split())\n```"
+)
+WRONG_CODE = (  # joins with '_' and counts characters: fails the examples
+    "```python\ndef slugify(text):\n    return '_'.join(text.lower().split())\n\n\n"
+    "def word_count(text):\n    return len(text)\n```"
+)
+MODEL_TESTS = (
+    "```python\nfrom module import slugify, word_count\n\n\n"
+    "def test_slug_extra_spaces():\n    assert slugify('  A   b ') == 'a-b'\n\n\n"
+    "def test_count_empty():\n    assert word_count('') == 0\n```"
+)
+
+
+class Script:
+    """Fake backend: ``rules`` maps a marker of the prompt's last words to the answers given in turn."""
+
+    def __init__(self, interface=INTERFACE, tests=MODEL_TESTS, codes=(GOOD_CODE,), repairs=()):
+        self.queues = {"API": [interface], "tests": [tests], "code": list(codes), "fix": list(repairs)}
+        self.prompts, self.kw, self.last_finish_reason, self.repeat = [], [], "stop", {}
+
+    def generate(self, prompt, **kw):
+        self.prompts.append(prompt)
+        self.kw.append(kw)
+        if "List the public API" in prompt:
+            kind = "API"
+        elif "Write a SHORT pytest" in prompt:
+            kind = "tests"
+        elif "These tests fail" in prompt:
+            kind = "fix"
+        else:
+            kind = "code"
+        queue = self.queues[kind]
+        if len(queue) > 1:
+            self.repeat[kind] = queue.pop(0)  # the last answer of a queue is repeated for further calls
+            return self.repeat[kind]
+        return queue[0] if queue else self.repeat.get(kind, "")
+
+    def prompts_of(self, marker):
+        return [p for p in self.prompts if marker in p]
+
+
+def solve(tmp_path, backend, **config):
+    return Coder(tmp_path / "ws", backend, CoderConfig(**config)).solve(REQ)
+
+
+# ---------------- spec examples ----------------
+def test_examples_become_tests_that_run_without_any_model():
+    examples = spec.extract_examples(REQ)
+    assert [(e.call, e.expected) for e in examples] == [
+        ("slugify('Hello World')", "'hello-world'"),
+        ("word_count('a b c')", "3"),
+    ]
+    outcome = sandbox.run_pytest(
+        "def slugify(t):\n    return '-'.join(t.lower().split())\ndef word_count(t):\n    return len(t.split())\n",
+        {"test_spec.py": spec.examples_to_tests(examples)},
+    )
+    assert outcome.all_passed and len(outcome.passed) == 2
+    assert spec.extract_examples("no examples here, f(x) -> y") == [] and spec.examples_to_tests([]) == ""
+
+
+# ---------------- sandbox ----------------
+def test_sandbox_isolation_timeouts_and_stdin():
+    ok = "from module import f\n\n\ndef test_f():\n    assert f() == 1\n"
+    assert sandbox.run_pytest("def f():\n    return 1\n", {"test_a.py": ok}).all_passed
+    hung = sandbox.run_pytest("while True:\n    pass\n", {"test_a.py": ok}, timeout=2)
+    assert hung.timed_out and not hung.all_passed
+    asks = sandbox.run_pytest("x = input()\n", {"test_a.py": "import module\n\n\ndef test_a():\n    pass\n"})
+    assert not asks.all_passed and asks.errors  # fails at import instead of waiting for a keyboard
+    broken = sandbox.run_pytest("def (\n", {"test_a.py": ok})
+    assert broken.errors and not broken.all_passed
+    nothing = sandbox.run_pytest("x = 1\n", {"test_a.py": "def helper():\n    pass\n"})
+    assert not nothing.all_passed  # a run without tests is not a pass
+
+
+def test_sandbox_ignores_ambient_pytest_configuration(tmp_path, monkeypatch):
+    """Regression: the parent repository's options and PYTEST_ADDOPTS decided whether generated tests 'failed'."""
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--definitely-not-an-option")
+    (tmp_path / "pytest.ini").write_text("[pytest]\naddopts = --also-not-an-option\n")  # an ancestor of the run
+    (tmp_path / "conftest.py").write_text("raise RuntimeError('parent conftest must not be loaded')\n")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    tests = {"test_a.py": "from module import f\n\n\ndef test_f():\n    assert f() == 1\n"}
+    outcome = sandbox.run_pytest("def f():\n    return 1\n", tests)
+    assert outcome.all_passed and outcome.returncode == 0
+
+
+def test_each_run_sees_only_its_own_module():
+    tests = {"test_a.py": "from module import f\n\n\ndef test_f():\n    assert f() == 1\n"}
+    assert sandbox.run_pytest("def f():\n    return 1\n", tests).all_passed
+    assert not sandbox.run_pytest("def f():\n    return 2\n", tests).all_passed  # no stale bytecode, no shared state
+
+
+# ---------------- pipeline ----------------
+def test_good_candidate_passes_and_everything_is_written(tmp_path):
+    backend = Script()
+    result = solve(tmp_path, backend)
+    assert result.status == "passed" and result.ok and result.passed == result.total == 4
+    assert result.rounds == 0 and result.llm_calls == 3  # interface, tests, one candidate (the first one passes)
+    ws = tmp_path / "ws"
+    assert "def slugify" in (ws / "src" / "module.py").read_text()
+    assert (ws / "tests" / "test_spec.py").exists() and (ws / "tests" / "test_model.py").exists()
+    assert json.loads((ws / "logs" / "result.json").read_text())["status"] == "passed"
+    assert len((ws / "logs" / "llm_calls.jsonl").read_text().splitlines()) == 3
+    # the requirement text comes first in every prompt: the same prefix is reused from the model's cache
+    assert all(p.startswith("Requirements:\n" + REQ) for p in backend.prompts)
+
+
+def test_best_of_several_candidates_is_selected_without_repair(tmp_path):
+    result = solve(tmp_path, Script(codes=(WRONG_CODE, GOOD_CODE)), n_candidates=2)
+    assert result.status == "passed" and result.rounds == 0 and result.llm_calls == 4
+
+
+def test_repair_gets_only_failing_tests_and_the_last_patch_is_verified(tmp_path):
+    """Regression: the old script patched after its last failure and then reported 'failed' without running it."""
+    backend = Script(codes=(WRONG_CODE,), repairs=(WRONG_CODE, GOOD_CODE))
+    result = solve(tmp_path, backend, n_candidates=1, max_rounds=2, patience=5)
+    assert result.status == "passed" and result.rounds == 2
+    repair = backend.prompts_of("These tests fail")[0]
+    assert "test_example_1_slugify" in repair and "assert 'hello_world' == 'hello-world'" in repair
+    assert "test_slug_extra_spaces" in repair and "return len(text)" in repair  # failing test + current code
+    assert "test_count_empty" not in repair  # a passing test is not shown
+    assert backend.kw[-1]["temperature"] > backend.kw[-2]["temperature"]  # more diversity on later rounds
+
+
+def test_worse_repair_is_rolled_back_and_patience_ends_the_loop(tmp_path):
+    broken = "```python\ndef slugify(text):\n    return text\n```"
+    backend = Script(codes=(WRONG_CODE,), repairs=(broken,))
+    result = solve(tmp_path, backend, n_candidates=1, max_rounds=5, patience=2)
+    assert result.rounds == 2 and "no improvement" in result.message and result.status == "partial"
+    assert "return '_'.join" in (tmp_path / "ws" / "src" / "module.py").read_text()  # the best code, not the last
+
+
+def test_wrong_model_test_is_reported_as_contested_not_as_a_pass(tmp_path):
+    wrong = "```python\nfrom module import slugify\n\n\ndef test_wrong_expectation():\n    assert slugify('A b') == 'a_b'\n```"
+    result = solve(tmp_path, Script(tests=wrong), n_candidates=1, max_rounds=1, patience=1)
+    assert result.status == "passed_grounded" and not result.ok  # all examples pass, only a model test is in doubt
+    assert result.contested == ["test_model.py::test_wrong_expectation"]
+
+
+def test_names_missing_from_the_module_are_repaired_before_anything_runs(tmp_path):
+    script = "```python\nprint('hello')\n```"
+    backend = Script(codes=(script, GOOD_CODE))
+    result = solve(tmp_path, backend, n_candidates=1)
+    assert result.ok and len(backend.prompts_of("does not define: slugify, word_count")) == 1
+
+
+def test_tests_importing_names_outside_the_interface_are_rewritten(tmp_path):
+    bad = "```python\nfrom module import slugify, shout\n\n\ndef test_a():\n    assert shout('a') == 'A'\n```"
+    backend = Script(tests=bad)
+    backend.queues["tests"] = [bad, MODEL_TESTS]
+    result = solve(tmp_path, backend)
+    assert result.ok and "not in the public API: shout" in backend.prompts_of("Write a SHORT pytest")[1]
+
+
+def test_time_budget_returns_the_best_code_found_so_far(tmp_path, monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(agent.time, "monotonic", lambda: now[0])
+    backend = Script(codes=(WRONG_CODE,), repairs=(WRONG_CODE, GOOD_CODE))
+    generate = backend.generate
+
+    def slow_generate(prompt, **kw):
+        now[0] += 40.0  # every model call takes 40 simulated seconds
+        return generate(prompt, **kw)
+
+    backend.generate = slow_generate
+    result = solve(tmp_path, backend, n_candidates=1, max_rounds=5, patience=5, max_seconds=130)
+    assert result.status == "partial" and "time budget" in result.message
+    assert "return '_'.join" in (tmp_path / "ws" / "src" / "module.py").read_text()  # best so far is still delivered
+
+
+def test_without_any_code_the_result_is_failed_not_an_exception(tmp_path):
+    result = solve(tmp_path, Script(codes=("```python\n```",)), n_candidates=1, max_rounds=1)
+    assert result.status == "failed" and not result.ok
+
+
+# ---------------- prompt helpers ----------------
+def test_fit_prompt_trims_logs_before_anything_else():
+    sections = {"req": "R" * 100, "code": "C" * 1000, "logs": "L" * 5000}
+    prompt = fit_prompt(lambda s: s["req"] + s["code"] + s["logs"], sections, 2500, ("logs", "code"))
+    assert len(prompt) <= 2500 and prompt.startswith("R" * 100) and "[trimmed]" in prompt and prompt.count("C") == 1000
+
+
+def test_test_sources_include_decorators():
+    src = "import pytest\n\n\n@pytest.mark.parametrize('a', [1, 2])\ndef test_a(a):\n    assert a\n\n\ndef helper():\n    pass\n"
+    assert list(sources_of_tests(src)) == ["test_a"] and sources_of_tests(src)["test_a"].startswith(
+        "@pytest.mark.parametrize"
+    )

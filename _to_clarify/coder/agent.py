@@ -1,0 +1,407 @@
+"""The coder: requirements in, a module that passes verified tests out. Built for small local models.
+
+Pipeline (``Coder.solve``)
+
+1. **Spec examples** - ``a(1) -> 2`` style examples in the requirements become tests without any model (``spec.py``).
+   They are the only tests that cannot be wrong, so they count three times.
+2. **Interface** - the model fixes names and signatures first (stubs); tests and code are then written against the
+   same interface, which removes the most common failure of small models: tests import names the module lacks.
+3. **Tests** - model-written tests behind a deterministic quality gate (``find_test_issues`` and imports that must
+   exist in the interface).
+4. **Candidates** - several implementations (different temperature and seed) are executed against all tests in a
+   sandbox (``sandbox.py``); the best score wins (dual execution agreement: tests that no candidate passes are
+   reported as *contested* instead of being trusted).
+5. **Repair** - only the failing tests with their assertion values go back to the model, starting from the *best*
+   code so far. A repair that scores lower is thrown away (the old loop always kept the latest patch), and the loop
+   stops after ``patience`` rounds without progress or at the time budget.
+
+The verdict comes from the executed tests of the best code, it is always checked after the last repair (the old
+script reported failure after its last patch without running it), and it is written to ``logs/result.json``.
+
+    python agent.py --req requirements.txt --workspace ws
+"""
+
+import argparse
+import ast
+import json
+import sys
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from llm_programmer import (
+    LlamaCppBackend,
+    ModelConfig,
+    defined_names,
+    extract_code,
+    find_test_issues,
+    imported_names,
+    salvage_python,
+)
+from sandbox import TestOutcome, run_pytest
+from spec import Example, examples_to_tests, extract_examples
+
+SPEC_WEIGHT = 3  # a test from the requirements is worth three model-written ones
+_CUT_OFF = ("length", "degenerate")
+
+
+@dataclass
+class CoderConfig:
+    n_candidates: int = 2  # independent first implementations (1 = no selection)
+    max_rounds: int = 4  # repair rounds after the best candidate failed
+    patience: int = 2  # rounds without a better score before giving up
+    max_seconds: float = 900.0  # wall-clock budget of one solve()
+    test_timeout: float = 30.0  # per pytest run
+    use_interface: bool = True
+    test_attempts: int = 3  # rewrites of a rejected test file
+    code_tokens: int = 1536
+    test_tokens: int = 1024
+
+
+@dataclass
+class SolveResult:
+    status: str  # passed | passed_grounded | partial | failed
+    passed: int = 0
+    total: int = 0
+    failing: list[str] = field(default_factory=list)
+    contested: list[str] = field(default_factory=list)  # model tests that no evaluated implementation passed
+    rounds: int = 0
+    llm_calls: int = 0
+    seconds: float = 0.0
+    message: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "passed"
+
+
+class _OutOfTime(Exception):
+    pass
+
+
+def _trim_middle(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    keep = max(0, limit - 30) // 2
+    return text[:keep] + "\n... [trimmed] ...\n" + text[len(text) - keep :]
+
+
+def fit_prompt(build, sections: dict[str, str], budget: int, shrinkable: tuple[str, ...]) -> str:
+    """``build(sections)`` with the largest shrinkable sections trimmed until the prompt fits ``budget`` characters."""
+    sections = dict(sections)
+    while len(prompt := build(sections)) > budget:
+        name = max(shrinkable, key=lambda k: len(sections[k]))
+        if len(sections[name]) < 300:
+            return prompt  # nothing left to give; the backend will report the overflow
+        sections[name] = _trim_middle(sections[name], int(len(sections[name]) * 0.7))
+    return prompt
+
+
+def sources_of_tests(tests_src: str) -> dict[str, str]:
+    """Function name -> source (decorators included) of the test functions of a file."""
+    try:
+        tree = ast.parse(tests_src)
+    except SyntaxError:
+        return {}
+    lines = tests_src.splitlines()
+    out = {}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name.startswith("test"):
+            start = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+            out[node.name] = "\n".join(lines[start - 1 : node.end_lineno])
+    return out
+
+
+class Coder:
+    def __init__(self, workspace: str | Path, backend, config: CoderConfig | None = None):
+        self.workspace = Path(workspace)
+        self.backend = backend
+        self.config = config or CoderConfig()
+        for sub in ("req", "tests", "src", "logs"):
+            (self.workspace / sub).mkdir(parents=True, exist_ok=True)
+        self.llm_calls = 0
+        self._deadline = float("inf")
+        self.tests: dict[str, str] = {}  # file name -> source
+        self.weights: dict[str, int] = {}  # file name -> weight of its tests
+
+    # ------------------------------------------------------------------ model access
+    def _ask(self, stage: str, build, sections: dict[str, str], shrinkable=(), **sampling) -> str:
+        if time.monotonic() > self._deadline:
+            raise _OutOfTime
+        budget_of = getattr(self.backend, "prompt_char_budget", None)
+        budget = budget_of(sampling.get("max_tokens")) if budget_of else 10**9
+        prompt = fit_prompt(build, sections, budget, shrinkable) if shrinkable else build(sections)
+        started = time.monotonic()
+        answer = self.backend.generate(prompt, **sampling)
+        self.llm_calls += 1
+        record = {
+            "stage": stage,
+            "prompt_chars": len(prompt),
+            "answer_chars": len(answer),
+            "seconds": round(time.monotonic() - started, 2),
+            "finish": getattr(self.backend, "last_finish_reason", None),
+        }
+        with (self.workspace / "logs" / "llm_calls.jsonl").open("a") as log:
+            log.write(json.dumps(record) + "\n")
+        return answer
+
+    def _cut_off(self) -> bool:
+        return getattr(self.backend, "last_finish_reason", None) in _CUT_OFF
+
+    def _code(self, raw: str) -> str:
+        code = extract_code(raw)
+        return salvage_python(code) if self._cut_off() else code
+
+    # ------------------------------------------------------------------ stages
+    def _interface(self, req: str, examples: list[Example]) -> str:
+        def build(s):
+            return (
+                f"Requirements:\n{s['req']}\n\n{s['examples']}"
+                "List the public API these requirements need as Python stubs: imports, then every function or class "
+                "with its exact name, type-hinted signature and a one-line docstring; the body is `...`. "
+                "Use exactly the names and signatures that the requirements give. Return one python code block."
+            )
+
+        raw = self._ask(
+            "interface", build, {"req": req, "examples": self._examples_block(examples)}, ("req",), max_tokens=512
+        )
+        code = self._code(raw)
+        names = defined_names(code)
+        return code if names else ""
+
+    @staticmethod
+    def _examples_block(examples: list[Example]) -> str:
+        if not examples:
+            return ""
+        lines = [f"- {e.call} raises {e.raises}" if e.raises else f"- {e.call} == {e.expected}" for e in examples]
+        return "Examples from the requirements (they must hold):\n" + "\n".join(lines) + "\n\n"
+
+    @staticmethod
+    def _head(s: dict[str, str]) -> str:
+        """Requirements, interface and examples first: the same prefix for every call (the model reuses its cache)."""
+        api = f"Public API (use exactly these names and signatures):\n```python\n{s['interface']}```\n\n"
+        return f"Requirements:\n{s['req']}\n\n{api if s['interface'] else ''}{s['examples']}"
+
+    def _test_draft(self, req: str, interface: str, examples: list[Example], index: int) -> str:
+        api_names = defined_names(interface) or set()
+
+        def build(s):
+            return (
+                f"{self._head(s)}"
+                f"Write a SHORT pytest file for this.\n\nRules:\n"
+                f"- 3 to 12 test functions, each testing ONE behaviour with 1-4 asserts.\n"
+                f"- Take expected values ONLY from the requirements, in the exact wording and format given there. "
+                f"Do not invent behaviour. Do not repeat the examples above.\n"
+                f"- Fixed inputs, deterministic: no randomness, no clock, no network. No loops; use "
+                f"@pytest.mark.parametrize for several inputs.\n"
+                f"- The implementation is the module `module`: `from module import ...` (import every name you test).\n"
+                f"{s['feedback']}Return ONLY the test file in one python code block."
+            )
+
+        sections = {"req": req, "interface": interface, "examples": self._examples_block(examples), "feedback": ""}
+        best, best_issues = "", None
+        for attempt in range(self.config.test_attempts):
+            raw = self._ask(
+                "tests",
+                build,
+                sections,
+                ("req",),
+                max_tokens=self.config.test_tokens,
+                temperature=0.2 + 0.2 * index,
+                repeat_penalty=1.05 + 0.05 * attempt,
+                seed=100 + 10 * index + attempt,
+            )
+            code = self._code(raw)
+            issues = find_test_issues(code)
+            if api_names and (unknown := sorted(imported_names(code) - api_names)):
+                issues.append(f"imports names that are not in the public API: {', '.join(unknown)}")
+            if self._cut_off():
+                issues.append("the answer was cut off, it is too long")
+            if best_issues is None or len(issues) < len(best_issues):
+                best, best_issues = code, issues
+            if not issues:
+                break
+            sections["feedback"] = (
+                "Your previous test file was rejected:\n- "
+                + "\n- ".join(issues)
+                + "\nWrite a shorter, corrected file.\n"
+            )
+        # a draft that still has syntax errors or no tests only adds noise
+        return (
+            best
+            if best_issues is not None and not any(i.startswith(("syntax", "no test")) for i in best_issues)
+            else ""
+        )
+
+    def _check_module(self, code: str, wanted: set[str]) -> str | None:
+        names = defined_names(code)
+        if names is None:
+            return "it has a syntax error"
+        missing = sorted(wanted - names)
+        return f"it does not define: {', '.join(missing)}" if missing else None
+
+    def _candidate(self, sections: dict, wanted: set[str], index: int) -> str:
+        def build(s):
+            return (
+                f"{self._head(s)}Write the Python module that implements this. Do NOT write tests.\n"
+                "Define the functions/classes with exactly the names and signatures above. No top-level side effects: "
+                'no print/input/demo calls at import time (a demo belongs under `if __name__ == "__main__":`).\n'
+                "Return ONLY the content of the file in one python code block."
+            )
+
+        sampling = {
+            "max_tokens": self.config.code_tokens,
+            "temperature": (0.2, 0.5, 0.7)[index % 3],
+            "seed": 1000 + index,
+        }
+        code = self._code(self._ask("code", build, sections, ("req",), **sampling))
+        if problem := self._check_module(code, wanted):  # one cheap repair before anything is executed
+            retry = (
+                f"{build(sections)}\n\nYour previous answer was rejected because {problem}.\n"
+                f"Previous answer:\n```python\n{_trim_middle(code, 3000)}\n```\nReturn the corrected full file."
+            )
+            code = self._code(self._ask("code_fix", lambda _s: retry, sections, **sampling))
+        return code
+
+    # ------------------------------------------------------------------ evaluation
+    def _evaluate(self, code: str) -> tuple[float, TestOutcome]:
+        outcome = run_pytest(code, self.tests, timeout=self.config.test_timeout)
+        score = sum(self.weights[test_id.split("::")[0]] for test_id in outcome.passed)
+        return float(score), outcome
+
+    def _failure_report(self, outcome: TestOutcome, limit: int = 4) -> str:
+        if not outcome.collected:
+            return "\n".join(outcome.errors)[-1500:] or "no test ran"
+        parts = []
+        for test_id, message in list(outcome.failed.items())[:limit]:
+            file_name, _, test_name = test_id.partition("::")
+            source = sources_of_tests(self.tests.get(file_name, "")).get(test_name.split("[")[0], "")
+            detail = "\n".join(ln for ln in message.splitlines() if ln.startswith("E ") or "Error" in ln)[:500]
+            parts.append(f"{test_id}\n{source}\n-> {detail or message[:500]}")
+        more = len(outcome.failed) - limit
+        if outcome.timed_out:
+            parts.append("The run timed out (endless loop, or waiting for input?).")
+        return "\n\n".join(parts) + (f"\n\n(+{more} more failing tests)" if more > 0 else "")
+
+    def _repair(self, sections: dict, code: str, outcome: TestOutcome, round_no: int) -> str:
+        def build(s):
+            return (
+                f"{self._head(s)}Current module.py:\n```python\n{s['code']}\n```\n\n"
+                f"These tests fail ({s['summary']}):\n{s['failures']}\n\n"
+                "Fix module.py so that they pass without breaking the requirements. Do not change the tests.\n"
+                "No top-level side effects. Return ONLY the full updated file in one python code block."
+            )
+
+        full = {**sections, "code": code, "failures": self._failure_report(outcome), "summary": outcome.summary}
+        raw = self._ask(
+            "repair",
+            build,
+            full,
+            ("failures", "code"),
+            max_tokens=self.config.code_tokens,
+            temperature=min(0.2 + 0.15 * round_no, 0.8),
+            seed=5000 + round_no,
+        )
+        return self._code(raw)
+
+    # ------------------------------------------------------------------ driver
+    def solve(self, req_text: str) -> SolveResult:
+        started = time.monotonic()
+        self._deadline = started + self.config.max_seconds
+        (self.workspace / "req" / "requirements.txt").write_text(req_text)
+        examples = extract_examples(req_text)
+        self.tests, self.weights = {}, {}
+        if spec_tests := examples_to_tests(examples):
+            self.tests["test_spec.py"], self.weights["test_spec.py"] = spec_tests, SPEC_WEIGHT
+        best: tuple[float, str, TestOutcome] | None = None
+        ever_passed: set[str] = set()
+        rounds = stale = 0
+        message = ""
+        try:
+            interface = self._interface(req_text, examples) if self.config.use_interface else ""
+            wanted = (defined_names(interface) or set()) | {e.function for e in examples}
+            sections = {"req": req_text, "interface": interface, "examples": self._examples_block(examples)}
+            if (draft := self._test_draft(req_text, interface, examples, 0)).strip():
+                self.tests["test_model.py"], self.weights["test_model.py"] = draft, 1
+            for i in range(self.config.n_candidates):
+                code = self._candidate(sections, wanted, i)
+                score, outcome = self._evaluate(code)
+                ever_passed |= outcome.passed
+                if best is None or score > best[0]:
+                    best = (score, code, outcome)
+                if outcome.all_passed:
+                    break
+            while best and not best[2].all_passed and rounds < self.config.max_rounds:
+                rounds += 1
+                code = self._repair(sections, best[1], best[2], rounds)
+                score, outcome = self._evaluate(code)
+                ever_passed |= outcome.passed
+                if score > best[0]:
+                    best, stale = (score, code, outcome), 0
+                else:
+                    stale += 1
+                    if stale >= self.config.patience:
+                        message = f"no improvement in {stale} rounds"
+                        break
+        except _OutOfTime:
+            message = f"time budget of {self.config.max_seconds:.0f}s used up"
+        return self._finish(best, ever_passed, rounds, time.monotonic() - started, message)
+
+    def _finish(self, best, ever_passed: set[str], rounds: int, seconds: float, message: str) -> SolveResult:
+        for name, source in self.tests.items():
+            (self.workspace / "tests" / name).write_text(source)
+        if best is None:
+            result = SolveResult("failed", rounds=rounds, llm_calls=self.llm_calls, seconds=seconds, message=message)
+        else:
+            _, code, outcome = best
+            (self.workspace / "src" / "module.py").write_text(code)
+            failing = sorted(outcome.failed) + [e.splitlines()[0] for e in outcome.errors]
+            contested = sorted(t for t in outcome.failed if not t.startswith("test_spec.py") and t not in ever_passed)
+            spec_ok = "test_spec.py" in self.tests and not any(t.startswith("test_spec.py") for t in outcome.failed)
+            if outcome.all_passed:
+                status = "passed"
+            elif spec_ok and not outcome.errors and set(outcome.failed) == set(contested):
+                status = "passed_grounded"
+            else:
+                status = "partial" if outcome.passed else "failed"
+            result = SolveResult(
+                status,
+                len(outcome.passed),
+                outcome.collected,
+                failing,
+                contested,
+                rounds,
+                self.llm_calls,
+                seconds,
+                message,
+            )
+        (self.workspace / "logs" / "result.json").write_text(json.dumps(asdict(result), indent=2))
+        return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Generate a module and tests for a requirements file")
+    parser.add_argument("--req", type=Path, required=True)
+    parser.add_argument("--workspace", type=Path, default=Path("coder_ws"))
+    parser.add_argument("--model", default="auto", help="'auto', a catalog key or a .gguf path")
+    parser.add_argument("--candidates", type=int, default=CoderConfig.n_candidates)
+    parser.add_argument("--rounds", type=int, default=CoderConfig.max_rounds)
+    parser.add_argument("--max-seconds", type=float, default=CoderConfig.max_seconds)
+    parser.add_argument("--n-ctx", type=int, default=ModelConfig.n_ctx)
+    args = parser.parse_args(argv)
+    backend = LlamaCppBackend(ModelConfig(model_name=args.model, n_ctx=args.n_ctx))
+    config = CoderConfig(n_candidates=args.candidates, max_rounds=args.rounds, max_seconds=args.max_seconds)
+    result = Coder(args.workspace, backend, config).solve(args.req.read_text())
+    print(
+        f"[{result.status}] {result.passed}/{result.total} tests, {result.rounds} repair rounds, "
+        f"{result.llm_calls} model calls, {result.seconds:.0f}s {result.message}".rstrip()
+    )
+    for item in result.failing:
+        print(f"  failing: {item}")
+    for item in result.contested:
+        print(f"  contested (no implementation passed it, the test may be wrong): {item}")
+    return 0 if result.ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

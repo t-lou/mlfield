@@ -66,9 +66,19 @@ class FakeLlama:
         self.calls = []
         FakeLlama.instances.append(self)
 
-    def create_chat_completion(self, messages, max_tokens, temperature, repeat_penalty):
-        self.calls.append((messages, max_tokens, temperature, repeat_penalty))
-        return {"choices": [{"message": {"content": "```python\nx = 1\n```"}}]}
+    answer = "```python\nx = 1\n```\nThis explanation should never be generated."
+
+    def create_chat_completion(self, messages, max_tokens, temperature, repeat_penalty, seed=None, stream=False):
+        self.calls.append((messages, max_tokens, temperature, repeat_penalty, seed, stream))
+        self.consumed = 0
+
+        def chunks():  # one chunk per line, as a streaming model would send
+            for line in self.answer.splitlines(keepends=True):
+                self.consumed += 1
+                yield {"choices": [{"delta": {"content": line}, "finish_reason": None}]}
+            yield {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+
+        return chunks()
 
 
 def fake_llama_cpp(gpu=True):
@@ -152,83 +162,40 @@ def test_explicit_path_catalog_key_and_legacy_name(env):
     assert lp.LlamaCppBackend(lp.ModelConfig(model_name="Phi-3-mini-4k-instruct-q4")).model_path == legacy
 
 
-def test_generate_uses_chat_api_and_config(env):
+def test_generate_streams_stops_after_the_code_block_and_uses_system_prompt(env):
     touch(env / "models" / "qwen2.5-coder-3b-instruct-q4_k_m.gguf")
     b = lp.LlamaCppBackend(lp.ModelConfig(temperature=0.1, max_tokens=99999, n_ctx=4096))
-    assert b.generate("hi") == "```python\nx = 1\n```"
-    messages, max_tokens, temperature, repeat_penalty = FakeLlama.instances[0].calls[0]
-    assert messages == [{"role": "user", "content": "hi"}] and temperature == 0.1 and repeat_penalty == 1.05
-    assert max_tokens == 2048  # capped at n_ctx // 2
+    assert b.generate("hi", seed=7) == "```python\nx = 1\n```\n"  # the explanation after the block is not generated
+    llama = FakeLlama.instances[0]
+    messages, max_tokens, temperature, repeat_penalty, seed, stream = llama.calls[0]
+    assert messages[0]["role"] == "system" and messages[1] == {"role": "user", "content": "hi"}
+    assert (temperature, repeat_penalty, seed, stream, max_tokens) == (0.1, 1.05, 7, True, 2048)  # capped at n_ctx // 2
+    assert llama.consumed == 3 and b.last_finish_reason == "stop"
+    llama.answer = "```python\nx = 1\n```\ntail\n"
+    assert b.generate("hi", stop_after_code=False).endswith("tail\n")
 
 
-# ---------------- programmer ----------------
-class StubBackend:
-    def __init__(self, answers, finish=None):
-        self.answers, self.finish, self.prompts, self.kw = list(answers), list(finish or []), [], []
-        self.last_finish_reason = None
-
-    def generate(self, prompt, **kw):
-        self.prompts.append(prompt)
-        self.kw.append(kw)
-        self.last_finish_reason = self.finish.pop(0) if self.finish else None
-        return self.answers.pop(0)
+def test_generate_aborts_repetition_loops(env):
+    touch(env / "models" / "qwen2.5-coder-3b-instruct-q4_k_m.gguf")
+    b = lp.LlamaCppBackend(lp.ModelConfig())
+    llama = FakeLlama.instances[0]
+    llama.answer = "```python\n" + "assert greet('x') == 'Hi x'\n" * 50
+    b.generate("hi")
+    assert b.last_finish_reason == "degenerate" and llama.consumed < 15  # not 50 lines
+    assert lp.is_degenerate("a\n" + "same line here\n" * 6) and not lp.is_degenerate("a\nb\nc\n")
 
 
-GOOD_TESTS = "```python\nfrom module import greet\n\n\ndef test_greet():\n    assert greet('Max') == 'Hi Max'\n```"
-
-
-def test_programmer_flow_strips_fences_and_fixes_code(tmp_path):
-    tests = "```python\nfrom module import add\n\n\ndef test_add():\n    assert add(1, 2) == 3\n```"
-    bad = "Here:\n```python\ndef add(a, b):\n    return a - b\n```"
-    good = "```python\ndef add(a, b):\n    return a + b\n```"
-    backend = StubBackend([tests, bad, good])
-    p = lp.LlamaProgrammer(str(tmp_path / "ws"), backend, "add numbers")
-    p.generate_tests("req")
-    p.generate_code("req")
-    assert "```" not in (p.tests_dir / "test_generated.py").read_text()
-    assert not p.run_tests()
-    p.update_code((p.logs_dir / "pytest_last.log").read_text())
-    update_prompt = backend.prompts[-1]
-    assert "return a - b" in update_prompt and "def test_add" in update_prompt  # module + tests are in the prompt
-    assert p.run_tests() and p.state["tests_passed"]
-
-
-def test_run_tests_with_relative_workspace(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    p = lp.LlamaProgrammer("./rel/ws", StubBackend([]), "")
-    (p.tests_dir / "test_ok.py").write_text("def test_ok():\n    assert True\n")
-    assert p.run_tests()
+def test_prompt_budget_leaves_room_for_the_answer(env):
+    touch(env / "models" / "qwen2.5-coder-3b-instruct-q4_k_m.gguf")
+    b = lp.LlamaCppBackend(lp.ModelConfig(n_ctx=4096, max_tokens=1024))
+    assert b.prompt_char_budget(1024) == (4096 - 1024 - lp.SYSTEM_TOKENS_RESERVE) * 3
+    assert b.prompt_char_budget(256) > b.prompt_char_budget(1024)
 
 
 def test_qwen3_selectable_by_key(env):
     f = touch(env / "models" / "Qwen3-4B-Instruct-2507-Q4_K_M.gguf")
     b = lp.LlamaCppBackend(lp.ModelConfig(model_name="qwen3-4b-instruct-2507"))
     assert b.model_path == f and b.model_key == "qwen3-4b-instruct-2507"
-
-
-def test_script_style_module_without_required_name_is_repaired(tmp_path):
-    """Regression: model wrote a demo script (prints on import) instead of defining `greet`."""
-    tests = "```python\nfrom module import greet\n\n\ndef test_greet():\n    assert greet('Max') == 'Hi Max'\n```"
-    script = "```python\nprint('Good morning Max')\n```"
-    fixed = "```python\ndef greet(name):\n    return f'Hi {name}'\n```"
-    backend = StubBackend([tests, script, fixed])
-    p = lp.LlamaProgrammer(str(tmp_path / "ws"), backend, "greet people")
-    p.generate_tests("req")
-    code = p.generate_code("req")
-    assert "def greet" in code and len(backend.prompts) == 3
-    assert "from module import greet" in backend.prompts[1]  # code generation sees the tests
-    assert "does not define: greet" in backend.prompts[2]
-    assert p.run_tests()
-
-
-def test_still_invalid_after_repairs_is_written_and_reported(tmp_path, capsys):
-    good_tests = "```python\nfrom module import f\n\n\ndef test_f():\n    assert f() == 1\n```"
-    backend = StubBackend([good_tests] + ["```python\nx = 1\n```"] * 3)
-    p = lp.LlamaProgrammer(str(tmp_path / "ws"), backend, "")
-    p.generate_tests("r")
-    p.generate_code("r")
-    assert len(backend.prompts) == 1 + 1 + p.MAX_REPAIRS  # bounded
-    assert "WARNING: module.py still invalid" in capsys.readouterr().out
 
 
 def test_defined_and_imported_names():
@@ -245,6 +212,9 @@ def test_defined_and_imported_names():
 
 
 # ---------------- test-file quality gate (regression for the degenerate generated test) ----------------
+GOOD_TESTS = "```python\nfrom module import greet\n\n\ndef test_greet():\n    assert greet('Max') == 'Hi Max'\n```"
+
+
 def degenerate_tests(n=30):
     body = "\n".join(
         f"    # Test that the greeting is different each time\n    g{i} = greet(name, {i})\n    assert g != g{i}, 'x'"
@@ -277,36 +247,3 @@ def test_salvage_python_drops_cut_off_tail():
     assert lp.salvage_python("def (") == ""
 
 
-def test_degenerate_tests_are_regenerated_with_feedback_and_stronger_penalty(tmp_path):
-    backend = StubBackend(["```python\n" + degenerate_tests() + "```", GOOD_TESTS])
-    p = lp.LlamaProgrammer(str(tmp_path / "ws"), backend, "")
-    p.generate_tests("req")
-    assert len(backend.prompts) == 2
-    assert "was rejected" in backend.prompts[1] and "repeated" in backend.prompts[1]
-    assert backend.kw[0]["max_tokens"] == p.TESTS_MAX_TOKENS
-    assert backend.kw[1]["repeat_penalty"] > backend.kw[0]["repeat_penalty"]
-    assert "def test_greet():" in (p.tests_dir / "test_generated.py").read_text()
-    assert not p.refine_tests().needs_more_refinement
-
-
-def test_cut_off_tests_trigger_retry(tmp_path):
-    cut = "```python\nfrom module import greet\n\n\ndef test_a():\n    assert greet('x') == 'Hi x'\n\n\ndef test_b():\n    assert greet('"
-    backend = StubBackend([cut, GOOD_TESTS], finish=["length", "stop"])
-    p = lp.LlamaProgrammer(str(tmp_path / "ws"), backend, "")
-    p.generate_tests("req")
-    assert len(backend.prompts) == 2 and "cut off" in backend.prompts[1]
-
-
-def test_unfixable_tests_keep_the_best_attempt_and_warn(tmp_path, capsys):
-    backend = StubBackend(
-        [
-            "```python\n" + degenerate_tests(30) + "```",
-            "```python\ndef (\n```",
-            "```python\n" + degenerate_tests(5) + "```",
-        ]
-    )
-    p = lp.LlamaProgrammer(str(tmp_path / "ws"), backend, "")
-    p.generate_tests("req")
-    assert len(backend.prompts) == p.MAX_TEST_ATTEMPTS
-    assert "WARNING: generated tests still have issues" in capsys.readouterr().out
-    assert (p.tests_dir / "test_generated.py").read_text().strip()  # best attempt is kept, never an empty file
