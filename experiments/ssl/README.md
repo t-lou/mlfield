@@ -99,4 +99,24 @@ The report does not include a random-initialization baseline. Use held-out cloud
 Sonata training config, and multiple checkpoints/seeds. Resume Point-JEPA training by setting
 `train.resume` to a saved `step_*.pt` file.
 
+Training details (model options in `model:`, all clouds of a batch run through the transformers together):
+
+* `normalize_scene` centers every cloud and scales it to the unit ball inside the model (the returned patch centers keep
+  the input units), `normalize_patches` feeds unit-radius patch shapes plus an embedding of the patch radius, and
+  `min_context_patches` makes the mask sampler redraw masks that leave too small a context. Clouds are cut to the
+  smallest cloud of the batch; clouds with fewer points than one patch layout needs are skipped.
+* `target_norm` selects the regression target: `layer` (default, layer norm of the EMA encoder output, as in I-JEPA),
+  `global` (additionally centered over all tokens of the batch with one scale) or `dim` (per-dimension standardization).
+  The last two make small token differences count more; on small synthetic scenes they made the targets hard to
+  predict, so they are options and not the default.
+* `train.amp` uses bfloat16 autocast on CUDA. The optimizer applies no weight decay to biases, norm scales and the mask
+  token. A non-finite gradient skips the update, like in the Sonata trainer.
+* The training log prints `tgt_std` (spread of the target features over tokens), `pred_std` and `rank` (effective rank
+  of the target features) next to loss, gradient norm, learning rate, EMA momentum and seconds per step. A `tgt_std`
+  near zero or a `rank` close to 1 means the targets collapsed.
+* `compare_ssl --point-jepa-encoder target` probes the EMA target encoder instead of the context encoder.
+* Checkpoints written before these options load with the old behavior (no normalization), so their features are
+  unchanged; their optimizer state is restarted when resuming.
+
+
 Tests: `python -m pytest experiments/ssl`.

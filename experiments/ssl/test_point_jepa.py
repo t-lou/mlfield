@@ -12,8 +12,14 @@ from experiments.ssl.point_jepa import (
     PointJEPAConfig,
     PointJEPAExperimentConfig,
     PointJEPATrainConfig,
+    batched_patch_indices,
+    batched_sequence_order,
+    build_optimizer,
+    cloud_batch,
+    effective_rank,
     load_checkpoint,
     patch_indices,
+    sample_batch_blocks,
     sample_blocks,
     sequence_centers,
     train,
@@ -41,6 +47,7 @@ def small_config():
         target_blocks=2,
         target_ratio=(0.25, 0.25),
         context_ratio=(0.5, 0.75),
+        min_context_patches=1,
     )
 
 
@@ -76,6 +83,163 @@ def test_prediction_gradients_and_ema():
     model.ema_update(0.75)
     torch.testing.assert_close(next(model.target_encoder.parameters()), initial * 0.75 + source * 0.25)
     assert not model.target_encoder.training
+
+
+def test_batched_patching_matches_single_clouds():
+    torch.manual_seed(3)
+    xyz = torch.randn(3, 40, 3) * torch.tensor([9.0, 9.0, 1.0])
+    centers, neighbors = batched_patch_indices(xyz, 8, 5)
+    order = batched_sequence_order(centers)
+    for b in range(3):
+        c, n = patch_indices(xyz[b], 8, 5)
+        torch.testing.assert_close(centers[b], c)
+        assert torch.equal(neighbors[b], n)
+        assert torch.equal(order[b], sequence_centers(c))
+        assert sorted(order[b].tolist()) == list(range(8))  # a permutation of the patches
+    with pytest.raises(ValueError, match="expected"):
+        batched_patch_indices(xyz[0], 8, 5)
+
+
+def test_farthest_point_sampling_never_repeats_a_point_even_with_duplicates():
+    xyz = torch.tensor([[[0.0, 0, 0], [0.0, 0, 0], [0.0, 0, 0], [5.0, 0, 0], [5.0, 0, 0], [9.0, 0, 0]]])
+    _, _, selected = batched_patch_indices(xyz, 6, 2, return_selected=True)
+    assert sorted(selected[0].tolist()) == list(range(6))
+
+
+def test_batch_masks_share_sizes_and_respect_the_minimum_context():
+    cfg = PointJEPAConfig(
+        num_patches=32,
+        patch_size=4,
+        target_blocks=3,
+        target_ratio=(0.1, 0.2),
+        min_context_patches=6,
+        embed_dim=8,
+        encoder_heads=2,
+        predictor_dim=8,
+        predictor_heads=2,
+    )
+    for seed in range(30):
+        torch.manual_seed(seed)
+        context, targets = sample_batch_blocks(5, 32, cfg, torch.device("cpu"))
+        assert context.shape[0] == 5 and context.shape[1] >= 6
+        assert all(t.shape[0] == 5 for t in targets) and len(targets) == 3
+        for b in range(5):
+            used = torch.cat([t[b] for t in targets])
+            assert not set(context[b].tolist()) & set(used.tolist())  # context never sees a target patch
+            assert context[b].tolist() == sorted(set(context[b].tolist()))  # unique and in sequence order
+    impossible = PointJEPAConfig(
+        num_patches=8,
+        patch_size=2,
+        target_blocks=4,
+        target_ratio=(0.5, 0.5),
+        min_context_patches=7,
+        embed_dim=8,
+        encoder_heads=2,
+        predictor_dim=8,
+        predictor_heads=2,
+    )
+    with pytest.raises(ValueError, match="large enough context"):
+        sample_blocks(8, impossible, torch.device("cpu"))
+    with pytest.raises(ValueError, match="min_context_patches"):
+        PointJEPAConfig(num_patches=8, min_context_patches=8)
+
+
+def test_batch_forward_equals_independent_clouds_and_ignores_pose():
+    torch.manual_seed(0)
+    cfg = small_config()
+    model = PointJEPA(cfg).eval()
+    clouds = torch.randn(3, 16, 3)
+    _, f_batch = model.extract_features(clouds)
+    for b in range(3):
+        _, f_single = model.extract_features(clouds[b])
+        torch.testing.assert_close(f_batch[b], f_single, atol=1e-5, rtol=1e-4)
+    # centering and scaling the cloud are removed inside the model; the returned centers keep the input units
+    shifted = clouds[0] * 25 + torch.tensor([300.0, -40.0, 7.0])
+    c0, f0 = model.extract_features(clouds[0])
+    c1, f1 = model.extract_features(shifted)
+    torch.testing.assert_close(f0, f1, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(c1, c0 * 25 + torch.tensor([300.0, -40.0, 7.0]), atol=1e-3, rtol=1e-4)
+    raw = PointJEPA(PointJEPAConfig(**{**asdict(cfg), "normalize_scene": False})).eval()
+    assert not torch.allclose(raw.extract_features(clouds[0])[1], raw.extract_features(shifted)[1], atol=1e-2)
+    with pytest.raises(ValueError, match="encoder"):
+        model.extract_features(clouds[0], encoder="student")
+
+
+def test_target_normalization_modes_and_collapse_diagnostics():
+    torch.manual_seed(1)
+    clouds = torch.randn(4, 16, 3)
+    seen = {}
+    for mode in ("layer", "global", "dim"):
+        model = PointJEPA(PointJEPAConfig(**{**asdict(small_config()), "target_norm": mode})).train()
+        model(clouds)
+        seen[mode] = model.last_stats
+    layer = seen["layer"]["target"]
+    torch.testing.assert_close(layer.mean(dim=1), torch.zeros(len(layer)), atol=1e-4, rtol=0)  # per token
+    assert seen["dim"]["target_std"].item() == pytest.approx(1.0, abs=1e-3)  # every dimension has unit spread
+    assert seen["dim"]["target"].mean(dim=0).abs().max() < 1e-4
+    centered = seen["global"]["target"]
+    assert centered.mean(dim=0).abs().max() < 1e-4 and centered.std().item() == pytest.approx(1.0, abs=1e-3)
+    with pytest.raises(ValueError, match="target_norm"):
+        PointJEPAConfig(target_norm="batch")
+    assert effective_rank(torch.randn(200, 8)) > 6
+    assert effective_rank(torch.randn(200, 1) * torch.ones(1, 8)) < 1.01  # one direction only
+    assert effective_rank(torch.ones(50, 8)) < 1.01  # constant features
+
+
+def test_patch_shapes_are_scale_free_but_the_radius_is_kept():
+    torch.manual_seed(5)
+    cfg = small_config()
+    model = PointJEPA(cfg).eval()
+    cloud = torch.randn(16, 3)
+    _, tokens, _, _ = model.tokenize(cloud[None])
+    flat = PointJEPA(PointJEPAConfig(**{**asdict(cfg), "normalize_patches": False})).eval()
+    assert model.patch_radius is not None and flat.patch_radius is None
+    assert tokens.shape == (1, cfg.num_patches, cfg.embed_dim)
+    assert not any(k.startswith("patch_radius") for k in flat.state_dict())
+
+
+def test_gradient_flow_loss_decreases_and_optimizer_groups():
+    torch.manual_seed(2)
+    model = PointJEPA(small_config()).train()
+    optimizer = build_optimizer(model, PointJEPATrainConfig(lr=2e-3, weight_decay=0.1))
+    decayed, plain = optimizer.param_groups
+    assert decayed["weight_decay"] == 0.1 and plain["weight_decay"] == 0.0
+    plain_ids = {id(p) for p in plain["params"]}
+    assert id(model.mask_token) in plain_ids and id(model.predict_out.bias) in plain_ids
+    assert id(model.predict_out.weight) in {id(p) for p in decayed["params"]}
+    assert not any(id(p) in plain_ids | {id(q) for q in decayed["params"]} for p in model.target_encoder.parameters())
+    clouds = torch.randn(4, 16, 3)
+    first = torch.stack([model(clouds) for _ in range(8)]).mean().item()
+    for _ in range(60):
+        optimizer.zero_grad()
+        model(clouds).backward()
+        optimizer.step()
+        model.ema_update(0.9)
+    last = torch.stack([model(clouds) for _ in range(8)]).mean().item()
+    assert last < first * 0.8
+
+
+def test_cloud_batch_drops_small_clouds_and_cuts_to_common_size():
+    view = {"coord": torch.arange(30.0).reshape(10, 3), "batch": torch.tensor([0] * 2 + [1] * 5 + [2] * 3)}
+    stacked = cloud_batch(view, 3)
+    assert stacked.shape == (2, 3, 3)  # the 2-point cloud is dropped, the 5-point cloud is cut to 3 points
+    assert set(stacked[0].flatten().tolist()) <= set(range(6, 21))  # cloud 1 owns rows 2-6 (values 6..20)
+    assert set(stacked[1].flatten().tolist()) <= set(range(21, 30))  # cloud 2 owns rows 7-9 (values 21..29)
+    assert stacked[1].flatten().sort().values.tolist() == list(range(21, 30))
+    assert cloud_batch(view, 6) is None
+
+
+def test_old_checkpoints_keep_their_unnormalized_features(tmp_path):
+    legacy = PointJEPAConfig(**{**asdict(small_config()), "normalize_scene": False, "normalize_patches": False})
+    model = PointJEPA(legacy)
+    cfg = asdict(model.cfg)
+    for key in ("normalize_scene", "normalize_patches", "target_norm", "min_context_patches"):
+        cfg.pop(key)
+    path = tmp_path / "legacy.pt"
+    torch.save({"method": "point_jepa", "model": model.state_dict(), "model_config": cfg, "step": 7}, path)
+    loaded, checkpoint = load_checkpoint(path, torch.device("cpu"))
+    assert loaded.cfg.normalize_scene is False and loaded.cfg.normalize_patches is False
+    assert loaded.cfg.target_norm == "layer" and loaded.patch_radius is None and checkpoint["step"] == 7
 
 
 def test_training_resume_and_comparison(tmp_path, monkeypatch):
@@ -165,3 +329,17 @@ def test_training_resume_and_comparison(tmp_path, monkeypatch):
     assert len(report["clouds"]) == 2
     assert set(report["metrics"]) == {"sonata", "point_jepa"}
     assert "probe_r2_mean" in report["metrics"]["point_jepa"]
+
+
+def test_comparison_can_use_the_target_encoder():
+    from experiments.ssl.compare_ssl import point_features
+
+    torch.manual_seed(4)
+    model = PointJEPA(small_config()).eval()
+    cloud = torch.randn(16, 3)
+    context = point_features(model, cloud)
+    target = point_features(model, cloud, "target")
+    assert context.shape == target.shape == (16, small_config().embed_dim)
+    with torch.no_grad():
+        next(model.context_encoder.parameters()).add_(1)  # the EMA copy stays behind, the two now differ
+    assert not torch.allclose(point_features(model, cloud), point_features(model, cloud, "target"))

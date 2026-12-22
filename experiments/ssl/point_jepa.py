@@ -2,6 +2,11 @@
 
 The model follows the patch/transformer design in https://arxiv.org/abs/2404.16432.
 The object-centric method is applied to subsampled scenes; it does not use intensity.
+
+All clouds of a batch are processed together: farthest point sampling, the patch sequencer, the block masks and
+the transformers run on ``(B, ...)`` tensors, so one step costs a fixed number of kernel launches instead of one
+Python loop per cloud. Clouds are centered and scaled to the unit ball inside the model (``normalize_scene``) and the
+regression targets are layer-normalized, as in I-JEPA, so the loss cannot be lowered by shrinking the features.
 """
 
 from __future__ import annotations
@@ -10,6 +15,8 @@ import argparse
 import copy
 import math
 import os
+import time
+import warnings
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -34,6 +41,10 @@ class PointJEPAConfig:
     target_blocks: int = 4
     target_ratio: tuple[float, float] = (0.15, 0.2)
     context_ratio: tuple[float, float] = (0.4, 0.75)
+    min_context_patches: int = 8  # masks leaving a smaller context are resampled
+    normalize_scene: bool = True  # center each cloud and divide by its radius before patching
+    normalize_patches: bool = True  # unit-radius patch shapes plus a learned embedding of the patch radius
+    target_norm: str = "layer"  # "layer" | "global" (center over the batch, one scale) | "dim" (per-dimension scale)
 
     def __post_init__(self) -> None:
         self.target_ratio = tuple(self.target_ratio)
@@ -46,6 +57,10 @@ class PointJEPAConfig:
             raise ValueError("embedding dimensions must be positive")
         if self.embed_dim % self.encoder_heads or self.predictor_dim % self.predictor_heads:
             raise ValueError("embedding dimensions must be divisible by their head counts")
+        if self.target_norm not in ("layer", "global", "dim"):
+            raise ValueError("target_norm must be 'layer', 'global' or 'dim'")
+        if not 1 <= self.min_context_patches < self.num_patches:
+            raise ValueError("min_context_patches must be in [1, num_patches)")
         for name, ratio in (("target_ratio", self.target_ratio), ("context_ratio", self.context_ratio)):
             if len(ratio) != 2 or not 0 < ratio[0] <= ratio[1] <= 1:
                 raise ValueError(f"{name} must be a range in (0, 1]")
@@ -68,6 +83,7 @@ class PointJEPATrainConfig:
     log_every: int = 100
     save_every: int = 5000
     out_dir: str = "checkpoints/point_jepa"
+    amp: bool = True  # bfloat16 autocast on CUDA devices that support it
     resume: str | None = None
 
     def __post_init__(self) -> None:
@@ -88,63 +104,113 @@ class PointJEPAExperimentConfig:
 
 
 @torch.no_grad()
+def batched_patch_indices(
+    xyz: torch.Tensor, count: int, size: int, return_selected: bool = False
+) -> tuple[torch.Tensor, ...]:
+    """Farthest-point centers ``(B, count, 3)`` and nearest-neighbor indices ``(B, count, size)`` per cloud."""
+    if xyz.ndim != 3 or xyz.shape[2] != 3 or xyz.shape[1] < max(count, size):
+        raise ValueError(f"expected (B, N, 3) with N >= max({count}, {size}), got {tuple(xyz.shape)}")
+    batch, points, _ = xyz.shape
+    rows = torch.arange(batch, device=xyz.device)
+    selected = torch.empty(batch, count, dtype=torch.long, device=xyz.device)
+    distance = torch.full((batch, points), float("inf"), device=xyz.device)
+    current = xyz.sum(dim=2).argmin(dim=1)
+    for i in range(count):
+        selected[:, i] = current
+        distance = torch.minimum(distance, (xyz - xyz[rows, current][:, None]).square().sum(dim=2))
+        distance[rows, current] = -1  # a chosen point is never farthest again
+        current = distance.argmax(dim=1)
+    centers = xyz[rows[:, None], selected]
+    neighbors = torch.cdist(centers.float(), xyz.float()).topk(size, largest=False).indices
+    return (centers, neighbors, selected) if return_selected else (centers, neighbors)
+
+
+@torch.no_grad()
 def patch_indices(xyz: torch.Tensor, count: int, size: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Farthest-point centers and nearest neighbors for one cloud."""
     if xyz.ndim != 2 or xyz.shape[1] != 3 or len(xyz) < max(count, size):
         raise ValueError(f"expected (N, 3) with N >= max({count}, {size}), got {tuple(xyz.shape)}")
-    selected = torch.empty(count, dtype=torch.long, device=xyz.device)
-    distance = torch.full((len(xyz),), float("inf"), device=xyz.device)
-    current = xyz.sum(dim=1).argmin()
+    centers, neighbors = batched_patch_indices(xyz[None], count, size)
+    return centers[0], neighbors[0]
+
+
+@torch.no_grad()
+def batched_sequence_order(centers: torch.Tensor) -> torch.Tensor:
+    """Greedy nearest-neighbor walk through the patch centers ``(B, P, 3)``; returns ``(B, P)`` indices."""
+    batch, count, _ = centers.shape
+    rows = torch.arange(batch, device=centers.device)
+    distance = torch.cdist(centers.float(), centers.float())
+    order = torch.empty(batch, count, dtype=torch.long, device=centers.device)
+    available = torch.ones(batch, count, dtype=torch.bool, device=centers.device)
+    current = centers.sum(dim=2).argmin(dim=1)
     for i in range(count):
-        selected[i] = current
-        distance = torch.minimum(distance, (xyz - xyz[current]).square().sum(dim=1))
-        distance[selected[: i + 1]] = -1
-        current = distance.argmax()
-    centers = xyz[selected]
-    neighbors = torch.cdist(centers.float(), xyz.float()).topk(size, largest=False).indices
-    return centers, neighbors
+        order[:, i] = current
+        available[rows, current] = False
+        current = distance[rows, current].masked_fill(~available, float("inf")).argmin(dim=1)
+    return order
 
 
 @torch.no_grad()
 def sequence_centers(centers: torch.Tensor) -> torch.Tensor:
-    distance = torch.cdist(centers.float(), centers.float())
-    order = torch.empty(len(centers), dtype=torch.long, device=centers.device)
-    available = torch.ones(len(centers), dtype=torch.bool, device=centers.device)
-    current = centers.sum(dim=1).argmin()
-    for i in range(len(centers)):
-        order[i] = current
-        available[current] = False
-        current = distance[current].masked_fill(~available, float("inf")).argmin()
-    return order
+    return batched_sequence_order(centers[None])[0]
 
 
-def _block_length(n: int, ratio: tuple[float, float], device: torch.device) -> int:
-    value = ratio[0] + (ratio[1] - ratio[0]) * torch.rand((), device=device).item()
+def _block_length(n: int, ratio: tuple[float, float]) -> int:
+    value = ratio[0] + (ratio[1] - ratio[0]) * torch.rand(()).item()
     return min(n, max(1, round(n * value)))
 
 
-def sample_blocks(n: int, cfg: PointJEPAConfig, device: torch.device) -> tuple[torch.Tensor, list[torch.Tensor]]:
-    """Sample ordered target blocks and a context block disjoint from their union."""
+def _sample_blocks(n: int, cfg: PointJEPAConfig, lengths: list[int] | None = None):
+    """CPU sampling: ordered target blocks and a context window without the targets' union."""
     for _ in range(128):
+        sizes = lengths or [min(n - 1, _block_length(n, cfg.target_ratio)) for _ in range(cfg.target_blocks)]
+        excluded = torch.zeros(n, dtype=torch.bool)
         targets = []
-        excluded = torch.zeros(n, dtype=torch.bool, device=device)
-        for _ in range(cfg.target_blocks):
-            length = min(n - 1, _block_length(n, cfg.target_ratio, device))
-            start = torch.randint(n - length + 1, (), device=device).item()
-            block = torch.arange(start, start + length, device=device)
+        for length in sizes:
+            start = torch.randint(n - length + 1, ()).item()
+            block = torch.arange(start, start + length)
             targets.append(block)
             excluded[block] = True
-        if not excluded.all():
-            break
-    else:
-        raise ValueError("could not sample a nonempty context; reduce target ratios or target_blocks")
-    length = _block_length(n, cfg.context_ratio, device)
-    starts = torch.arange(n - length + 1, device=device)
-    windows = starts[:, None] + torch.arange(length, device=device)
-    valid_starts = starts[(~excluded[windows]).any(dim=1)]
-    start = valid_starts[torch.randint(len(valid_starts), (), device=device)]
-    candidates = start + torch.arange(length, device=device)
-    return candidates[~excluded[candidates]], targets
+        length = _block_length(n, cfg.context_ratio)
+        starts = torch.arange(n - length + 1)
+        free = ~excluded[starts[:, None] + torch.arange(length)]
+        valid_starts = starts[free.sum(dim=1) >= cfg.min_context_patches]
+        if len(valid_starts):
+            candidates = valid_starts[torch.randint(len(valid_starts), ())] + torch.arange(length)
+            return candidates[~excluded[candidates]], targets
+    raise ValueError("could not sample a large enough context; reduce target ratios or target_blocks")
+
+
+def sample_blocks(n: int, cfg: PointJEPAConfig, device: torch.device) -> tuple[torch.Tensor, list[torch.Tensor]]:
+    """Sample ordered target blocks and a context block (at least ``min_context_patches``) disjoint from them."""
+    context, targets = _sample_blocks(n, cfg)
+    return context.to(device), [block.to(device) for block in targets]
+
+
+def sample_batch_blocks(
+    batch: int, n: int, cfg: PointJEPAConfig, device: torch.device
+) -> tuple[torch.Tensor, list[torch.Tensor]]:
+    """Masks for a batch, I-JEPA style: block sizes are shared, positions are drawn per cloud.
+
+    Returns the context indices ``(B, M)`` (all clouds cut to the smallest context) and one ``(B, L_t)`` index tensor
+    per target block, so the whole batch runs through the transformers at once.
+    """
+    lengths = [min(n - 1, _block_length(n, cfg.target_ratio)) for _ in range(cfg.target_blocks)]
+    samples = [_sample_blocks(n, cfg, lengths) for _ in range(batch)]
+    keep = min(len(context) for context, _ in samples)
+    contexts = []
+    for context, _ in samples:
+        chosen = torch.randperm(len(context))[:keep].sort().values
+        contexts.append(context[chosen])
+    targets = [torch.stack([blocks[k] for _, blocks in samples]) for k in range(cfg.target_blocks)]
+    return torch.stack(contexts).to(device), [block.to(device) for block in targets]
+
+
+def effective_rank(features: torch.Tensor) -> float:
+    """exp(entropy) of the normalized singular values of ``(T, D)`` features; low values mean (partial) collapse."""
+    values = torch.linalg.svdvals(features.float() - features.float().mean(dim=0, keepdim=True))
+    share = values.square() / values.square().sum().clamp_min(1e-12)
+    return float(torch.exp(-(share * share.clamp_min(1e-12).log()).sum()))
 
 
 class PatchEncoder(nn.Module):
@@ -154,9 +220,10 @@ class PatchEncoder(nn.Module):
         self.second = nn.Sequential(nn.Linear(512, 512), nn.GELU(), nn.Linear(512, dim))
 
     def forward(self, patches: torch.Tensor) -> torch.Tensor:
+        """``(..., S, 3)`` patches to ``(..., dim)`` tokens (mini PointNet, max pooled over the S points)."""
         local = self.first(patches)
-        pooled = local.amax(dim=1, keepdim=True).expand_as(local)
-        return self.second(torch.cat((local, pooled), dim=-1)).amax(dim=1)
+        pooled = local.amax(dim=-2, keepdim=True).expand_as(local)
+        return self.second(torch.cat((local, pooled), dim=-1)).amax(dim=-2)
 
 
 def _transformer(dim: int, heads: int, depth: int) -> nn.TransformerEncoder:
@@ -172,6 +239,7 @@ class PointJEPA(nn.Module):
         self.cfg = cfg
         self.patch_encoder = PatchEncoder(cfg.embed_dim)
         self.position = nn.Sequential(nn.Linear(3, 128), nn.GELU(), nn.Linear(128, cfg.embed_dim))
+        self.patch_radius = nn.Linear(1, cfg.embed_dim) if cfg.normalize_patches else None
         self.context_encoder = _transformer(cfg.embed_dim, cfg.encoder_heads, cfg.encoder_depth)
         self.target_encoder = copy.deepcopy(self.context_encoder)
         self.target_encoder.requires_grad_(False)
@@ -182,51 +250,94 @@ class PointJEPA(nn.Module):
         nn.init.normal_(self.mask_token, std=0.02)
         self.predictor = _transformer(cfg.predictor_dim, cfg.predictor_heads, cfg.predictor_depth)
         self.predict_out = nn.Linear(cfg.predictor_dim, cfg.embed_dim)
+        self.last_stats: dict[str, torch.Tensor] = {}
 
     def train(self, mode: bool = True) -> PointJEPA:
         super().train(mode)
         self.target_encoder.eval()
         return self
 
-    def tokenize(self, xyz: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        centers, neighbors = patch_indices(xyz, self.cfg.num_patches, self.cfg.patch_size)
-        order = sequence_centers(centers)
-        centers, neighbors = centers[order], neighbors[order]
-        tokens = self.patch_encoder(xyz[neighbors] - centers[:, None, :])
-        return centers, tokens
+    def tokenize(self, xyz: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``(B, N, 3)`` clouds to patch centers (input units), tokens, position embeddings and normalized centers."""
+        if self.cfg.normalize_scene:
+            offset = xyz.mean(dim=1, keepdim=True)
+            scale = (xyz - offset).norm(dim=2).amax(dim=1).clamp_min(1e-6)[:, None, None]
+        else:
+            offset, scale = torch.zeros_like(xyz[:, :1]), torch.ones_like(xyz[:, :1, :1])
+        centers, neighbors = batched_patch_indices(xyz, self.cfg.num_patches, self.cfg.patch_size)
+        order = batched_sequence_order(centers)
+        rows = torch.arange(len(xyz), device=xyz.device)[:, None]
+        centers, neighbors = centers[rows, order], neighbors[rows, order]
+        normalized = (centers - offset) / scale
+        patches = (xyz[rows[:, :, None], neighbors] - centers[:, :, None]) / scale[:, :, None]
+        if self.patch_radius is None:
+            return centers, self.patch_encoder(patches), self.position(normalized), normalized
+        radius = patches.norm(dim=-1).amax(dim=-1, keepdim=True).clamp_min(1e-6)
+        tokens = self.patch_encoder(patches / radius[..., None]) + self.patch_radius(radius.log())
+        return centers, tokens, self.position(normalized), normalized
 
     def forward(self, xyz: torch.Tensor) -> torch.Tensor:
-        centers, tokens = self.tokenize(xyz)
-        positions = self.position(centers)
-        context, targets = sample_blocks(len(centers), self.cfg, xyz.device)
+        """Mean block-prediction loss over a batch of clouds ``(B, N, 3)`` (or one cloud ``(N, 3)``)."""
+        xyz = xyz[None] if xyz.ndim == 2 else xyz
+        _, tokens, positions, normalized = self.tokenize(xyz)
+        rows = torch.arange(len(xyz), device=xyz.device)[:, None]
+        context, targets = sample_batch_blocks(len(xyz), tokens.shape[1], self.cfg, xyz.device)
         with torch.no_grad():
-            target_features = self.target_encoder((tokens + positions).detach().unsqueeze(0))[0]
-        context_features = self.context_encoder((tokens[context] + positions[context]).unsqueeze(0))
-        context_features = self.predict_in(context_features) + self.predict_position(centers[context]).unsqueeze(0)
-        losses = []
+            target_features = self.target_encoder((tokens + positions).detach())
+            target_features = F.layer_norm(target_features.float(), target_features.shape[-1:])
+            if self.cfg.target_norm != "layer":
+                flat = target_features.flatten(0, 1)
+                centered = target_features - flat.mean(dim=0)
+                scale = centered.std() if self.cfg.target_norm == "global" else flat.std(dim=0)
+                target_features = centered / scale.clamp_min(1e-3)
+        context_features = self.context_encoder(tokens[rows, context] + positions[rows, context])
+        context_features = self.predict_in(context_features) + self.predict_position(normalized[rows, context])
+        losses, predictions = [], []
         for block in targets:
-            mask = self.mask_token + self.predict_position(centers[block]).unsqueeze(0)
-            predicted = self.predictor(torch.cat((context_features, mask), dim=1))[:, len(context) :]
-            losses.append(F.smooth_l1_loss(self.predict_out(predicted)[0], target_features[block]))
+            mask = self.mask_token + self.predict_position(normalized[rows, block])
+            predicted = self.predictor(torch.cat((context_features, mask), dim=1))[:, context.shape[1] :]
+            predicted = self.predict_out(predicted).float()
+            losses.append(F.smooth_l1_loss(predicted, target_features[rows, block]))
+            predictions.append(predicted)
+        predicted = torch.cat(predictions, dim=1).detach().flatten(0, 1)
+        self.last_stats = {
+            "target_std": target_features.detach().flatten(0, 1).std(dim=0).mean(),
+            "pred_std": predicted.std(dim=0).mean(),
+            "target": target_features.detach().flatten(0, 1),
+        }
         return torch.stack(losses).mean()
 
     @torch.no_grad()
-    def extract_features(self, xyz: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        centers, tokens = self.tokenize(xyz)
-        features = self.context_encoder((tokens + self.position(centers)).unsqueeze(0))[0]
-        return centers, features
+    def extract_features(self, xyz: torch.Tensor, encoder: str = "context") -> tuple[torch.Tensor, torch.Tensor]:
+        """Patch centers and features of one cloud ``(N, 3)`` (or a batch ``(B, N, 3)``) from all patches.
+
+        ``encoder`` is ``"context"`` (default) or ``"target"``; the EMA target encoder is what I-JEPA evaluates.
+        """
+        if encoder not in ("context", "target"):
+            raise ValueError("encoder must be 'context' or 'target'")
+        single = xyz.ndim == 2
+        centers, tokens, positions, _ = self.tokenize(xyz[None] if single else xyz)
+        net = self.context_encoder if encoder == "context" else self.target_encoder
+        features = net(tokens + positions)
+        return (centers[0], features[0]) if single else (centers, features)
 
     @torch.no_grad()
     def ema_update(self, momentum: float) -> None:
-        for target, context in zip(self.target_encoder.parameters(), self.context_encoder.parameters(), strict=True):
-            target.lerp_(context, 1 - momentum)
+        torch._foreach_lerp_(
+            list(self.target_encoder.parameters()), list(self.context_encoder.parameters()), 1 - momentum
+        )
 
 
 def load_checkpoint(path: Path, device: torch.device) -> tuple[PointJEPA, dict]:
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     if not isinstance(checkpoint, dict) or checkpoint.get("method") != "point_jepa":
         raise ValueError(f"{path} is not a Point-JEPA training checkpoint")
-    model = PointJEPA(PointJEPAConfig(**checkpoint["model_config"]))
+    model_config = dict(checkpoint["model_config"])
+    model_config.setdefault("normalize_scene", False)  # checkpoints from before scene normalization
+    model_config.setdefault("target_norm", "layer")
+    model_config.setdefault("normalize_patches", False)
+    model_config.setdefault("min_context_patches", 1)
+    model = PointJEPA(PointJEPAConfig(**model_config))
     model.load_state_dict(checkpoint["model"])
     return model.to(device), checkpoint
 
@@ -260,6 +371,16 @@ def _schedule(step: int, config: PointJEPATrainConfig) -> tuple[float, float]:
     return lr, momentum
 
 
+def build_optimizer(model: PointJEPA, config: PointJEPATrainConfig) -> torch.optim.AdamW:
+    """AdamW without weight decay on biases, norm scales and the mask token."""
+    decay, no_decay = [], []
+    for name, parameter in model.named_parameters():
+        if parameter.requires_grad:
+            (no_decay if parameter.ndim < 2 or name == "mask_token" else decay).append(parameter)
+    groups = [{"params": decay, "weight_decay": config.weight_decay}, {"params": no_decay, "weight_decay": 0.0}]
+    return torch.optim.AdamW(groups, lr=config.lr)
+
+
 def _restore_training(
     model: PointJEPA, optimizer: torch.optim.Optimizer, path: str | None, device: torch.device
 ) -> int:
@@ -269,13 +390,31 @@ def _restore_training(
     if asdict(restored.cfg) != asdict(model.cfg):
         raise ValueError("resume checkpoint model configuration does not match current configuration")
     model.load_state_dict(restored.state_dict())
-    optimizer.load_state_dict(checkpoint["optimizer"])
+    if len(checkpoint["optimizer"]["param_groups"]) == len(optimizer.param_groups):
+        optimizer.load_state_dict(checkpoint["optimizer"])
+    else:
+        warnings.warn("checkpoint optimizer layout is outdated; optimizer state is restarted", stacklevel=2)
     return checkpoint["step"]
+
+
+def cloud_batch(view: dict, minimum: int) -> torch.Tensor | None:
+    """Stack the clouds of a collated view into ``(B, n, 3)``; ``n`` is the smallest cloud size of the batch.
+
+    Clouds with fewer than ``minimum`` points are dropped, larger ones are randomly cut to ``n`` points.
+    Returns ``None`` if no cloud is large enough.
+    """
+    _, counts = view["batch"].unique_consecutive(return_counts=True)
+    clouds = [c for c in torch.split(view["coord"], counts.tolist()) if len(c) >= minimum]
+    if not clouds:
+        return None
+    size = min(len(c) for c in clouds)
+    return torch.stack([c[torch.randperm(len(c), device=c.device)[:size]] for c in clouds])
 
 
 def train(config: PointJEPAExperimentConfig, device: torch.device) -> None:
     c, t = config.model, config.train
-    if t.points_per_cloud < max(c.num_patches, c.patch_size):
+    minimum = max(c.num_patches, c.patch_size)
+    if t.points_per_cloud < minimum:
         raise ValueError("points_per_cloud must be at least num_patches and patch_size")
     sonata_path = Path(t.sonata_config)
     if not sonata_path.is_file():
@@ -293,30 +432,46 @@ def train(config: PointJEPAExperimentConfig, device: torch.device) -> None:
         pin_memory=device.type == "cuda",
     )
     model = PointJEPA(c).to(device)
-    optimizer = torch.optim.AdamW(
-        (p for p in model.parameters() if p.requires_grad), lr=t.lr, weight_decay=t.weight_decay
-    )
+    optimizer = build_optimizer(model, t)
     step = _restore_training(model, optimizer, t.resume, device)
+    amp = t.amp and device.type == "cuda" and torch.cuda.is_bf16_supported()
     model.train()
+    skipped, started = 0, time.perf_counter()
     while step < t.max_steps:
         for batch in loader:
-            batch = to_device(batch, device)
-            view = batch["global_views"][0]
+            xyz = cloud_batch(to_device(batch, device)["global_views"][0], minimum)
+            if xyz is None:
+                skipped += 1
+                if skipped > 1000:
+                    raise RuntimeError(f"no cloud has the {minimum} points needed for one patch layout")
+                continue
+            skipped = 0
             optimizer.zero_grad(set_to_none=True)
-            losses = [model(view["coord"][view["batch"] == i]) for i in view["batch"].unique()]
-            loss = torch.stack(losses).mean()
+            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+                loss = model(xyz)
             if not torch.isfinite(loss):
                 raise RuntimeError(f"non-finite loss at step {step}")
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), t.grad_clip, error_if_nonfinite=True)
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), t.grad_clip)
             lr, momentum = _schedule(step, t)
             for group in optimizer.param_groups:
                 group["lr"] = lr
-            optimizer.step()
-            model.ema_update(momentum)
+            if torch.isfinite(grad_norm):
+                optimizer.step()
+                model.ema_update(momentum)
+            else:
+                warnings.warn(f"step {step}: non-finite grad norm, update skipped", stacklevel=2)
             step += 1
             if step % t.log_every == 0:
-                print(f"step {step} | loss {loss.item():.5f} | lr {lr:.3g}", flush=True)
+                stats = model.last_stats
+                print(
+                    f"step {step} | loss {loss.item():.5f} | tgt_std {stats['target_std'].item():.3f} "
+                    f"pred_std {stats['pred_std'].item():.3f} rank {effective_rank(stats['target']):.1f} "
+                    f"| gn {float(grad_norm):.2f} | lr {lr:.3g} | ema {momentum:.5f} "
+                    f"| {(time.perf_counter() - started) / t.log_every:.3f} s/step",
+                    flush=True,
+                )
+                started = time.perf_counter()
             if step % t.save_every == 0 or step == t.max_steps:
                 path = Path(t.out_dir) / f"step_{step:07d}.pt"
                 save_checkpoint(path, model, optimizer, t, step)

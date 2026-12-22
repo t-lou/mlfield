@@ -21,13 +21,13 @@ from experiments.ssl.sonata_metrics import geometry_targets, ridge_probe_r2
 
 
 @torch.no_grad()
-def point_features(model, xyz: torch.Tensor) -> torch.Tensor:
-    centers, features = model.extract_features(xyz)
+def point_features(model, xyz: torch.Tensor, encoder: str = "context") -> torch.Tensor:
+    centers, features = model.extract_features(xyz, encoder)
     nearest = torch.cdist(xyz.float(), centers.float()).argmin(dim=1)
     return features[nearest]
 
 
-def evaluate(sonata, jepa, samples: list[tuple[str, dict]], device: torch.device) -> dict:
+def evaluate(sonata, jepa, samples: list[tuple[str, dict]], device: torch.device, encoder: str = "context") -> dict:
     if len(samples) < 2:
         raise ValueError("comparison requires at least two clouds for held-out-by-cloud probes")
     feature_sets: dict[str, list[np.ndarray]] = {"sonata": [], "point_jepa": []}
@@ -40,7 +40,7 @@ def evaluate(sonata, jepa, samples: list[tuple[str, dict]], device: torch.device
         if target is None:
             raise RuntimeError("geometry targets require scipy and at least four points per cloud")
         sonata_features = sonata.extract_features(view).feat
-        jepa_features = point_features(jepa, xyz)
+        jepa_features = point_features(jepa, xyz, encoder)
         if len(sonata_features) != len(xyz) or len(jepa_features) != len(xyz):
             raise RuntimeError(f"feature rows do not align with points for {path}")
         for name, features in (("sonata", sonata_features), ("point_jepa", jepa_features)):
@@ -63,6 +63,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--points-per-cloud", type=int, default=1024)
     parser.add_argument("--max-clouds", type=int, default=8)
+    parser.add_argument("--point-jepa-encoder", choices=("context", "target"), default="context")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device")
     args = parser.parse_args()
@@ -89,7 +90,7 @@ def main() -> None:
     for index in indices:
         torch.manual_seed(args.seed + int(index))
         samples.append((str(dataset.paths[index]), dataset._load_sample(int(index))))
-    report = evaluate(sonata, jepa, samples, device)
+    report = evaluate(sonata, jepa, samples, device, args.point_jepa_encoder)
     report["settings"] = {
         "sonata_checkpoint": str(args.sonata_checkpoint),
         "point_jepa_checkpoint": str(args.point_jepa_checkpoint),
@@ -97,7 +98,7 @@ def main() -> None:
         "points_per_cloud": args.points_per_cloud,
         "seed": args.seed,
         "sonata_representation": "teacher, upcast to input voxels",
-        "point_jepa_representation": "context encoder, nearest patch center",
+        "point_jepa_representation": f"{args.point_jepa_encoder} encoder, nearest patch center",
         "probe": "ridge regression, held out by cloud",
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
