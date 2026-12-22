@@ -19,6 +19,8 @@ class DETRTrainingAugmentation:
     def __call__(
         self, image: torch.Tensor, target: dict[str, torch.Tensor]
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        if "masks" in target or "keypoints" in target:
+            raise ValueError("DETRTrainingAugmentation only supports boxes; use a multi-task-aware joint transform")
         height, width = image.shape[-2:]
         boxes = target["boxes"]
         scale = boxes.new_tensor([width, height, width, height])

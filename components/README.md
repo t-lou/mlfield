@@ -9,7 +9,7 @@ import it (`from components.vit... import ...`), so run scripts from the reposit
 | `cnn/` | CNN blocks, YOLOv8-style detector (`yolo.py`), U-Net variants (residual, context, time-conditioned) |
 | `mmperc/` | multimodal BEV perception: backbones, camera / point cloud / CAN encoders (incl. Point Transformer V3), fusion blocks, heads, losses, A2D2 pipeline |
 | `semi_detr/` | EMA teacher, pseudo-label matching, consistency and export for semi-supervised DETR |
-| `efficient_teacher/` | pseudo-label assignment, losses and augmentation for Efficient Teacher |
+| `efficient_teacher/` | pseudo-label assignment, losses and augmentation for Efficient Teacher (YOLO and two-stage Faster R-CNN) |
 | `gaze/` | iTracker and GazeTR gaze-estimation models |
 | `generative/` | flow matching |
 | `colorization/` | Lab color-space preprocessing and color bins for colorization |

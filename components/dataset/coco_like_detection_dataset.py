@@ -1,4 +1,4 @@
-"""COCO-like detection dataset with a lightweight, worker-friendly annotation index.
+"""COCO-like detection dataset with optional instance masks and person keypoints.
 
 Efficiency notes (why this file looks the way it does):
 
@@ -9,6 +9,8 @@ Efficiency notes (why this file looks the way it does):
   COCO train with a handful of workers). Flat numpy arrays are never written to and stay shared.
 - The index is cached as ``.npz`` next to the annotation file (or in ``cache_dir`` / ``~/.cache``), so
   later runs skip the JSON parsing entirely.
+- Optional segmentations are stored as packed JSON bytes and decoded per sample; person keypoints
+  are joined by annotation ID into flat arrays. Detection-only runs do not load either payload.
 - ``pycocotools.COCO`` is still available as the lazy ``dataset.coco`` property (e.g. for COCOeval in the
   main process); it is only loaded when accessed and is never sent to the workers.
 - Images are decoded with PIL using JPEG draft mode (DCT-domain downscaling for images much larger than the
@@ -34,7 +36,7 @@ from torchvision.transforms.v2 import functional as TF
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 
-_INDEX_VERSION = 1
+_INDEX_VERSION = 2
 
 
 class Mode(Enum):
@@ -42,7 +44,9 @@ class Mode(Enum):
     DETR = "detr"
 
 
-def _build_index(ann_file: Path) -> dict[str, np.ndarray]:
+def _build_index(
+    ann_file: Path, *, include_masks: bool = False, include_keypoints: bool = False
+) -> dict[str, np.ndarray]:
     """Parse a COCO annotation file into flat numpy arrays (annotations grouped per image, file order kept)."""
     with open(ann_file, encoding="utf-8") as f:
         data = json.load(f)
@@ -59,7 +63,6 @@ def _build_index(ann_file: Path) -> dict[str, np.ndarray]:
     ann_category = np.array([a["category_id"] for a in annotations], dtype=np.int64)
     ann_area = np.array([a.get("area", 0.0) for a in annotations], dtype=np.float32)
     ann_iscrowd = np.array([a.get("iscrowd", 0) for a in annotations], dtype=np.uint8)
-    del data, annotations
 
     # category id -> contiguous index, -1 for ids that are not in "categories"
     if len(category_ids):
@@ -75,7 +78,7 @@ def _build_index(ann_file: Path) -> dict[str, np.ndarray]:
     offsets = np.zeros(len(image_ids) + 1, dtype=np.int64)
     np.cumsum(counts, out=offsets[1:])
 
-    return {
+    index = {
         "image_ids": image_ids,
         "file_names": file_names,
         "category_ids": category_ids,
@@ -84,24 +87,48 @@ def _build_index(ann_file: Path) -> dict[str, np.ndarray]:
         "ann_category_index": ann_category_index[order].astype(np.int32),
         "ann_area": ann_area[order],
         "ann_iscrowd": ann_iscrowd[order],
+        "ann_ids": np.array([a.get("id", -1) for a in annotations], dtype=np.int64)[order],
     }
+    if include_masks:
+        index["image_sizes"] = np.array([[image["height"], image["width"]] for image in images], dtype=np.int64)
+        segments = [json.dumps(annotations[i]["segmentation"]).encode("utf-8") for i in order]
+        index["segmentation_offsets"] = np.concatenate(
+            [np.zeros(1, dtype=np.int64), np.cumsum([len(segment) for segment in segments], dtype=np.int64)]
+        )
+        index["segmentation_data"] = np.frombuffer(b"".join(segments), dtype=np.uint8)
+    if include_keypoints:
+        index["ann_keypoints"] = np.array([a["keypoints"] for a in annotations], dtype=np.float32).reshape(-1, 17, 3)[
+            order
+        ]
+        index["ann_num_keypoints"] = np.array([a["num_keypoints"] for a in annotations], dtype=np.int64)[order]
+    return index
 
 
-def _index_cache_candidates(ann_file: Path, cache_dir: str | os.PathLike | None) -> list[Path]:
+def _index_cache_candidates(
+    ann_file: Path, cache_dir: str | os.PathLike | None, *, include_masks: bool = False, include_keypoints: bool = False
+) -> list[Path]:
     stat = ann_file.stat()
-    key = hashlib.sha1(f"{ann_file.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{_INDEX_VERSION}".encode()).hexdigest()[
-        :16
-    ]
+    key = hashlib.sha1(
+        f"{ann_file.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{_INDEX_VERSION}|{include_masks}|{include_keypoints}".encode()
+    ).hexdigest()[:16]
     name = f".{ann_file.stem}.{key}.index.npz"
     if cache_dir is not None:
         return [Path(cache_dir) / name]
     return [ann_file.parent / name, Path.home() / ".cache" / "coco_like_index" / name]
 
 
-def load_annotation_index(ann_file: str | os.PathLike, cache_dir: str | os.PathLike | None = None) -> dict:
+def load_annotation_index(
+    ann_file: str | os.PathLike,
+    cache_dir: str | os.PathLike | None = None,
+    *,
+    include_masks: bool = False,
+    include_keypoints: bool = False,
+) -> dict[str, np.ndarray]:
     """Flat annotation index of a COCO json, cached as .npz (first writable cache location wins)."""
     ann_file = Path(ann_file)
-    candidates = _index_cache_candidates(ann_file, cache_dir)
+    candidates = _index_cache_candidates(
+        ann_file, cache_dir, include_masks=include_masks, include_keypoints=include_keypoints
+    )
     for path in candidates:
         if path.exists():
             try:
@@ -110,7 +137,7 @@ def load_annotation_index(ann_file: str | os.PathLike, cache_dir: str | os.PathL
             except (OSError, ValueError, KeyError):
                 pass  # corrupt / partial cache, rebuild below
 
-    index = _build_index(ann_file)
+    index = _build_index(ann_file, include_masks=include_masks, include_keypoints=include_keypoints)
     for path in candidates:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -140,6 +167,8 @@ class COCOLikeDetectionDataset(Dataset):
         cache_dir: str | None = None,
         detr_transform: Callable[[torch.Tensor, dict[str, torch.Tensor]], tuple[torch.Tensor, dict[str, torch.Tensor]]]
         | None = None,
+        include_masks: bool = False,
+        include_keypoints: bool = False,
     ):
         """
         Args:
@@ -159,6 +188,14 @@ class COCOLikeDetectionDataset(Dataset):
                 falling back to ``~/.cache/coco_like_index``).
             detr_transform: Joint image and absolute-XYWH target transform, DETR mode only.
                 Applied before normalization, with the same image dtype convention as yolo_transform.
+                When multi-task targets are enabled, it must also transform/filter masks and keypoints
+                jointly with boxes (including swapping left/right keypoints on horizontal flips).
+            include_masks: DETR only. Add uint8 binary ``masks`` of shape (N, H, W), decoded from
+                instance polygons or RLE and resized with nearest-neighbor interpolation.
+            include_keypoints: DETR only. Join ``person_keypoints_{split}2017.json`` to instances by
+                annotation ID. Add float32 ``keypoints`` (N, 17, 3) in image pixels with COCO visibility
+                flags unchanged, and int64 ``num_keypoints`` (N,). Objects without keypoint annotations
+                have zeros; filter by ``num_keypoints > 0`` for pose supervision. All 80 classes remain.
         """
         if mode == Mode.YOLO:
             assert image_size is not None, "In YOLO mode the image size is necessary."
@@ -166,6 +203,8 @@ class COCOLikeDetectionDataset(Dataset):
             raise ValueError("yolo_transform is only supported in YOLO mode")
         if detr_transform is not None and mode != Mode.DETR:
             raise ValueError("detr_transform is only supported in DETR mode")
+        if (include_masks or include_keypoints) and mode != Mode.DETR:
+            raise ValueError("include_masks and include_keypoints are only supported in DETR mode")
 
         self.image_size = image_size
         self.split = split
@@ -173,11 +212,13 @@ class COCOLikeDetectionDataset(Dataset):
         self.yolo_transform = yolo_transform
         self.detr_transform = detr_transform
         self.return_uint8 = return_uint8
+        self.include_masks = include_masks
+        self.include_keypoints = include_keypoints
 
         self.image_dir = os.path.join(coco_root, f"{split}2017")
         self.ann_file = os.path.join(coco_root, "annotations", f"instances_{split}2017.json")
 
-        index = load_annotation_index(self.ann_file, cache_dir)
+        index = load_annotation_index(self.ann_file, cache_dir, include_masks=include_masks)
         self.image_ids = index["image_ids"]  # numpy int64 array, same order as the json "images" list
         self._file_names = index["file_names"]
         self._offsets = index["offsets"]
@@ -185,12 +226,55 @@ class COCOLikeDetectionDataset(Dataset):
         self._ann_category_index = index["ann_category_index"]
         self._ann_area = index["ann_area"]
         self._ann_iscrowd = index["ann_iscrowd"]
+        self._ann_ids = index["ann_ids"]
+        if include_masks:
+            self._image_sizes = index["image_sizes"]
+            self._segmentation_offsets = index["segmentation_offsets"]
+            self._segmentation_data = index["segmentation_data"]
+        if include_keypoints:
+            self.keypoints_ann_file = os.path.join(coco_root, "annotations", f"person_keypoints_{split}2017.json")
         # COCO category IDs are sparse/non-contiguous, so map them to [0, num_classes-1].
         self.category_ids = index["category_ids"].tolist()
         self.category_id_to_index = {category_id: i for i, category_id in enumerate(self.category_ids)}
+        if include_keypoints:
+            self._ann_keypoints, self._ann_num_keypoints = self._load_keypoints(cache_dir)
 
         self._mean = torch.tensor(IMAGENET_MEAN).view(3, 1, 1)
         self._std = torch.tensor(IMAGENET_STD).view(3, 1, 1)
+
+    def _load_keypoints(self, cache_dir: str | None) -> tuple[np.ndarray, np.ndarray]:
+        """Join pose annotations by ID, not per-image order or bounding-box coordinates."""
+        pose = load_annotation_index(self.keypoints_ann_file, cache_dir, include_keypoints=True)
+        instance_ids = self._ann_ids
+        if (instance_ids < 0).any() or len(np.unique(instance_ids)) != len(instance_ids):
+            raise ValueError("Instance annotation IDs must be unique to join person keypoints")
+        pose_ids = pose["ann_ids"]
+        if len(np.unique(pose_ids)) != len(pose_ids):
+            raise ValueError("Person keypoint annotation IDs must be unique")
+        keypoints = np.zeros((len(instance_ids), 17, 3), dtype=np.float32)
+        counts = np.zeros(len(instance_ids), dtype=np.int64)
+        order = np.argsort(instance_ids)
+        slots = np.searchsorted(instance_ids[order], pose_ids)
+        if len(pose_ids):
+            if (slots >= len(instance_ids)).any() or not np.array_equal(instance_ids[order[slots]], pose_ids):
+                raise ValueError("Person keypoint annotation IDs must match instance annotation IDs")
+            matched = order[slots]
+            pose_image_ids = np.repeat(pose["image_ids"], np.diff(pose["offsets"]))
+            instance_image_ids = np.repeat(self.image_ids, np.diff(self._offsets))
+            instance_categories = self._ann_category_index[matched]
+            pose_categories = pose["ann_category_index"]
+            if (
+                (instance_categories < 0).any()
+                or (pose_categories < 0).any()
+                or not np.array_equal(instance_image_ids[matched], pose_image_ids)
+                or not np.array_equal(
+                    np.array(self.category_ids)[instance_categories], pose["category_ids"][pose_categories]
+                )
+            ):
+                raise ValueError("Person keypoint image/category IDs must match instance annotations")
+            keypoints[matched] = pose["ann_keypoints"]
+            counts[matched] = pose["ann_num_keypoints"]
+        return keypoints, counts
 
     @cached_property
     def coco(self):
@@ -235,14 +319,39 @@ class COCOLikeDetectionDataset(Dataset):
         return (img - self._mean) / self._std
 
     def get_annotations(self, idx: int) -> dict[str, np.ndarray]:
-        """Raw annotations in original pixels (boxes are XYWH; label -1 = unknown category)."""
+        """Raw annotations in original pixels, including enabled masks/keypoints (boxes are XYWH)."""
         start, end = int(self._offsets[idx]), int(self._offsets[idx + 1])
-        return {
+        annotations = {
             "boxes": self._ann_bbox[start:end],
             "labels": self._ann_category_index[start:end],
             "area": self._ann_area[start:end],
             "iscrowd": self._ann_iscrowd[start:end].astype(bool),
         }
+        if self.include_masks:
+            height, width = self._image_sizes[idx]
+            annotations["masks"] = self._decode_masks(start, end, int(height), int(width))
+        if self.include_keypoints:
+            annotations["keypoints"] = self._ann_keypoints[start:end]
+            annotations["num_keypoints"] = self._ann_num_keypoints[start:end]
+        return annotations
+
+    def _decode_masks(self, start: int, end: int, height: int, width: int) -> np.ndarray:
+        from pycocotools import mask as mask_utils
+
+        masks = np.zeros((end - start, height, width), dtype=np.uint8)
+        for i, annotation in enumerate(range(start, end)):
+            left, right = self._segmentation_offsets[annotation : annotation + 2]
+            segmentation = json.loads(self._segmentation_data[left:right].tobytes())
+            if isinstance(segmentation, list):
+                if not segmentation:
+                    continue  # COCO permits an empty segmentation.
+                rle = mask_utils.merge(mask_utils.frPyObjects(segmentation, height, width))
+            elif isinstance(segmentation["counts"], list):
+                rle = mask_utils.frPyObjects(segmentation, height, width)
+            else:
+                rle = segmentation
+            masks[i] = mask_utils.decode(rle)
+        return masks
 
     def image_path(self, idx: int) -> str:
         return os.path.join(self.image_dir, self._file_names[idx].decode("utf-8"))
@@ -250,6 +359,23 @@ class COCOLikeDetectionDataset(Dataset):
     def load_image(self, idx: int) -> tuple[torch.Tensor, int, int]:
         """Load an image without reading its annotations, returning uint8 pixels and original size."""
         return self._load_image(self.image_path(idx))
+
+    def _format_multitask(self, start: int, end: int, orig_w: int, orig_h: int) -> dict[str, torch.Tensor]:
+        targets = {}
+        height = orig_h if self.image_size is None else self.image_size
+        width = orig_w if self.image_size is None else self.image_size
+        if self.include_masks:
+            masks = torch.from_numpy(self._decode_masks(start, end, orig_h, orig_w))
+            if self.image_size is not None and len(masks):
+                masks = TF.resize(masks, [height, width], interpolation=TF.InterpolationMode.NEAREST)
+            targets["masks"] = masks.reshape(-1, height, width)
+        if self.include_keypoints:
+            keypoints = self._ann_keypoints[start:end].copy()
+            keypoints[:, :, :2] *= np.array([width / orig_w, height / orig_h], dtype=np.float32)
+            keypoints[keypoints[:, :, 2] == 0] = 0
+            targets["keypoints"] = torch.from_numpy(keypoints)
+            targets["num_keypoints"] = torch.from_numpy(self._ann_num_keypoints[start:end].copy())
+        return targets
 
     def __getitem__(self, idx):
         img_id = int(self.image_ids[idx])
@@ -260,6 +386,7 @@ class COCOLikeDetectionDataset(Dataset):
             targets = self._format_yolo(start, end, orig_w, orig_h)
         else:
             targets = self._format_detr(start, end, img_id, orig_w, orig_h)
+            targets.update(self._format_multitask(start, end, orig_w, orig_h))
 
         if self.yolo_transform is not None:
             if not self.return_uint8:
