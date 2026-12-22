@@ -130,6 +130,7 @@ def test_flip_and_erase():
 
 def config(tmp_path, **kwargs) -> EfficientTeacherConfig:
     values = dict(
+        model="yolo",
         num_classes=CLASSES,
         batch_labeled=2,
         batch_unlabeled=2,

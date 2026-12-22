@@ -10,8 +10,8 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 import torch
-from components.efficient_teacher.efficient_teacher import EfficientTeacher
 from components.efficient_teacher.efficient_teacher_defs import EfficientTeacherConfig, Stage
+from components.efficient_teacher.teacher_student import TeacherStudent
 from components.semi_detr.semi_detr_data import InfiniteIterator, build_loader
 from components.utils.checkpoint_io import load_checkpoint, save_checkpoint
 from components.utils.logger import logger
@@ -22,15 +22,28 @@ from experiments.supervised_baselines.yolo.yolo import _build_optimizer, _collat
 
 
 class EfficientTeacherTrainer:
+    """Detector-specific parts default to YOLO and are replaced for another detector (see ``train.py``):
+
+    * ``collate_fn``: batches the labeled dataset into ``(uint8 images, targets, ids)``,
+    * ``prepare(images, targets)``: device transfer and augmentation of a labeled batch, returns what ``model`` takes,
+    * ``build_optimizer(student, cfg)``,
+    * ``channels_last``: memory format of the CUDA path (YOLO's convolutions only).
+    """
+
     def __init__(
         self,
-        model: EfficientTeacher,
+        model: TeacherStudent,
         cfg: EfficientTeacherConfig,
-        labeled_ds: Dataset,  # (uint8 image, (n, 5) targets, image_id)
+        labeled_ds: Dataset,  # (uint8 image, targets, image_id)
         unlabeled_ds: Dataset | None,  # uint8 image
         evaluator: Callable[[nn.Module], dict[str, float]] | None = None,
         device: str | torch.device | None = None,
+        collate_fn: Callable = _collate_coco_detection,
+        prepare: Callable | None = None,
+        build_optimizer: Callable = _build_optimizer,
+        channels_last: bool = True,
     ):
+        cfg = cfg.resolved()
         self.cfg = cfg
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.model = model.to(self.device)
@@ -39,9 +52,17 @@ class EfficientTeacherTrainer:
         if on_cuda:
             torch.backends.cudnn.benchmark = True  # fixed input size
             torch.backends.cuda.matmul.allow_tf32 = True
-            self.model = self.model.to(memory_format=torch.channels_last)
-        # color jitter and noise on the device, as in the YOLO script (hue jitter is slow on the CPU)
-        self.preprocess = _ImagePreprocessor(self.device, channels_last=on_cuda)
+            if channels_last:
+                self.model = self.model.to(memory_format=torch.channels_last)
+        if (
+            prepare is None
+        ):  # color jitter and noise on the device, as in the YOLO script (hue jitter is slow on the CPU)
+            preprocess = _ImagePreprocessor(self.device, channels_last=on_cuda and channels_last)
+
+            def prepare(images, targets):
+                return preprocess(images, augment=True), targets.to(self.device, non_blocking=True)
+
+        self.prepare = prepare
         # the unlabeled loader only decodes and resizes: give it the smaller share of the workers
         if cfg.burn_in_iters >= cfg.total_iters:
             unlabeled_ds = None  # supervised baseline: all workers for the labeled images
@@ -49,15 +70,13 @@ class EfficientTeacherTrainer:
         unlabeled_workers = total // 3 if unlabeled_ds is not None else 0
         labeled_cfg = replace(cfg, num_workers=total - unlabeled_workers)
         unlabeled_cfg = replace(cfg, num_workers=unlabeled_workers)
-        self.lab_it = InfiniteIterator(
-            build_loader(labeled_ds, cfg.batch_labeled, labeled_cfg, _collate_coco_detection)
-        )
+        self.lab_it = InfiniteIterator(build_loader(labeled_ds, cfg.batch_labeled, labeled_cfg, collate_fn))
         self.unl_it = (
             InfiniteIterator(build_loader(unlabeled_ds, cfg.batch_unlabeled, unlabeled_cfg, default_collate))
             if unlabeled_ds is not None
             else None
         )
-        self.opt = _build_optimizer(model.student, cfg)
+        self.opt = build_optimizer(model.student, cfg)
         self.it = 0
         self.data_wait = 0.0  # seconds spent waiting for the loaders since the last log line
         self.output_dir = Path(cfg.output_dir)
@@ -98,8 +117,7 @@ class EfficientTeacherTrainer:
         images, targets, _ = next(self.lab_it)
         unlabeled = next(self.unl_it) if stage == Stage.SSOD else None
         self.data_wait += time.perf_counter() - waiting
-        images = self.preprocess(images, augment=True)
-        targets = targets.to(self.device, non_blocking=True)
+        images, targets = self.prepare(images, targets)
         if unlabeled is not None:
             unlabeled = unlabeled.to(self.device, non_blocking=True)
 

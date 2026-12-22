@@ -39,7 +39,7 @@ mlfield/
 | Supervised baselines | [`supervised_baselines`](experiments/supervised_baselines/README.md) | YOLO, DETR, Faster R-CNN and image classifiers (transformer and CNN at equal capacity) |
 | Semi-supervised detection | [`semi_detr`](experiments/semi_detr/README.md) | EMA teacher and pseudo labels for DETR, supervised 20 % baseline |
 | | [`mixed_pl`](experiments/mixed_pl/README.md) | mixed pseudo labels (MixPL) |
-| | [`efficient_teacher`](experiments/efficient_teacher/README.md) | Efficient Teacher on YOLOv8 |
+| | [`efficient_teacher`](experiments/efficient_teacher/README.md) | Efficient Teacher with Faster R-CNN or YOLOv8 |
 | Perception | [`mmperc`](experiments/mmperc/README.md) | multimodal BEV perception (camera + LiDAR) on A2D2 |
 | | [`itracker`](experiments/itracker/README.md) | gaze estimation, iTracker baseline (MPIIGaze, GazeCapture), ONNX export and photo visualization |
 | Point clouds | [`ssl`](experiments/ssl/README.md) | Sonata and Point-JEPA self-supervised learning on Point Transformer V3, comparison, ONNX export, feature visualization |

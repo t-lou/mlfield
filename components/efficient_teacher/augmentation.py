@@ -30,13 +30,17 @@ def normalize(images: Tensor) -> Tensor:
     return images.sub_(mean).div_(std)
 
 
-def weak_view(images: Tensor) -> Tensor:
-    return normalize(to_unit_float(images))
+def weak_view(images: Tensor, normalized: bool = True) -> Tensor:
+    """``normalized=False`` keeps [0, 1] for detectors that normalize inside the model (torchvision)."""
+    images = to_unit_float(images)
+    return normalize(images) if normalized else images
 
 
-def strong_view(images: Tensor, flip_p: float = 0.5, gray_p: float = 0.2) -> tuple[Tensor, Tensor, Tensor]:
+def strong_view(
+    images: Tensor, flip_p: float = 0.5, gray_p: float = 0.2, normalized: bool = True
+) -> tuple[Tensor, Tensor, Tensor]:
     """Returns the student images, the (B,) bool mask of mirrored ones and the (B, H, W) mask of erased pixels
-    (in the unmirrored frame)."""
+    (in the unmirrored frame). ``normalized=False`` keeps [0, 1], see ``weak_view``."""
     img = color_jitter(to_unit_float(images))
     batch = img.shape[0]
     gray = torch.rand(batch, device=img.device) < gray_p
@@ -44,7 +48,7 @@ def strong_view(images: Tensor, flip_p: float = 0.5, gray_p: float = 0.2) -> tup
     img, erased = random_erase(img, n=(1, 3), scale=(0.02, 0.1))
     flip = torch.rand(batch, device=img.device) < flip_p
     img = torch.where(flip.view(-1, 1, 1, 1), img.flip(-1), img)
-    return normalize(img), flip, erased
+    return (normalize(img) if normalized else img), flip, erased
 
 
 def drop_erased_boxes(pseudo: Tensor, erased: Tensor, max_fraction: float = 0.7) -> Tensor:

@@ -292,3 +292,27 @@ def test_training_from_a_classifier_backbone_keeps_the_frozen_statistics_and_loa
         trained["layer1.0.conv1.weight"], start["layer1.0.conv1.weight"]
     )  # stage frozen by trainable_layers=3
     assert not torch.equal(trained["layer4.0.conv1.weight"], start["layer4.0.conv1.weight"])  # trained stage moved
+
+
+def test_boxes_stay_float32_under_autocast():
+    from experiments.supervised_baselines.fast_rcnn.fast_rcnn_model import FastRCNNConfig, build_fast_rcnn
+
+    model = build_fast_rcnn(FastRCNNConfig(num_classes=3, backbone="resnet18", image_size=128)).eval()
+    with torch.inference_mode(), torch.autocast("cpu", dtype=torch.bfloat16):
+        out = model([torch.rand(3, 128, 128)])
+    assert out[0]["boxes"].dtype == torch.float32
+
+
+def test_fixed_size_transform_matches_torchvision_resize():
+    from experiments.supervised_baselines.fast_rcnn.fast_rcnn_model import FastRCNNConfig, build_fast_rcnn
+    from torchvision.models.detection.transform import GeneralizedRCNNTransform
+
+    model = build_fast_rcnn(FastRCNNConfig(num_classes=3, backbone="resnet18", image_size=128))
+    t = model.transform
+    ref = GeneralizedRCNNTransform(t.min_size[0], t.max_size, t.image_mean, t.image_std)
+    imgs = [torch.rand(3, 128, 128)]
+    a, _ = t(imgs)
+    b, _ = ref(imgs)
+    assert torch.allclose(a.tensors, b.tensors, atol=1e-5)
+    small, _ = t([torch.rand(3, 64, 64)])  # other sizes still get resized
+    assert small.tensors.shape[-2:] == (128, 128)

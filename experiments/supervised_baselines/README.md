@@ -12,7 +12,7 @@ Run everything as modules from the repository root (see the top-level README), e
 | `classifier/` | torchvision classifiers and DeiT | `classifier` (trainer), `classifier_model` (`build_classifier`, `preprocess`, `load_classifier`) |
 
 * Detectors report COCO-style AP / AP50 with `yolo.average_precision`, so `yolo`, `fast_rcnn` and the
-  `efficient_teacher` YOLO runs compare with each other (not official COCO crowd/area evaluation).
+  `efficient_teacher` runs compare with each other (not official COCO crowd/area evaluation).
   DETR uses its own COCO evaluator, see [`detr/README.md`](detr/README.md).
 * `fast_rcnn` is Faster R-CNN: a Fast R-CNN box head on proposals of a learned RPN. Fast R-CNN proper needs
   externally computed proposals (Selective Search), which this repository does not have.

@@ -29,6 +29,7 @@ from components.utils.checkpoint_io import load_checkpoint
 from components.utils.logger import logger
 from torchvision.models.detection import FasterRCNN
 from torchvision.models.detection.backbone_utils import resnet_fpn_backbone
+from torchvision.models.detection.transform import GeneralizedRCNNTransform
 from torchvision.ops import misc as misc_nn_ops
 
 RESNET_BACKBONES = ("resnet18", "resnet34", "resnet50", "resnet101", "resnet152")
@@ -78,6 +79,37 @@ def load_backbone_from_classifier(backbone: nn.Module, path: str | Path, arch: s
         )
 
 
+class FixedSizeTransform(GeneralizedRCNNTransform):
+    """``GeneralizedRCNNTransform`` that skips the interpolation for images that already have the target size.
+
+    The data pipeline delivers square ``image_size`` images, for which torchvision's resize is an identity that still
+    costs an interpolation pass per image. Other sizes fall back to the regular resize, which also scales the
+    ``ignore_boxes`` that the semi-supervised target of ``components.efficient_teacher.two_stage`` may carry.
+    """
+
+    def resize(self, image, target=None):
+        old = tuple(image.shape[-2:])
+        if old == (self.min_size[0], self.min_size[0]) == (self.max_size, self.max_size):
+            return image, target
+        image, target = super().resize(image, target)
+        if target is not None and "ignore_boxes" in target:
+            new = image.shape[-2:]
+            ratio = [new[1] / old[1], new[0] / old[0]] * 2
+            target["ignore_boxes"] = target["ignore_boxes"] * target["ignore_boxes"].new_tensor(ratio)
+        return image, target
+
+
+def _output_float32(module: nn.Module, args, output):
+    """Forward hook: keep the head outputs in float32 under autocast.
+
+    torchvision decodes boxes in the dtype of the regression deltas, so with bf16 autocast proposals and final boxes
+    would sit on a grid of about 4 px at 512-1024 px images. Only the heads run in low precision, the decoding does not.
+    """
+    if isinstance(output, torch.Tensor):
+        return output.float()
+    return type(output)(_output_float32(module, args, o) for o in output)
+
+
 def build_fast_rcnn(cfg: FastRCNNConfig, load_pretrained: bool = True) -> FasterRCNN:
     """ResNet-FPN Faster R-CNN; BatchNorm is frozen with ``pretrained_backbone`` and trained from scratch otherwise.
 
@@ -97,7 +129,7 @@ def build_fast_rcnn(cfg: FastRCNNConfig, load_pretrained: bool = True) -> Faster
     )
     if cfg.backbone_checkpoint and load_pretrained:
         load_backbone_from_classifier(backbone, cfg.backbone_checkpoint, cfg.backbone)
-    return FasterRCNN(
+    model = FasterRCNN(
         backbone,
         num_classes=cfg.num_classes + 1,
         min_size=cfg.image_size,
@@ -108,6 +140,11 @@ def build_fast_rcnn(cfg: FastRCNNConfig, load_pretrained: bool = True) -> Faster
         box_nms_thresh=cfg.box_nms_thresh,
         box_detections_per_img=cfg.box_detections_per_img,
     )
+    t = model.transform
+    model.transform = FixedSizeTransform(t.min_size[0], t.max_size, t.image_mean, t.image_std)
+    model.rpn.head.register_forward_hook(_output_float32)
+    model.roi_heads.box_predictor.register_forward_hook(_output_float32)
+    return model
 
 
 def to_torchvision_targets(targets: list[dict[str, torch.Tensor]], device: torch.device | str = "cpu") -> list[dict]:
