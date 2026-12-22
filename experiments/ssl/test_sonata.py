@@ -232,6 +232,26 @@ def test_sonata_dataset_aggregates_and_filters_with_bev_grid():
         assert view["grid_coord"].tolist() == [[0, 48, 0]]
 
 
+def test_xyz_only_loader_preserves_voxel_coordinates_and_omits_unused_views():
+    with TemporaryDirectory() as temp_dir:
+        path = Path(temp_dir) / "sample.pcd"
+        array = np.array([[0.1, 0, 0, 4], [0.9, 0, 0, 6], [2, 0, 0, 7], [150, 0, 0, 9]], dtype=np.float32)
+        fake_dataset = _FakePcdDataset(path, array, ("x", "y", "z", "intensity"))
+        with patch("experiments.ssl.sonata.PcdOnlyDataset", return_value=fake_dataset):
+            full, _ = build_train_loader(temp_dir, points_per_cloud=8, num_workers=0)
+            xyz, loader = build_train_loader(temp_dir, points_per_cloud=8, batch_size=2, num_workers=0, xyz_only=True)
+            coords = torch.from_numpy(array[:, :3].copy())
+            expected, _, _ = full._voxelize(coords, torch.ones((len(coords), 1)), path)
+            actual, _, _ = xyz._voxelize(coords, None, path)
+            torch.testing.assert_close(actual, expected)
+            batch = next(iter(loader))
+            collated = _single_item_collate([xyz[0], xyz[0]])
+        assert len(batch["global_views"]) == 1 and not batch["local_views"]
+        assert set(batch["global_views"][0]) == {"coord", "batch"}
+        assert batch["global_views"][0]["coord"].shape == (2, 3)
+        assert collated["global_views"][0]["coord"].shape == (4, 3)
+
+
 def test_sonata_and_ptv3_default_to_shared_bev_geometry():
     params = BevParams()
     grid = PointGridSpec.from_bev_params(params)

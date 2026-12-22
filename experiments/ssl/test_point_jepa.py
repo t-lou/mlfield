@@ -1,3 +1,4 @@
+import copy
 import json
 import sys
 from dataclasses import asdict
@@ -83,6 +84,39 @@ def test_prediction_gradients_and_ema():
     model.ema_update(0.75)
     torch.testing.assert_close(next(model.target_encoder.parameters()), initial * 0.75 + source * 0.25)
     assert not model.target_encoder.training
+
+
+def test_grouped_predictor_matches_separate_blocks_and_gradients(monkeypatch):
+    import experiments.ssl.point_jepa as point_jepa
+
+    torch.manual_seed(19)
+    cfg = PointJEPAConfig(**{**asdict(small_config()), "target_blocks": 3})
+    model = PointJEPA(cfg).train()
+    reference = copy.deepcopy(model)
+    clouds = torch.randn(2, 16, 3)
+    context = torch.tensor([[0], [1]])
+    targets = [
+        torch.tensor([[1], [0]]),
+        torch.tensor([[2, 3], [2, 3]]),
+        torch.tensor([[2], [3]]),
+    ]
+    monkeypatch.setattr(point_jepa, "sample_batch_blocks", lambda *args: (context, targets))
+    predict = reference.predictor.forward
+    monkeypatch.setattr(
+        reference.predictor, "forward", lambda x: torch.cat([predict(part) for part in x.split(len(clouds))])
+    )
+    loss, expected = model(clouds), reference(clouds)
+    loss.backward()
+    expected.backward()
+    torch.testing.assert_close(loss, expected)
+    for (name, param), (_, ref) in zip(model.named_parameters(), reference.named_parameters()):
+        if param.grad is not None:
+            torch.testing.assert_close(param.grad, ref.grad, atol=1e-6, rtol=1e-4, msg=name)
+        else:
+            assert ref.grad is None
+    torch.testing.assert_close(model.last_stats["pred_std"], reference.last_stats["pred_std"])
+    model(clouds, collect_stats=False)
+    assert model.last_stats == {}
 
 
 def test_batched_patching_matches_single_clouds():

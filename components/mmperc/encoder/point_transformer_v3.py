@@ -332,18 +332,11 @@ def points_to_voxels(
 
     if raw_features.shape[0]:
         keys = (((batch * nx + grid_coord[:, 0]) * ny + grid_coord[:, 1]) * nz) + grid_coord[:, 2]
-        _, inverse, counts = torch.unique(keys, sorted=True, return_inverse=True, return_counts=True)
+        unique_keys, inverse, counts = torch.unique(keys, sorted=True, return_inverse=True, return_counts=True)
         voxel_feat = raw_features.new_zeros(counts.numel(), feature_dim)
         voxel_feat.index_add_(0, inverse, raw_features)
         voxel_feat /= counts.unsqueeze(-1).to(voxel_feat.dtype)
         voxel_coord = voxel_feat[:, :3]
-        unique_keys, inverse, counts = torch.unique(
-            keys,
-            sorted=True,
-            return_inverse=True,
-            return_counts=True,
-        )
-
         voxel_grid_z = unique_keys % nz
         tmp = unique_keys // nz
 

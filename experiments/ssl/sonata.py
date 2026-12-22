@@ -971,6 +971,7 @@ class SonataPCDDataset(Dataset):
         coord_fields: tuple[str, str, str] = ("x", "y", "z"),
         feature_fields: tuple[str, ...] = DEFAULT_FEATURE_FIELDS,
         input_grid: PointGridSpec | None = None,
+        xyz_only: bool = False,
     ):
         if points_per_cloud < 1:
             raise ValueError("points_per_cloud must be positive")
@@ -987,6 +988,7 @@ class SonataPCDDataset(Dataset):
         self.fields = tuple(self.fields)
         self.paths = self.dataset.datasets[0].pcd_paths
         self.points_per_cloud = points_per_cloud
+        self.xyz_only = xyz_only
         self.input_grid = input_grid or _default_input_grid()
         if grid_size is not None:
             self.input_grid = replace(self.input_grid, voxel_size_xyz=grid_size)
@@ -1003,7 +1005,7 @@ class SonataPCDDataset(Dataset):
         self.coord_names = coord_names
 
         # Validate that all requested feature fields are available in the point cloud
-        feature_names = tuple(name.strip().lower() for name in feature_fields)
+        feature_names = () if xyz_only else tuple(name.strip().lower() for name in feature_fields)
         available_fields = set(field.lower() for field in self.fields)
         missing_features = [name for name in feature_names if name not in available_fields]
         if missing_features:
@@ -1046,10 +1048,10 @@ class SonataPCDDataset(Dataset):
     def _voxelize(
         self,
         coordinates: torch.Tensor,
-        features: torch.Tensor,
+        features: torch.Tensor | None,
         path: os.PathLike[str] | str,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        voxel_input = torch.cat((coordinates, features), dim=1)
+        voxel_input = coordinates if features is None else torch.cat((coordinates, features), dim=1)
         voxel_data, is_real = points_to_voxels(
             voxel_input,
             torch.zeros(len(coordinates), dtype=torch.long),
@@ -1093,7 +1095,9 @@ class SonataPCDDataset(Dataset):
         if coordinates.shape[0] == 0:
             raise ValueError(f"Point cloud at {self.paths[idx]} contains no finite XYZ coordinates")
 
-        if self.feature_fields:
+        if self.xyz_only:
+            features = None
+        elif self.feature_fields:
             features = torch.zeros((row_count, len(self.feature_fields)), dtype=torch.float32)
             for column, field in enumerate(self.feature_fields):
                 source_idx = field_to_idx.get(field.lower())
@@ -1113,6 +1117,13 @@ class SonataPCDDataset(Dataset):
         if count > self.points_per_cloud:
             indices = torch.randperm(count)[: self.points_per_cloud]
             origin, features, grid_coord = origin[indices], features[indices], grid_coord[indices]
+
+        if self.xyz_only:
+            coord = origin + torch.randn_like(origin) * self.jitter_size
+            return {
+                "global_views": [{"coord": coord, "batch": torch.zeros(len(coord), dtype=torch.long)}],
+                "local_views": [],
+            }
 
         def make_view(indices: torch.Tensor) -> dict:
             base_coord = origin[indices]
@@ -1205,6 +1216,7 @@ def build_train_loader(
     num_workers: int = 4,
     prefetch_factor: int = 2,
     pin_memory: bool = False,
+    xyz_only: bool = False,
 ) -> tuple[SonataPCDDataset, DataLoader]:
     """Build a shuffled training loader from recursively collected PCD/PLY files.
 
@@ -1219,6 +1231,7 @@ def build_train_loader(
         coord_fields: Names of coordinate fields (x, y, z)
         feature_fields: Whitelist of feature field names to load
         input_grid: Optional grid specification
+        xyz_only: Prepare only the first XYZ view, without unused feature normalization or extra views
     """
     if batch_size < 1:
         raise ValueError("batch_size must be positive")
@@ -1234,6 +1247,7 @@ def build_train_loader(
         coord_fields,
         feature_fields,
         input_grid,
+        xyz_only,
     )
     loader_kwargs = {
         "dataset": dataset,

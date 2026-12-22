@@ -110,10 +110,12 @@ Training details (model options in `model:`, all clouds of a batch run through t
   The last two make small token differences count more; on small synthetic scenes they made the targets hard to
   predict, so they are options and not the default.
 * `train.amp` uses bfloat16 autocast on CUDA. The optimizer applies no weight decay to biases, norm scales and the mask
-  token. A non-finite gradient skips the update, like in the Sonata trainer.
+  token. A non-finite gradient skips the update, like in the Sonata trainer. Training prepares only the XYZ view it
+  uses; equal-length target blocks share a predictor call without changing the mean-per-block objective.
 * The training log prints `tgt_std` (spread of the target features over tokens), `pred_std` and `rank` (effective rank
-  of the target features) next to loss, gradient norm, learning rate, EMA momentum and seconds per step. A `tgt_std`
-  near zero or a `rank` close to 1 means the targets collapsed.
+  of the target features) next to loss, gradient norm, learning rate, EMA momentum, seconds per step and time waiting
+  for data. A `tgt_std` near zero or a `rank` close to 1 means the targets collapsed. If data wait dominates, try
+  adjusting `train.num_workers` or moving the dataset to faster storage; preprocessing still reads every input cloud.
 * `compare_ssl --point-jepa-encoder target` probes the EMA target encoder instead of the context encoder.
 * Checkpoints written before these options load with the old behavior (no normalization), so their features are
   unchanged; their optimizer state is restarted when resuming.

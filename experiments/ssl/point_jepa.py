@@ -25,7 +25,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from components.utils.config import load_config, load_yaml
 from components.utils.device import get_device
-from experiments.ssl.sonata import SonataExperimentConfig, build_train_loader, to_device
+from experiments.ssl.sonata import SonataExperimentConfig, build_train_loader
 
 
 @dataclass
@@ -276,7 +276,7 @@ class PointJEPA(nn.Module):
         tokens = self.patch_encoder(patches / radius[..., None]) + self.patch_radius(radius.log())
         return centers, tokens, self.position(normalized), normalized
 
-    def forward(self, xyz: torch.Tensor) -> torch.Tensor:
+    def forward(self, xyz: torch.Tensor, collect_stats: bool = True) -> torch.Tensor:
         """Mean block-prediction loss over a batch of clouds ``(B, N, 3)`` (or one cloud ``(N, 3)``)."""
         xyz = xyz[None] if xyz.ndim == 2 else xyz
         _, tokens, positions, normalized = self.tokenize(xyz)
@@ -293,18 +293,28 @@ class PointJEPA(nn.Module):
         context_features = self.context_encoder(tokens[rows, context] + positions[rows, context])
         context_features = self.predict_in(context_features) + self.predict_position(normalized[rows, context])
         losses, predictions = [], []
-        for block in targets:
-            mask = self.mask_token + self.predict_position(normalized[rows, block])
-            predicted = self.predictor(torch.cat((context_features, mask), dim=1))[:, context.shape[1] :]
-            predicted = self.predict_out(predicted).float()
-            losses.append(F.smooth_l1_loss(predicted, target_features[rows, block]))
-            predictions.append(predicted)
-        predicted = torch.cat(predictions, dim=1).detach().flatten(0, 1)
-        self.last_stats = {
-            "target_std": target_features.detach().flatten(0, 1).std(dim=0).mean(),
-            "pred_std": predicted.std(dim=0).mean(),
-            "target": target_features.detach().flatten(0, 1),
-        }
+        for length in sorted({block.shape[1] for block in targets}):
+            blocks = [block for block in targets if block.shape[1] == length]
+            indices = torch.cat(blocks, dim=0)
+            block_rows = rows.repeat(len(blocks), 1)
+            mask = self.mask_token + self.predict_position(normalized[block_rows, indices])
+            predictor_input = torch.cat((context_features.repeat(len(blocks), 1, 1), mask), dim=1)
+            predicted = self.predict_out(self.predictor(predictor_input)[:, context.shape[1] :]).float()
+            expected = target_features[block_rows, indices]
+            losses.extend(
+                F.smooth_l1_loss(p, e) for p, e in zip(predicted.chunk(len(blocks)), expected.chunk(len(blocks)))
+            )
+            if collect_stats:
+                predictions.append(predicted.detach())
+        if collect_stats:
+            predicted = torch.cat([p.flatten(0, 1) for p in predictions], dim=0)
+            self.last_stats = {
+                "target_std": target_features.detach().flatten(0, 1).std(dim=0).mean(),
+                "pred_std": predicted.std(dim=0).mean(),
+                "target": target_features.detach().flatten(0, 1),
+            }
+        else:
+            self.last_stats = {}
         return torch.stack(losses).mean()
 
     @torch.no_grad()
@@ -429,26 +439,31 @@ def train(config: PointJEPAExperimentConfig, device: torch.device) -> None:
         input_grid=sonata.model.input_grid,
         num_workers=t.num_workers,
         prefetch_factor=sonata.data.prefetch_factor,
-        pin_memory=device.type == "cuda",
+        xyz_only=True,
     )
     model = PointJEPA(c).to(device)
     optimizer = build_optimizer(model, t)
     step = _restore_training(model, optimizer, t.resume, device)
     amp = t.amp and device.type == "cuda" and torch.cuda.is_bf16_supported()
     model.train()
-    skipped, started = 0, time.perf_counter()
+    skipped, started, data_time = 0, time.perf_counter(), 0.0
+    print(f"Point-JEPA: device {device}, AMP {'bf16' if amp else 'off'}, loader workers {t.num_workers}", flush=True)
     while step < t.max_steps:
+        data_started = time.perf_counter()
         for batch in loader:
-            xyz = cloud_batch(to_device(batch, device)["global_views"][0], minimum)
+            data_time += time.perf_counter() - data_started
+            xyz = cloud_batch(batch["global_views"][0], minimum)
             if xyz is None:
                 skipped += 1
                 if skipped > 1000:
                     raise RuntimeError(f"no cloud has the {minimum} points needed for one patch layout")
+                data_started = time.perf_counter()
                 continue
             skipped = 0
+            xyz = xyz.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
-                loss = model(xyz)
+                loss = model(xyz, collect_stats=(step + 1) % t.log_every == 0)
             if not torch.isfinite(loss):
                 raise RuntimeError(f"non-finite loss at step {step}")
             loss.backward()
@@ -468,15 +483,18 @@ def train(config: PointJEPAExperimentConfig, device: torch.device) -> None:
                     f"step {step} | loss {loss.item():.5f} | tgt_std {stats['target_std'].item():.3f} "
                     f"pred_std {stats['pred_std'].item():.3f} rank {effective_rank(stats['target']):.1f} "
                     f"| gn {float(grad_norm):.2f} | lr {lr:.3g} | ema {momentum:.5f} "
-                    f"| {(time.perf_counter() - started) / t.log_every:.3f} s/step",
+                    f"| {(time.perf_counter() - started) / t.log_every:.3f} s/step "
+                    f"(data wait {data_time / t.log_every:.3f} s/step)",
                     flush=True,
                 )
                 started = time.perf_counter()
+                data_time = 0.0
             if step % t.save_every == 0 or step == t.max_steps:
                 path = Path(t.out_dir) / f"step_{step:07d}.pt"
                 save_checkpoint(path, model, optimizer, t, step)
             if step == t.max_steps:
                 break
+            data_started = time.perf_counter()
 
 
 def main() -> None:
