@@ -33,7 +33,13 @@ class Script:
     """Fake backend: ``rules`` maps a marker of the prompt's last words to the answers given in turn."""
 
     def __init__(self, interface=INTERFACE, tests=MODEL_TESTS, codes=(GOOD_CODE,), repairs=()):
-        self.queues = {"API": [interface], "tests": [tests], "code": list(codes), "fix": list(repairs)}
+        self.queues = {
+            "API": [interface],
+            "tests": [tests],
+            "review": ["```python\n{'approved': True, 'issues': []}\n```"],
+            "code": list(codes),
+            "fix": list(repairs),
+        }
         self.prompts, self.kw, self.last_finish_reason, self.repeat = [], [], "stop", {}
 
     def generate(self, prompt, **kw):
@@ -43,6 +49,8 @@ class Script:
             kind = "API"
         elif "Write a SHORT pytest" in prompt:
             kind = "tests"
+        elif "You are an independent test reviewer" in prompt:
+            kind = "review"
         elif "These tests fail" in prompt:
             kind = "fix"
         else:
@@ -112,22 +120,26 @@ def test_good_candidate_passes_and_everything_is_written(tmp_path):
     backend = Script()
     result = solve(tmp_path, backend)
     assert result.status == "passed" and result.ok and result.passed == result.total == 4
-    assert result.rounds == 0 and result.llm_calls == 3  # interface, tests, one candidate (the first one passes)
+    assert result.rounds == 0 and result.llm_calls == 4  # interface, tests, review, one candidate
     ws = tmp_path / "ws"
     assert "def slugify" in (ws / "src" / "module.py").read_text()
     assert (ws / "tests" / "test_spec.py").exists() and (ws / "tests" / "test_model.py").exists()
     assert json.loads((ws / "logs" / "result.json").read_text())["status"] == "passed"
-    assert len((ws / "logs" / "llm_calls.jsonl").read_text().splitlines()) == 3
+    assert len((ws / "logs" / "llm_calls.jsonl").read_text().splitlines()) == 4
+    assert json.loads((ws / "logs" / "test_review.json").read_text()) == [
+        {"attempt": 1, "approved": True, "issues": []}
+    ]
+    assert MODEL_TESTS.removeprefix("```python\n").removesuffix("```") in backend.prompts_of("Accepted tests")[0]
     # the requirement text comes first in every prompt: the same prefix is reused from the model's cache
     assert all(p.startswith("Requirements:\n" + REQ) for p in backend.prompts)
 
 
 def test_best_of_several_candidates_is_selected_without_repair(tmp_path):
     result = solve(tmp_path, Script(codes=(WRONG_CODE, GOOD_CODE)), n_candidates=2)
-    assert result.status == "passed" and result.rounds == 0 and result.llm_calls == 4
+    assert result.status == "passed" and result.rounds == 0 and result.llm_calls == 5
 
 
-def test_repair_gets_only_failing_tests_and_the_last_patch_is_verified(tmp_path):
+def test_repair_gets_full_verified_suite_and_the_last_patch_is_verified(tmp_path):
     """Regression: the old script patched after its last failure and then reported 'failed' without running it."""
     backend = Script(codes=(WRONG_CODE,), repairs=(WRONG_CODE, GOOD_CODE))
     result = solve(tmp_path, backend, n_candidates=1, max_rounds=2, patience=5)
@@ -135,7 +147,7 @@ def test_repair_gets_only_failing_tests_and_the_last_patch_is_verified(tmp_path)
     repair = backend.prompts_of("These tests fail")[0]
     assert "test_example_1_slugify" in repair and "assert 'hello_world' == 'hello-world'" in repair
     assert "test_slug_extra_spaces" in repair and "return len(text)" in repair  # failing test + current code
-    assert "test_count_empty" not in repair  # a passing test is not shown
+    assert "test_count_empty" in repair  # the complete suite stays in context alongside failure details
     assert backend.kw[-1]["temperature"] > backend.kw[-2]["temperature"]  # more diversity on later rounds
 
 
@@ -167,6 +179,61 @@ def test_tests_importing_names_outside_the_interface_are_rewritten(tmp_path):
     backend.queues["tests"] = [bad, MODEL_TESTS]
     result = solve(tmp_path, backend)
     assert result.ok and "not in the public API: shout" in backend.prompts_of("Write a SHORT pytest")[1]
+
+
+def test_reviewer_rejects_incomplete_suite_then_accepts_revised_suite(tmp_path):
+    revised = MODEL_TESTS.replace("def test_count_empty():\n    assert word_count('') == 0\n", "")
+    backend = Script(tests=MODEL_TESTS)
+    backend.queues["tests"] = [MODEL_TESTS, revised]
+    backend.queues["review"] = [
+        "```python\n{'approved': False, 'issues': ['missing a required word_count case']}\n```",
+        "```python\n{'approved': True, 'issues': []}\n```",
+    ]
+    result = solve(tmp_path, backend)
+    assert result.ok
+    test_prompts = backend.prompts_of("Write a SHORT pytest")
+    assert "missing a required word_count case" in test_prompts[1]
+    assert "test_count_empty" not in (tmp_path / "ws" / "tests" / "test_model.py").read_text()
+    assert json.loads((tmp_path / "ws" / "logs" / "test_review.json").read_text()) == [
+        {"attempt": 1, "approved": False, "issues": ["missing a required word_count case"]},
+        {"attempt": 2, "approved": True, "issues": []},
+    ]
+
+
+def test_unverified_tests_block_implementation(tmp_path):
+    backend = Script()
+    backend.queues["review"] = ["```python\n{'approved': False, 'issues': ['does not test a required behavior']}\n```"]
+    stale = tmp_path / "ws" / "tests" / "test_model.py"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("def test_stale():\n    assert False\n")
+    result = solve(tmp_path, backend, test_attempts=1)
+    assert result.status == "failed" and "code generation was not started" in result.message
+    assert not backend.prompts_of("Write the Python module")
+    assert not stale.exists()
+
+
+def test_reviewer_can_use_a_distinct_backend(tmp_path):
+    backend, reviewer = Script(), Script()
+    result = Coder(tmp_path / "ws", backend, CoderConfig(), review_backend=reviewer).solve(REQ)
+    assert result.ok
+    assert reviewer.prompts_of("You are an independent test reviewer")
+    assert not backend.prompts_of("You are an independent test reviewer")
+
+
+def test_prompt_overflow_fails_instead_of_truncating_the_requirement(tmp_path):
+    backend = Script()
+    backend.prompt_char_budget = lambda _tokens: 100
+    result = solve(tmp_path, backend)
+    assert result.status == "failed" and "above the model budget" in result.message
+    assert not backend.prompts
+
+
+def test_repair_prompt_contains_the_entire_accepted_suite(tmp_path):
+    backend = Script(codes=(WRONG_CODE,), repairs=(WRONG_CODE,))
+    solve(tmp_path, backend, n_candidates=1, max_rounds=1, patience=2)
+    repair = backend.prompts_of("These tests fail")[0]
+    assert "def test_slug_extra_spaces" in repair
+    assert "def test_count_empty" in repair
 
 
 def test_time_budget_returns_the_best_code_found_so_far(tmp_path, monkeypatch):

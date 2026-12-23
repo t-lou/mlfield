@@ -6,14 +6,13 @@ Pipeline (``Coder.solve``)
    They are the only tests that cannot be wrong, so they count three times.
 2. **Interface** - the model fixes names and signatures first (stubs); tests and code are then written against the
    same interface, which removes the most common failure of small models: tests import names the module lacks.
-3. **Tests** - model-written tests behind a deterministic quality gate (``find_test_issues`` and imports that must
-   exist in the interface).
-4. **Candidates** - several implementations (different temperature and seed) are executed against all tests in a
-   sandbox (``sandbox.py``); the best score wins (dual execution agreement: tests that no candidate passes are
-   reported as *contested* instead of being trusted).
-5. **Repair** - only the failing tests with their assertion values go back to the model, starting from the *best*
-   code so far. A repair that scores lower is thrown away (the old loop always kept the latest patch), and the loop
-   stops after ``patience`` rounds without progress or at the time budget.
+3. **Tests** - model-written tests pass a deterministic quality gate and an independent reviewer checks that they
+   cover the requirements without asserting unspecified behavior. Rejected suites are rewritten and reviewed again.
+4. **Candidates** - several implementations (different temperature and seed) are executed against the accepted,
+   persisted test suite in a sandbox (``sandbox.py``); the exact suite is included in every implementation prompt.
+   Tests that no candidate passes are reported as *contested* instead of being trusted.
+5. **Repair** - failing tests and their assertion values go back to the model, starting from the *best* code so far.
+   Repairs are tested against the same accepted suite; a lower-scoring repair is thrown away.
 
 The verdict comes from the executed tests of the best code, it is always checked after the last repair (the old
 script reported failure after its last patch without running it), and it is written to ``logs/result.json``.
@@ -81,6 +80,14 @@ class _OutOfTime(Exception):
     pass
 
 
+class _PromptTooLarge(Exception):
+    pass
+
+
+class _TestsNotVerified(Exception):
+    pass
+
+
 def _trim_middle(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
@@ -92,10 +99,11 @@ def fit_prompt(build, sections: dict[str, str], budget: int, shrinkable: tuple[s
     """``build(sections)`` with the largest shrinkable sections trimmed until the prompt fits ``budget`` characters."""
     sections = dict(sections)
     while len(prompt := build(sections)) > budget:
-        name = max(shrinkable, key=lambda k: len(sections[k]))
-        if len(sections[name]) < 300:
-            return prompt  # nothing left to give; the backend will report the overflow
-        sections[name] = _trim_middle(sections[name], int(len(sections[name]) * 0.7))
+        candidates = [name for name in shrinkable if len(sections[name]) > 300]
+        if not candidates:
+            return prompt
+        name = max(candidates, key=lambda k: len(sections[k]))
+        sections[name] = _trim_middle(sections[name], max(300, int(len(sections[name]) * 0.7)))
     return prompt
 
 
@@ -115,9 +123,10 @@ def sources_of_tests(tests_src: str) -> dict[str, str]:
 
 
 class Coder:
-    def __init__(self, workspace: str | Path, backend, config: CoderConfig | None = None):
+    def __init__(self, workspace: str | Path, backend, config: CoderConfig | None = None, review_backend=None):
         self.workspace = Path(workspace)
         self.backend = backend
+        self.review_backend = review_backend or backend
         self.config = config or CoderConfig()
         for sub in ("req", "tests", "src", "logs"):
             (self.workspace / sub).mkdir(parents=True, exist_ok=True)
@@ -125,34 +134,41 @@ class Coder:
         self._deadline = float("inf")
         self.tests: dict[str, str] = {}  # file name -> source
         self.weights: dict[str, int] = {}  # file name -> weight of its tests
+        self.test_reviews: list[dict] = []
 
     # ------------------------------------------------------------------ model access
     def _ask(self, stage: str, build, sections: dict[str, str], shrinkable=(), **sampling) -> str:
         if time.monotonic() > self._deadline:
             raise _OutOfTime
-        budget_of = getattr(self.backend, "prompt_char_budget", None)
+        backend = self.review_backend if stage == "test_review" else self.backend
+        budget_of = getattr(backend, "prompt_char_budget", None)
         budget = budget_of(sampling.get("max_tokens")) if budget_of else 10**9
         prompt = fit_prompt(build, sections, budget, shrinkable) if shrinkable else build(sections)
+        if len(prompt) > budget:
+            raise _PromptTooLarge(
+                f"{stage} prompt is {len(prompt)} characters, above the model budget of {budget}; "
+                "the required prompt context does not fit"
+            )
         started = time.monotonic()
-        answer = self.backend.generate(prompt, **sampling)
+        answer = backend.generate(prompt, **sampling)
         self.llm_calls += 1
         record = {
             "stage": stage,
             "prompt_chars": len(prompt),
             "answer_chars": len(answer),
             "seconds": round(time.monotonic() - started, 2),
-            "finish": getattr(self.backend, "last_finish_reason", None),
+            "finish": getattr(backend, "last_finish_reason", None),
         }
         with (self.workspace / "logs" / "llm_calls.jsonl").open("a") as log:
             log.write(json.dumps(record) + "\n")
         return answer
 
-    def _cut_off(self) -> bool:
-        return getattr(self.backend, "last_finish_reason", None) in _CUT_OFF
+    def _cut_off(self, backend=None) -> bool:
+        return getattr(backend or self.backend, "last_finish_reason", None) in _CUT_OFF
 
-    def _code(self, raw: str) -> str:
+    def _code(self, raw: str, backend=None) -> str:
         code = extract_code(raw)
-        return salvage_python(code) if self._cut_off() else code
+        return salvage_python(code) if self._cut_off(backend) else code
 
     # ------------------------------------------------------------------ stages
     def _interface(self, req: str, examples: list[Example]) -> str:
@@ -165,7 +181,10 @@ class Coder:
             )
 
         raw = self._ask(
-            "interface", build, {"req": req, "examples": self._examples_block(examples)}, ("req",), max_tokens=512
+            "interface",
+            build,
+            {"req": req, "examples": self._examples_block(examples)},
+            max_tokens=512,
         )
         code = self._code(raw)
         names = defined_names(code)
@@ -201,13 +220,11 @@ class Coder:
             )
 
         sections = {"req": req, "interface": interface, "examples": self._examples_block(examples), "feedback": ""}
-        best, best_issues = "", None
         for attempt in range(self.config.test_attempts):
             raw = self._ask(
                 "tests",
                 build,
                 sections,
-                ("req",),
                 max_tokens=self.config.test_tokens,
                 temperature=0.2 + 0.2 * index,
                 repeat_penalty=1.05 + 0.05 * attempt,
@@ -219,21 +236,74 @@ class Coder:
                 issues.append(f"imports names that are not in the public API: {', '.join(unknown)}")
             if self._cut_off():
                 issues.append("the answer was cut off, it is too long")
-            if best_issues is None or len(issues) < len(best_issues):
-                best, best_issues = code, issues
-            if not issues:
-                break
+            if issues:
+                self.test_reviews.append({"attempt": attempt + 1, "approved": False, "issues": issues})
+                sections["feedback"] = (
+                    "Your previous test file was rejected by the deterministic check:\n- "
+                    + "\n- ".join(issues)
+                    + "\nWrite a corrected complete test file.\n"
+                )
+                continue
+
+            verdict = self._review_tests(req, interface, examples, code, attempt)
+            if verdict["approved"]:
+                self.test_reviews.append({"attempt": attempt + 1, **verdict})
+                return code
+            self.test_reviews.append({"attempt": attempt + 1, **verdict})
             sections["feedback"] = (
-                "Your previous test file was rejected:\n- "
-                + "\n- ".join(issues)
-                + "\nWrite a shorter, corrected file.\n"
+                "An independent reviewer rejected your test file:\n- "
+                + "\n- ".join(verdict["issues"])
+                + "\nRevise the complete test file to cover only behavior required by the specification.\n"
             )
-        # a draft that still has syntax errors or no tests only adds noise
-        return (
-            best
-            if best_issues is not None and not any(i.startswith(("syntax", "no test")) for i in best_issues)
-            else ""
+        return ""
+
+    def _review_tests(self, req: str, interface: str, examples: list[Example], tests: str, attempt: int) -> dict:
+        def build(s):
+            return (
+                f"Requirements:\n{s['req']}\n\n"
+                f"Required public API:\n```python\n{s['interface']}\n```\n\n"
+                f"Explicit examples (already covered by deterministic tests; do not require duplication):\n{s['examples']}\n"
+                f"Complete proposed test file:\n```python\n{s['tests']}\n```\n"
+                "You are an independent test reviewer, not the test author. Check the tests against the requirement. "
+                "Reject if a stated behavior is not tested, if an expected value or behavior is "
+                "invented, or if the file is incomplete or internally inconsistent. Do not require tests for behavior "
+                "the requirement does not specify. Be conservative: ambiguous requirements must not be turned into "
+                "guessed assertions. Return only one Python dict literal in a python code block with exactly these "
+                "keys: {'approved': bool, 'issues': list[str]}. If approved, issues must be empty."
+            )
+
+        raw = self._ask(
+            "test_review",
+            build,
+            {
+                "req": req,
+                "interface": interface,
+                "examples": self._examples_block(examples),
+                "tests": tests,
+            },
+            max_tokens=384,
+            temperature=0.1,
+            seed=2000 + attempt,
         )
+        try:
+            verdict = ast.literal_eval(self._code(raw, self.review_backend))
+        except (SyntaxError, ValueError):
+            return {"approved": False, "issues": ["reviewer returned an invalid verdict; provide a valid Python dict"]}
+        if (
+            not isinstance(verdict, dict)
+            or set(verdict) != {"approved", "issues"}
+            or not isinstance(verdict["approved"], bool)
+            or not isinstance(verdict["issues"], list)
+            or not all(isinstance(issue, str) for issue in verdict["issues"])
+            or (verdict["approved"] and verdict["issues"])
+        ):
+            return {"approved": False, "issues": ["reviewer verdict has an invalid shape"]}
+        if not verdict["approved"] and not verdict["issues"]:
+            verdict["issues"] = ["reviewer rejected the tests without explaining why"]
+        return verdict
+
+    def _tests_block(self) -> str:
+        return "\n".join(f"### {name}\n```python\n{source}```" for name, source in self.tests.items())
 
     def _check_module(self, code: str, wanted: set[str]) -> str | None:
         names = defined_names(code)
@@ -245,7 +315,8 @@ class Coder:
     def _candidate(self, sections: dict, wanted: set[str], index: int) -> str:
         def build(s):
             return (
-                f"{self._head(s)}Write the Python module that implements this. Do NOT write tests.\n"
+                f"{self._head(s)}Accepted tests (complete; make the implementation pass these exact tests):\n"
+                f"{s['tests']}\n\nWrite the Python module that implements this. Do NOT write or change tests.\n"
                 "Define the functions/classes with exactly the names and signatures above. No top-level side effects: "
                 'no print/input/demo calls at import time (a demo belongs under `if __name__ == "__main__":`).\n'
                 "Return ONLY the content of the file in one python code block."
@@ -256,13 +327,14 @@ class Coder:
             "temperature": (0.2, 0.5, 0.7)[index % 3],
             "seed": 1000 + index,
         }
-        code = self._code(self._ask("code", build, sections, ("req",), **sampling))
+        full_sections = {**sections, "tests": self._tests_block()}
+        code = self._code(self._ask("code", build, full_sections, **sampling))
         if problem := self._check_module(code, wanted):  # one cheap repair before anything is executed
             retry = (
-                f"{build(sections)}\n\nYour previous answer was rejected because {problem}.\n"
+                f"{build(full_sections)}\n\nYour previous answer was rejected because {problem}.\n"
                 f"Previous answer:\n```python\n{_trim_middle(code, 3000)}\n```\nReturn the corrected full file."
             )
-            code = self._code(self._ask("code_fix", lambda _s: retry, sections, **sampling))
+            code = self._code(self._ask("code_fix", lambda _s: retry, full_sections, **sampling))
         return code
 
     # ------------------------------------------------------------------ evaluation
@@ -289,6 +361,7 @@ class Coder:
         def build(s):
             return (
                 f"{self._head(s)}Current module.py:\n```python\n{s['code']}\n```\n\n"
+                f"Accepted tests (do not alter these):\n{s['tests']}\n\n"
                 f"These tests fail ({s['summary']}):\n{s['failures']}\n\n"
                 "Fix module.py so that they pass without breaking the requirements. Do not change the tests.\n"
                 "No top-level side effects. Return ONLY the full updated file in one python code block."
@@ -306,25 +379,33 @@ class Coder:
         )
         return self._code(raw)
 
-    # ------------------------------------------------------------------ driver
-    def solve(self, req_text: str) -> SolveResult:
-        started = time.monotonic()
-        self._deadline = started + self.config.max_seconds
-        (self.workspace / "req" / "requirements.txt").write_text(req_text)
-        examples = extract_examples(req_text)
-        self.tests, self.weights = {}, {}
-        if spec_tests := examples_to_tests(examples):
-            self.tests["test_spec.py"], self.weights["test_spec.py"] = spec_tests, SPEC_WEIGHT
+    def _prepare(self, req_text: str, examples: list[Example]) -> tuple[set[str], dict[str, str]]:
+        interface = self._interface(req_text, examples) if self.config.use_interface else ""
+        wanted = (defined_names(interface) or set()) | {e.function for e in examples}
+        sections = {
+            "req": req_text,
+            "interface": interface,
+            "examples": self._examples_block(examples),
+            "tests": self._tests_block(),
+        }
+        draft = self._test_draft(req_text, interface, examples, 0)
+        if not draft.strip():
+            raise _TestsNotVerified(
+                "no complete test suite passed independent requirement review; code generation was not started"
+            )
+        self.tests["test_model.py"], self.weights["test_model.py"] = draft, 1
+        (self.workspace / "tests" / "test_model.py").write_text(draft)
+        sections["tests"] = self._tests_block()
+        return wanted, sections
+
+    def _search(
+        self, sections: dict[str, str], wanted: set[str]
+    ) -> tuple[tuple[float, str, TestOutcome] | None, set[str], int, str]:
         best: tuple[float, str, TestOutcome] | None = None
         ever_passed: set[str] = set()
         rounds = stale = 0
         message = ""
         try:
-            interface = self._interface(req_text, examples) if self.config.use_interface else ""
-            wanted = (defined_names(interface) or set()) | {e.function for e in examples}
-            sections = {"req": req_text, "interface": interface, "examples": self._examples_block(examples)}
-            if (draft := self._test_draft(req_text, interface, examples, 0)).strip():
-                self.tests["test_model.py"], self.weights["test_model.py"] = draft, 1
             for i in range(self.config.n_candidates):
                 code = self._candidate(sections, wanted, i)
                 score, outcome = self._evaluate(code)
@@ -347,11 +428,37 @@ class Coder:
                         break
         except _OutOfTime:
             message = f"time budget of {self.config.max_seconds:.0f}s used up"
+        return best, ever_passed, rounds, message
+
+    # ------------------------------------------------------------------ driver
+    def solve(self, req_text: str) -> SolveResult:
+        started = time.monotonic()
+        self._deadline = started + self.config.max_seconds
+        (self.workspace / "req" / "requirements.txt").write_text(req_text)
+        for name in ("test_spec.py", "test_model.py"):
+            (self.workspace / "tests" / name).unlink(missing_ok=True)
+        examples = extract_examples(req_text)
+        self.tests, self.weights = {}, {}
+        self.test_reviews = []
+        if spec_tests := examples_to_tests(examples):
+            self.tests["test_spec.py"], self.weights["test_spec.py"] = spec_tests, SPEC_WEIGHT
+        best: tuple[float, str, TestOutcome] | None = None
+        ever_passed: set[str] = set()
+        rounds = 0
+        message = ""
+        try:
+            wanted, sections = self._prepare(req_text, examples)
+            best, ever_passed, rounds, message = self._search(sections, wanted)
+        except _OutOfTime:
+            message = f"time budget of {self.config.max_seconds:.0f}s used up"
+        except (_PromptTooLarge, _TestsNotVerified) as e:
+            message = str(e)
         return self._finish(best, ever_passed, rounds, time.monotonic() - started, message)
 
     def _finish(self, best, ever_passed: set[str], rounds: int, seconds: float, message: str) -> SolveResult:
         for name, source in self.tests.items():
             (self.workspace / "tests" / name).write_text(source)
+        (self.workspace / "logs" / "test_review.json").write_text(json.dumps(self.test_reviews, indent=2))
         if best is None:
             result = SolveResult("failed", rounds=rounds, llm_calls=self.llm_calls, seconds=seconds, message=message)
         else:

@@ -15,8 +15,12 @@ python agent.py --req requirements.txt --workspace ws   # writes logs/result.jso
 python agent.py --hardware [--n-ctx 8192]               # detected memory and the models that fit
 ```
 
-Pipeline: spec examples, interface stubs, quality-gated model tests, several candidate implementations, repair of
-failing tests starting from the best code. See the docstring of `agent.py` for details.
+Pipeline: spec examples, interface stubs, quality-gated model tests, independent requirement-to-test review with
+revisions on rejection, several candidate implementations, and repair of failing tests starting from the best code.
+The exact accepted tests are saved in the workspace and included in every implementation and repair prompt. A
+separate reviewer backend can be supplied with `Coder(..., review_backend=...)`; by default the same local backend
+performs the reviewer role to avoid loading a second model. A prompt that cannot fit the complete requirement and
+tests is reported as a failure instead of silently dropping test context. See `agent.py` for details.
 
 Model choice: the budget is the usable GPU memory (all CUDA GPUs, free memory minus a reserve), about 65 % of the RAM
 on Apple Silicon (75 % from 48 GB; a raised `iogpu.wired_limit_mb` is respected) or 60 % of the free RAM on CPU. The
