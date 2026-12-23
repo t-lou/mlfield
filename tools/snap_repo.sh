@@ -7,13 +7,8 @@ INCLUDE_EXTENSIONS=(
     py
 )
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-
 OUT_DIR="$(pwd)"
 TIMESTAMP="$(date '+%Y-%m-%d_%H-%M-%S')"
-
-cd "$REPO_ROOT"
 
 # Build git pathspecs:
 #   :(glob)**/*.md
