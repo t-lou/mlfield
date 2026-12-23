@@ -169,8 +169,11 @@ class COCOLikeDetectionDataset(Dataset):
         | None = None,
         include_masks: bool = False,
         include_keypoints: bool = False,
+        mask_size: int | None = None,
     ):
         """
+        By default only object boxes are loaded; ``include_masks`` / ``include_keypoints`` add the other tasks.
+
         Args:
             coco_root: Root directory containing train2017, val2017, annotations
             split: "train" or "val"
@@ -190,12 +193,19 @@ class COCOLikeDetectionDataset(Dataset):
                 Applied before normalization, with the same image dtype convention as yolo_transform.
                 When multi-task targets are enabled, it must also transform/filter masks and keypoints
                 jointly with boxes (including swapping left/right keypoints on horizontal flips).
-            include_masks: DETR only. Add uint8 binary ``masks`` of shape (N, H, W), decoded from
-                instance polygons or RLE and resized with nearest-neighbor interpolation.
-            include_keypoints: DETR only. Join ``person_keypoints_{split}2017.json`` to instances by
-                annotation ID. Add float32 ``keypoints`` (N, 17, 3) in image pixels with COCO visibility
-                flags unchanged, and int64 ``num_keypoints`` (N,). Objects without keypoint annotations
-                have zeros; filter by ``num_keypoints > 0`` for pose supervision. All 80 classes remain.
+            include_masks: Add uint8 binary ``masks`` (N, H, W), decoded from instance polygons or RLE.
+                DETR mode: image resolution. YOLO mode: ``mask_size`` x ``mask_size``.
+            include_keypoints: Join ``person_keypoints_{split}2017.json`` to instances by annotation ID.
+                Add float32 ``keypoints`` (N, 17, 3) with COCO visibility flags unchanged, and int64
+                ``num_keypoints`` (N,). x/y are image pixels in DETR mode and normalized to [0, 1] in
+                YOLO mode. Objects without keypoint annotations have zeros; filter by ``num_keypoints > 0``
+                for pose supervision. All 80 classes remain.
+            mask_size: YOLO mode with ``include_masks`` only: side length of the returned masks (default
+                ``image_size``). Polygons are rasterized directly at this size.
+
+        In YOLO mode the targets are a (N, 5) tensor when only boxes are loaded. With masks or keypoints they
+        are a dict with ``boxes`` (N, 5), bool ``iscrowd`` (N,) and the enabled entries, all in the same
+        instance order. ``yolo_transform`` cannot be combined with the dict form yet.
         """
         if mode == Mode.YOLO:
             assert image_size is not None, "In YOLO mode the image size is necessary."
@@ -203,8 +213,10 @@ class COCOLikeDetectionDataset(Dataset):
             raise ValueError("yolo_transform is only supported in YOLO mode")
         if detr_transform is not None and mode != Mode.DETR:
             raise ValueError("detr_transform is only supported in DETR mode")
-        if (include_masks or include_keypoints) and mode != Mode.DETR:
-            raise ValueError("include_masks and include_keypoints are only supported in DETR mode")
+        if (include_masks or include_keypoints) and yolo_transform is not None:
+            raise ValueError("yolo_transform only transforms boxes; it cannot be used with masks or keypoints yet")
+        if mask_size is not None and (mode != Mode.YOLO or not include_masks):
+            raise ValueError("mask_size needs YOLO mode and include_masks")
 
         self.image_size = image_size
         self.split = split
@@ -214,6 +226,7 @@ class COCOLikeDetectionDataset(Dataset):
         self.return_uint8 = return_uint8
         self.include_masks = include_masks
         self.include_keypoints = include_keypoints
+        self.mask_size = mask_size if mask_size is not None else image_size
 
         self.image_dir = os.path.join(coco_root, f"{split}2017")
         self.ann_file = os.path.join(coco_root, "annotations", f"instances_{split}2017.json")
@@ -335,22 +348,35 @@ class COCOLikeDetectionDataset(Dataset):
             annotations["num_keypoints"] = self._ann_num_keypoints[start:end]
         return annotations
 
-    def _decode_masks(self, start: int, end: int, height: int, width: int) -> np.ndarray:
+    def _decode_masks(
+        self, start: int, end: int, height: int, width: int, size: tuple[int, int] | None = None
+    ) -> np.ndarray:
+        """Masks of the annotations [start, end) of a (height, width) image, optionally at ``size`` (h, w).
+
+        Polygons are scaled and rasterized directly at the output size (much cheaper than full resolution);
+        RLE (crowd regions) is decoded at full size and resized with nearest-neighbor sampling.
+        """
         from pycocotools import mask as mask_utils
 
-        masks = np.zeros((end - start, height, width), dtype=np.uint8)
+        out_h, out_w = size if size is not None else (height, width)
+        masks = np.zeros((end - start, out_h, out_w), dtype=np.uint8)
         for i, annotation in enumerate(range(start, end)):
             left, right = self._segmentation_offsets[annotation : annotation + 2]
             segmentation = json.loads(self._segmentation_data[left:right].tobytes())
             if isinstance(segmentation, list):
                 if not segmentation:
                     continue  # COCO permits an empty segmentation.
-                rle = mask_utils.merge(mask_utils.frPyObjects(segmentation, height, width))
-            elif isinstance(segmentation["counts"], list):
-                rle = mask_utils.frPyObjects(segmentation, height, width)
-            else:
-                rle = segmentation
-            masks[i] = mask_utils.decode(rle)
+                if (out_h, out_w) != (height, width):
+                    scale = np.array([out_w / width, out_h / height])
+                    segmentation = [(np.reshape(part, (-1, 2)) * scale).ravel().tolist() for part in segmentation]
+                masks[i] = mask_utils.decode(mask_utils.merge(mask_utils.frPyObjects(segmentation, out_h, out_w)))
+                continue
+            if isinstance(segmentation["counts"], list):
+                segmentation = mask_utils.frPyObjects(segmentation, height, width)
+            mask = mask_utils.decode(segmentation)
+            if mask.shape != (out_h, out_w):
+                mask = np.asarray(Image.fromarray(mask).resize((out_w, out_h), Image.NEAREST))
+            masks[i] = mask
         return masks
 
     def image_path(self, idx: int) -> str:
@@ -384,6 +410,8 @@ class COCOLikeDetectionDataset(Dataset):
         start, end = int(self._offsets[idx]), int(self._offsets[idx + 1])
         if self.mode == Mode.YOLO:
             targets = self._format_yolo(start, end, orig_w, orig_h)
+            if self.include_masks or self.include_keypoints:
+                targets = self._format_yolo_multitask(targets, start, end, orig_w, orig_h)
         else:
             targets = self._format_detr(start, end, img_id, orig_w, orig_h)
             targets.update(self._format_multitask(start, end, orig_w, orig_h))
@@ -409,7 +437,7 @@ class COCOLikeDetectionDataset(Dataset):
         """
         bbox = self._ann_bbox[start:end]
         class_index = self._ann_category_index[start:end]
-        keep = (self._ann_area[start:end] >= 1) & (class_index >= 0)
+        keep = self._yolo_keep(start, end)
         if not keep.any():
             return torch.zeros((0, 5))
         x, y, w, h = bbox[keep].T
@@ -418,6 +446,27 @@ class COCOLikeDetectionDataset(Dataset):
             [(x + w / 2) / width, (y + h / 2) / height, w / width, h / height, class_index[keep]], axis=1
         ).astype(np.float32)
         return torch.from_numpy(targets)
+
+    def _yolo_keep(self, start, end) -> np.ndarray:
+        """Annotations used in YOLO mode; boxes, masks and keypoints must all be filtered by this."""
+        return (self._ann_area[start:end] >= 1) & (self._ann_category_index[start:end] >= 0)
+
+    def _format_yolo_multitask(self, boxes, start, end, orig_w, orig_h) -> dict[str, torch.Tensor]:
+        keep = self._yolo_keep(start, end)
+        targets = {"boxes": boxes, "iscrowd": torch.from_numpy(self._ann_iscrowd[start:end][keep].astype(bool))}
+        if self.include_masks:
+            size = (self.mask_size, self.mask_size)
+            # skipped annotations are not decoded
+            masks = [self._decode_masks(start + i, start + i + 1, orig_h, orig_w, size) for i in np.flatnonzero(keep)]
+            stacked = np.concatenate(masks) if masks else np.zeros((0, *size), dtype=np.uint8)
+            targets["masks"] = torch.from_numpy(stacked)
+        if self.include_keypoints:
+            keypoints = self._ann_keypoints[start:end][keep].copy()
+            keypoints[:, :, :2] /= np.array([max(orig_w, 1), max(orig_h, 1)], dtype=np.float32)
+            keypoints[keypoints[:, :, 2] == 0] = 0
+            targets["keypoints"] = torch.from_numpy(keypoints)
+            targets["num_keypoints"] = torch.from_numpy(self._ann_num_keypoints[start:end][keep])
+        return targets
 
     def _format_detr(self, start, end, img_id, orig_w, orig_h):
         """Return DETR-style absolute XYWH + metadata.

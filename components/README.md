@@ -6,7 +6,7 @@ import it (`from components.vit... import ...`), so run scripts from the reposit
 | Package | Content |
 | --- | --- |
 | `vit/` | ViT encoder (patch embedding, positions, blocks, optional deformable attention), DeiT recipe, MAE, DINO, I-JEPA models and configs, DETR, teacher wrappers for distillation |
-| `cnn/` | CNN blocks, YOLOv8-style detector (`yolo.py`), U-Net variants (residual, context, time-conditioned) |
+| `cnn/` | CNN blocks, YOLOv8-style detector (`yolo.py`) and its multi-task variant (`yolo_multitask.py`), U-Net variants (residual, context, time-conditioned) |
 | `mmperc/` | multimodal BEV perception: backbones, camera / point cloud / CAN encoders (incl. Point Transformer V3), fusion blocks, heads, losses, A2D2 pipeline |
 | `semi_detr/` | EMA teacher, pseudo-label matching, consistency and export for semi-supervised DETR |
 | `efficient_teacher/` | pseudo-label assignment, losses and augmentation for Efficient Teacher (YOLO and two-stage Faster R-CNN) |
@@ -14,7 +14,7 @@ import it (`from components.vit... import ...`), so run scripts from the reposit
 | `generative/` | flow matching |
 | `colorization/` | Lab color-space preprocessing and color bins for colorization |
 | `augmentation/` | image, DINO, YOLO, DETR and luminance augmentation recipes (they keep experiment-specific interpolation, normalization and target handling) |
-| `dataset/` | loaders: A2D2 (labeled / unlabeled), COCO-style detection, classification folders (CIFAR / ImageNet layouts), image-only, point clouds, MPIIGaze, GazeCapture, cached image batches |
+| `dataset/` | loaders: A2D2 (labeled / unlabeled), COCO-style detection (optional masks and person keypoints), classification folders (CIFAR / ImageNet layouts), image-only, point clouds, MPIIGaze, GazeCapture, cached image batches |
 | `definitions/` | config dataclasses (`TrainConfig`, BEV and mmperc parameters) |
 | `utils/` | config / YAML loading (`load_yaml` writes a missing file with defaults), checkpoint IO, device selection, logging, calibration and BEV helpers, ONNX export, metrics |
 

@@ -643,6 +643,7 @@ def decode_predictions(
     max_det=100,
     pre_nms_top_k=1000,
     nms_on_cpu=False,
+    return_indices=False,
 ):
     """Turn raw head outputs (v2 parametrization) into detections.
 
@@ -652,6 +653,9 @@ def decode_predictions(
 
     The pre-NMS top-k selection runs batched on the device; the results of the whole batch are moved to the
     CPU in one transfer at the end (instead of one blocking copy per image).
+
+    With ``return_indices`` each tuple has a fourth entry: the index of every detection in the flattened
+    concatenation of the scales, to gather further per-cell outputs (mask coefficients, keypoints).
     """
     boxes, objectness, class_prob = [], [], []
     for prediction in predictions:
@@ -671,7 +675,7 @@ def decode_predictions(
     if nms_on_cpu:
         top_scores, top_boxes, top_labels = top_scores.cpu(), top_boxes.cpu(), top_labels.cpu()
 
-    kept_boxes, kept_scores, kept_labels = [], [], []
+    kept_boxes, kept_scores, kept_labels, kept_indices = [], [], [], []
     for image_index in range(top_scores.shape[0]):
         # per-image NMS keeps the CUDA NMS mask small (k x k bits); the threshold mask is applied here
         keep = top_scores[image_index] > conf_threshold
@@ -682,9 +686,14 @@ def decode_predictions(
         kept_boxes.append(image_boxes[kept])
         kept_scores.append(image_scores[kept])
         kept_labels.append(image_labels[kept])
+        if return_indices:
+            image_indices = top_index[image_index].to(keep.device)[keep]
+            kept_indices.append(image_indices[kept])
 
     counts = [len(scores_i) for scores_i in kept_scores]
     all_boxes = torch.cat(kept_boxes).cpu().split(counts)
     all_scores = torch.cat(kept_scores).cpu().split(counts)
     all_labels = torch.cat(kept_labels).cpu().split(counts)
+    if return_indices:
+        return list(zip(all_boxes, all_scores, all_labels, torch.cat(kept_indices).cpu().split(counts)))
     return list(zip(all_boxes, all_scores, all_labels))
