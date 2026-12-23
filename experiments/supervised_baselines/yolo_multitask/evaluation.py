@@ -6,7 +6,6 @@ import io
 import numpy as np
 import torch
 import torch.nn.functional as F
-
 from components.cnn.yolo import decode_predictions
 from components.cnn.yolo_multitask import NUM_KEYPOINTS, decode_keypoint_scale
 

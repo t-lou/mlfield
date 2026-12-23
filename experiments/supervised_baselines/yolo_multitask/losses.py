@@ -7,7 +7,6 @@ for the enabled tasks ``iscrowd`` (N,), ``masks`` (N, h, w), ``keypoints`` (N, 1
 
 import torch
 import torch.nn.functional as F
-
 from components.augmentation.cnn_augmentations import xywh_to_xyxy
 from components.cnn.yolo_multitask import NUM_KEYPOINTS, decode_keypoint_scale
 from experiments.supervised_baselines.yolo.yolo import _assign_cells, compute_yolo_loss

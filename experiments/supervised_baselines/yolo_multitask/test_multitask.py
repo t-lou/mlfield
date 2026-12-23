@@ -2,8 +2,6 @@ import json
 
 import pytest
 import torch
-from PIL import Image, ImageDraw
-
 from components.cnn.yolo import YOLOv8
 from components.cnn.yolo_multitask import MultiTaskYOLO, decode_keypoint_scale
 from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset, Mode
@@ -14,6 +12,7 @@ from experiments.supervised_baselines.yolo_multitask.multitask import (
     collate_multitask,
     train,
 )
+from PIL import Image, ImageDraw
 
 ALL_TASKS = ("det", "seg", "pose")
 

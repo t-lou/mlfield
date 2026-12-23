@@ -127,23 +127,31 @@ def landscape_flags(annotation_file, cache_dir):
 
 
 class AspectGroupedBatchSampler(Sampler):
-    """Shuffled batches that hold only landscape or only portrait images (less padding: time and memory)."""
+    """Shuffled batches that hold only landscape or only portrait images (less padding: time and memory).
+
+    The order depends on (seed, epoch) alone, so a resumed run continues it: ``set_epoch`` picks the epoch
+    and leaves out its first ``skip`` batches without loading them. ``len`` is always the whole epoch."""
 
     def __init__(self, flags, batch_size, seed):
         self.groups = [np.flatnonzero(flags), np.flatnonzero(~flags)]
         self.batch_size = batch_size
-        self.generator = np.random.default_rng(seed)
+        self.seed = seed
+        self.epoch, self.skip = 0, 0
+
+    def set_epoch(self, epoch, skip=0):
+        self.epoch, self.skip = epoch, skip
 
     def __len__(self):
         return sum(len(group) // self.batch_size for group in self.groups)
 
     def __iter__(self):
+        generator = np.random.default_rng((self.seed, self.epoch))
         batches = []
         for group in self.groups:
-            order = self.generator.permutation(group)
+            order = generator.permutation(group)
             full = len(order) // self.batch_size * self.batch_size
             batches.extend(order[:full].reshape(-1, self.batch_size).tolist())
-        for index in self.generator.permutation(len(batches)):
+        for index in generator.permutation(len(batches))[self.skip :]:
             yield batches[index]
 
 
@@ -167,15 +175,11 @@ def make_loaders(data_root, batch_size, num_workers, seed, augment, scales, max_
             "pin_memory": torch.cuda.is_available(),
             "persistent_workers": num_workers > 0,
         }
-        if is_train and cache_dir is not None:
-            flags = landscape_flags(dataset.ann_file, cache_dir)
+        if is_train:
+            # without a cache_dir every image is in one group: a plain shuffle
+            flags = np.ones(len(dataset), bool) if cache_dir is None else landscape_flags(dataset.ann_file, cache_dir)
             common["batch_sampler"] = AspectGroupedBatchSampler(flags, batch_size, seed)
         else:
-            common.update(
-                batch_size=batch_size,
-                shuffle=is_train,
-                drop_last=is_train,
-                generator=torch.Generator().manual_seed(seed) if is_train else None,
-            )
+            common["batch_size"] = batch_size
         loaders.append(DataLoader(dataset, **common))
     return loaders

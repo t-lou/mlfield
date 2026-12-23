@@ -4,8 +4,7 @@ import random
 import pytest
 import torch
 from components.vit.detr_v2 import DetrV2, DetrV2Config, decode_detr_v2, position_embedding
-from PIL import Image
-
+from experiments.supervised_baselines.detr_v2 import detr_v2 as trainer
 from experiments.supervised_baselines.detr_v2.data import (
     AspectGroupedBatchSampler,
     DetrTransform,
@@ -17,6 +16,7 @@ from experiments.supervised_baselines.detr_v2.data import (
 )
 from experiments.supervised_baselines.detr_v2.detr_v2 import build_optimizer, evaluate, lr_factor, train
 from experiments.supervised_baselines.detr_v2.losses import detr_v2_loss, match
+from PIL import Image
 
 SMALL = {
     "num_classes": 3,
@@ -152,6 +152,13 @@ def test_batches_hold_one_orientation_and_shapes_are_cached(tmp_path):
     assert len(batches) == len(sampler) == 4
     assert all(len({bool(flags[i]) for i in batch}) == 1 for batch in batches)
     assert len({i for batch in batches for i in batch}) == 12
+    # a new process (resume) sees the same order for an epoch, and another one for the next epoch
+    again = AspectGroupedBatchSampler(flags, 3, seed=0)
+    assert list(again) == batches
+    again.set_epoch(1)
+    assert list(again) != batches
+    again.set_epoch(0, skip=3)
+    assert list(again) == batches[3:] and len(again) == 4
 
 
 def _write_coco(root):
@@ -219,3 +226,46 @@ def test_train_resume_and_eval_only(tmp_path):
     assert [e["epoch"] for e in report["epochs"]] == [1, 2]
     metrics = train(eval_only=True, resume=str(tmp_path / "run" / "last.pth"), **options)
     assert 0.0 <= metrics["ap"] <= 1.0
+
+
+def test_resume_inside_an_epoch(tmp_path, monkeypatch):
+    """Stop after the mid-epoch save, resume, and see exactly the batches that were left."""
+    _write_coco(tmp_path / "data")
+    options = {
+        "data_root": str(tmp_path / "data"),
+        "save_dir": str(tmp_path / "run"),
+        "scales": [96],
+        "max_size": 160,
+        "batch_size": 1,
+        "num_workers": 0,
+        "eval_interval": 0,
+        "save_interval": 1,
+        **SMALL,
+    }
+    seen = []
+    loss_function = trainer.detr_v2_loss
+
+    def spy(output, targets):
+        seen.append(int(targets[0]["image_id"]))
+        return loss_function(output, targets)
+
+    class Stop(Exception):
+        pass
+
+    save = trainer.save_checkpoint
+
+    def save_then_stop(*args):
+        save(*args)
+        raise Stop
+
+    monkeypatch.setattr(trainer, "detr_v2_loss", spy)
+    monkeypatch.setattr(trainer, "save_checkpoint", save_then_stop)
+    with pytest.raises(Stop):
+        train(epochs=1, **options)
+    checkpoint = torch.load(tmp_path / "run" / "last.pth", weights_only=True)
+    assert (checkpoint["epoch"], checkpoint["step"]) == (0, 1)
+    monkeypatch.setattr(trainer, "save_checkpoint", save)
+    train(epochs=1, resume=str(tmp_path / "run" / "last.pth"), **options)
+    assert sorted(seen) == [1, 2]  # each image once over both processes
+    checkpoint = torch.load(tmp_path / "run" / "last.pth", weights_only=True)
+    assert checkpoint["epoch"] == 1 and "step" not in checkpoint

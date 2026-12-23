@@ -13,6 +13,7 @@ import contextlib
 import io
 import json
 import math
+import random
 import time
 from pathlib import Path
 
@@ -22,11 +23,10 @@ from components.utils.device import get_device, resolve_num_workers
 from components.utils.logger import logger
 from components.utils.run import setup_run
 from components.vit.detr_v2 import DetrV2, DetrV2Config, decode_detr_v2
-from pycocotools.coco import COCO
-from pycocotools.cocoeval import COCOeval
-
 from experiments.supervised_baselines.detr_v2.data import PAPER_SCALES, make_loaders, normalize
 from experiments.supervised_baselines.detr_v2.losses import detr_v2_loss
+from pycocotools.coco import COCO
+from pycocotools.cocoeval import COCOeval
 
 _SLOW_PARAMETERS = ("reference_points", "sampling_offsets")
 
@@ -61,6 +61,13 @@ def lr_factor(epoch, step, lr_drop, warmup_steps):
 
 def move_targets(targets, device):
     return [{key: value.to(device, non_blocking=True) for key, value in t.items()} for t in targets]
+
+
+def save_checkpoint(state, save_dir, names):
+    """Write through a temporary file: an interrupted save keeps the previous checkpoint."""
+    for name in names:
+        torch.save(state, save_dir / (name + ".tmp"))
+        (save_dir / (name + ".tmp")).replace(save_dir / name)
 
 
 @torch.no_grad()
@@ -127,10 +134,12 @@ def train(
     accumulate=1,
     log_interval=50,
     group_aspect=True,
+    save_interval=1000,
     resume=None,
     eval_only=False,
 ):
     """``epochs`` is the total of the run; ``resume`` continues a ``last.pth`` / ``epoch_*.pth`` up to it.
+    ``last.pth`` is also written every ``save_interval`` optimizer steps (0: only after each epoch).
 
     ``backbone_lr`` defaults to a tenth of ``learning_rate`` for an ImageNet backbone (the paper) and to
     ``learning_rate`` for one trained from random weights.
@@ -196,10 +205,12 @@ def train(
     if backbone_lr is None:
         backbone_lr = learning_rate * (0.1 if config.backbone_weights == "imagenet" else 1.0)
     optimizer = build_optimizer(model, learning_rate, backbone_lr, weight_decay, fused=on_cuda)
-    start_epoch, report = 0, {"epochs": []}
+    start_epoch, start_step, report = 0, 0, {"epochs": []}
     report_path = save_dir / "training_report.json"
     if checkpoint is not None:
-        start_epoch = checkpoint["epoch"]
+        start_epoch, start_step = checkpoint["epoch"], checkpoint.get("step", 0)
+        if start_step and checkpoint["batch_size"] != batch_size:
+            raise ValueError(f"A mid-epoch checkpoint needs its batch size {checkpoint['batch_size']}")
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         if report_path.exists():
             history = json.loads(report_path.read_text(encoding="utf-8"))["epochs"]
@@ -208,6 +219,12 @@ def train(
     steps_per_epoch = len(train_loader) if max_steps <= 0 else min(len(train_loader), max_steps)
     if steps_per_epoch < 1:
         raise ValueError("The training set is smaller than one batch")
+    if start_step >= steps_per_epoch:
+        raise ValueError("The checkpoint is further into its epoch than this run's epochs are long")
+    # Fresh augmentation and dropout randomness for a resumed run (the loader workers are seeded from torch)
+    run_seed = seed + 100_003 * start_epoch + start_step
+    torch.manual_seed(run_seed)
+    random.seed(run_seed)
     model.train()
     metrics = {}
     for epoch in range(start_epoch, epochs):
@@ -217,7 +234,9 @@ def train(
             torch.cuda.reset_peak_memory_stats(device)
         optimizer.zero_grad(set_to_none=True)
         data_wait, batch_end = 0.0, start
-        for step, (images, mask, targets) in enumerate(train_loader):
+        first_step, start_step = start_step, 0  # only the first epoch of a resumed run starts inside
+        train_loader.batch_sampler.set_epoch(epoch, first_step)
+        for step, (images, mask, targets) in enumerate(train_loader, first_step):
             data_wait += time.perf_counter() - batch_end
             optimizer_step = epoch * math.ceil(steps_per_epoch / accumulate) + step // accumulate
             factor = lr_factor(epoch, optimizer_step, lr_drop, warmup_steps)
@@ -235,10 +254,23 @@ def train(
                     torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
+                updates = (step + 1) // accumulate
+                if save_interval > 0 and updates % save_interval == 0 and step + 1 < steps_per_epoch:
+                    if not torch.isfinite(loss):  # keep the previous checkpoint
+                        raise FloatingPointError(f"Non-finite training loss at epoch {epoch + 1}, step {step + 1}")
+                    state = {
+                        "epoch": epoch,  # completed epochs
+                        "step": step + 1,  # batches done in the next one
+                        "batch_size": batch_size,
+                        "model_config": {**config.__dict__},
+                        "model_state_dict": model.state_dict(),
+                        "optimizer_state_dict": optimizer.state_dict(),
+                    }
+                    save_checkpoint(state, save_dir, ["last.pth"])
             for key, value in {"loss": loss.detach(), **parts}.items():
                 running[key] = running.get(key, 0) + value
             if log_interval > 0 and (step + 1) % log_interval == 0:
-                average = float(running["loss"]) / (step + 1)  # waits for the device
+                average = float(running["loss"]) / (step + 1 - first_step)  # waits for the device
                 if not math.isfinite(average):
                     raise FloatingPointError(f"Non-finite training loss at epoch {epoch + 1}, step {step + 1}")
                 elapsed = time.perf_counter() - start
@@ -247,7 +279,7 @@ def train(
                     step + 1,
                     steps_per_epoch,
                     average,
-                    (step + 1) * batch_size / elapsed,
+                    (step + 1 - first_step) * batch_size / elapsed,
                     100 * data_wait / elapsed,
                     torch.cuda.max_memory_allocated(device) / 1e9 if on_cuda else 0.0,
                 )
@@ -255,7 +287,8 @@ def train(
                 break
             batch_end = time.perf_counter()
 
-        means = {key: float(value) / steps_per_epoch for key, value in running.items()}
+        done = steps_per_epoch - first_step
+        means = {key: float(value) / done for key, value in running.items()}
         if not math.isfinite(means["loss"]):
             raise FloatingPointError(f"Non-finite training loss in epoch {epoch + 1}: {means}")
         seconds = time.perf_counter() - start  # reading the means above waited for the device
@@ -263,7 +296,7 @@ def train(
             "epoch": epoch + 1,
             "train": means,
             "seconds": seconds,
-            "images_per_second": steps_per_epoch * batch_size / seconds,
+            "images_per_second": done * batch_size / seconds,
             "data_wait_fraction": data_wait / seconds,
             "peak_gpu_memory_gb": torch.cuda.max_memory_allocated(device) / 1e9 if on_cuda else None,
         }
@@ -284,9 +317,7 @@ def train(
         names = ["last.pth"]
         if (epoch + 1) % 10 == 0 or epoch + 1 == epochs:
             names.append(f"epoch_{epoch + 1:03d}.pth")
-        for name in names:
-            torch.save(state, save_dir / (name + ".tmp"))
-            (save_dir / (name + ".tmp")).replace(save_dir / name)
+        save_checkpoint(state, save_dir, names)
 
         if eval_interval > 0 and ((epoch + 1) % eval_interval == 0 or epoch + 1 == epochs):
             metrics = evaluate(model, val_loader, annotation_file, device, amp)
@@ -330,6 +361,7 @@ def build_parser():
     parser.add_argument("--accumulate", type=int, default=1, help="Batches per optimizer step")
     parser.add_argument("--log-interval", type=int, default=50, help="Batches between progress lines (0 = off)")
     parser.add_argument("--group-aspect", action=argparse.BooleanOptionalAction, default=True, help="Less padding")
+    parser.add_argument("--save-interval", type=int, default=1000, help="Optimizer steps between saves (0 = off)")
     parser.add_argument("--resume", help="last.pth / epoch_*.pth of a V2 run")
     parser.add_argument("--eval-only", action="store_true", help="Evaluate the --resume checkpoint")
     return parser

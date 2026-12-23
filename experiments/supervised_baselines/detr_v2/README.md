@@ -28,7 +28,9 @@ python -m experiments.supervised_baselines.detr_v2.detr_v2 --resume runs/detr_v2
     --data-root ./data/kaggle/coco/coco2017/
 ```
 
-`--resume` continues up to the total `--epochs` (repeat the run's other options). `--deformable-impl torch` runs
+`--resume` continues up to the total `--epochs` (repeat the run's other options). `last.pth` is written after each
+epoch and every `--save-interval` optimizer steps (default 1000), so an interrupted epoch continues with the batches
+that are left; augmentation and dropout draw new random numbers, so it is not bit-identical to an unbroken run. `--deformable-impl torch` runs
 without the hub kernel (slow). `--backbone-weights none` trains the backbone from random weights with GroupNorm.
 Out of memory: `--grad-checkpoint`, then smaller `--scales` / `--max-size`.
 

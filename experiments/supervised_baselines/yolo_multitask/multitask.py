@@ -13,8 +13,6 @@ from contextlib import nullcontext
 from pathlib import Path
 
 import torch
-from torch.utils.data import DataLoader, Subset, default_collate
-
 from components.cnn.yolo import YOLOArchConfig, YOLOVariant
 from components.cnn.yolo_multitask import MASK_STRIDE, TASKS, MultiTaskYOLO, normalize_tasks
 from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset
@@ -36,6 +34,7 @@ from experiments.supervised_baselines.yolo.yolo import (
 )
 from experiments.supervised_baselines.yolo_multitask.evaluation import coco_ap, coco_results
 from experiments.supervised_baselines.yolo_multitask.losses import multitask_loss
+from torch.utils.data import DataLoader, Subset, default_collate
 
 PERSON_CATEGORY_ID = 1
 LOSS_WEIGHTS = {"mask": 7.5, "kpt": 12.0, "kpt_vis": 1.0}  # YOLOv8 gains for seg / pose
