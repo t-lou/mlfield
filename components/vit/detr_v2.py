@@ -8,6 +8,13 @@ official code (github.com/fundamentalvision/Deformable-DETR). ``components.vit.d
 * ``two_stage``: the encoder output proposes the queries (the paper's "++ two-stage"; needs ``box_refine`` here).
 * Independent sigmoid class scores (focal loss, no "no object" class).
 
+``tasks`` adds optional heads on the decoder queries: "seg" (instance masks: a query embedding times a
+stride 4 pixel map built from C2 and the encoder's stride 8 output, as in Mask DINO) and "pose" (a keypoint
+decoder with one query per joint and instance, in the manner of ED-Pose / GroupPose / DETRPose: attention
+within a person and across persons, deformable cross-attention at the joint's current position, and layer by
+layer refinement). ``pose_head="query"`` is the cheaper alternative, one MLP per decoder layer that reads all
+17 keypoints from the detection query. "det" alone builds exactly the plain detector.
+
 Images of different sizes are padded; ``padding_mask`` is True on padding. Boxes are (cx, cy, w, h) normalized
 to the unpadded image. ``backbone_weights="imagenet"`` follows the paper (frozen BatchNorm, stem and layer1
 frozen); ``"none"`` trains every backbone layer from random weights with GroupNorm instead, because a frozen
@@ -28,6 +35,8 @@ from torchvision.ops import FrozenBatchNorm2d
 from components.vit.deformable_attention import MSDeformAttn, inverse_sigmoid
 
 _PRIOR_BIAS = -math.log((1 - 0.01) / 0.01)  # initial foreground probability 0.01
+TASKS = ("det", "seg", "pose")
+NUM_KEYPOINTS = 17
 _BACKBONE_CHANNELS = {
     "resnet18": (128, 256, 512),
     "resnet34": (128, 256, 512),
@@ -53,12 +62,24 @@ class DetrV2Config:
     box_refine: bool = True
     two_stage: bool = True
     deformable_impl: str = "kernels"  # "kernels" (hub CUDA kernel) or "torch", see deformable_attention
+    tasks: tuple[str, ...] = ("det",)  # "det" is required, "seg" and "pose" are optional
+    pose_head: str = "decoder"  # "decoder" (one query per joint) or "query" (MLP on the detection query)
+    keypoint_layers: int = 4  # layers of the pose decoder
+    keypoint_queries: int = 100  # detection queries the pose decoder runs on (best person scores)
+
+    def __post_init__(self):
+        if self.pose_head not in ("decoder", "query"):
+            raise ValueError(f"pose_head must be 'decoder' or 'query', got {self.pose_head!r}")
+        unknown = sorted(set(self.tasks) - set(TASKS))
+        if unknown or "det" not in self.tasks:
+            raise ValueError(f'tasks must contain "det" and only {TASKS}, got {tuple(self.tasks)}')
+        object.__setattr__(self, "tasks", tuple(task for task in TASKS if task in self.tasks))
 
 
 class Backbone(nn.Module):
-    """ResNet returning the C3, C4 and C5 feature maps."""
+    """ResNet returning the C3, C4 and C5 feature maps, preceded by C2 if ``return_c2``."""
 
-    def __init__(self, name: str, weights: str, load_pretrained: bool = True):
+    def __init__(self, name: str, weights: str, load_pretrained: bool = True, return_c2: bool = False):
         super().__init__()
         if name not in _BACKBONE_CHANNELS:
             raise ValueError(f"backbone must be one of {tuple(_BACKBONE_CHANNELS)}, got {name!r}")
@@ -73,7 +94,10 @@ class Backbone(nn.Module):
             for parameter_name, parameter in resnet.named_parameters():
                 if not parameter_name.startswith(("layer2", "layer3", "layer4")):
                     parameter.requires_grad_(False)
-        self.body = IntermediateLayerGetter(resnet, {"layer2": "c3", "layer3": "c4", "layer4": "c5"})
+        layers = {"layer2": "c3", "layer3": "c4", "layer4": "c5"}
+        if return_c2:
+            layers = {"layer1": "c2", **layers}
+        self.body = IntermediateLayerGetter(resnet, layers)
         self.num_channels = _BACKBONE_CHANNELS[name]
 
     def forward(self, images):
@@ -168,6 +192,101 @@ class DecoderLayer(nn.Module):
         return self.norm3(tgt + self.dropout(ffn))
 
 
+class MaskHead(nn.Module):
+    """Stride 4 pixel embeddings and per-query mask embeddings; a mask is their dot product."""
+
+    def __init__(self, c2_channels: int, dim: int):
+        super().__init__()
+        self.lateral = nn.Sequential(nn.Conv2d(c2_channels, dim, 1, bias=False), nn.GroupNorm(32, dim))
+        self.fuse = nn.Sequential(
+            nn.Conv2d(dim, dim, 3, padding=1, bias=False),
+            nn.GroupNorm(32, dim),
+            nn.ReLU(),
+            nn.Conv2d(dim, dim, 1),
+        )
+        self.query_embed = MLP(dim, dim, dim, 3)
+        self.bias = nn.Parameter(torch.zeros(1))
+
+    def pixels(self, c2, encoder_map):
+        lateral = self.lateral(c2)
+        upsampled = F.interpolate(encoder_map, size=lateral.shape[-2:], mode="bilinear", align_corners=False)
+        return self.fuse(lateral + upsampled)
+
+
+class KeypointLayer(nn.Module):
+    """x (B, Q, K, D): joints of a person attend to each other, then to the same joint of other persons, then
+    sample the image around their current position."""
+
+    def __init__(self, config: DetrV2Config):
+        super().__init__()
+        dim = config.hidden_dim
+        self.within_attn = nn.MultiheadAttention(dim, config.num_heads, dropout=config.dropout, batch_first=True)
+        self.across_attn = nn.MultiheadAttention(dim, config.num_heads, dropout=config.dropout, batch_first=True)
+        self.cross_attn = MSDeformAttn(
+            dim, config.num_heads, config.num_levels, config.num_points, config.deformable_impl
+        )
+        self.linear1, self.linear2 = nn.Linear(dim, config.ffn_dim), nn.Linear(config.ffn_dim, dim)
+        self.norm1, self.norm2, self.norm3, self.norm4 = (nn.LayerNorm(dim) for _ in range(4))
+        self.dropout = nn.Dropout(config.dropout)
+
+    def forward(self, x, pos, points, memory, shapes, padding_mask):
+        batch, queries, joints, dim = x.shape
+        flat = x.flatten(0, 1)
+        q = flat + pos.flatten(0, 1)
+        x = self.norm1(flat + self.dropout(self.within_attn(q, q, flat, need_weights=False)[0]))
+        x = x.view(batch, queries, joints, dim)
+        flat = x.transpose(1, 2).flatten(0, 1)  # (B * K, Q, D)
+        q = flat + pos.transpose(1, 2).flatten(0, 1)
+        flat = self.norm2(flat + self.dropout(self.across_attn(q, q, flat, need_weights=False)[0]))
+        x = flat.view(batch, joints, queries, dim).transpose(1, 2).flatten(1, 2)  # (B, Q * K, D)
+        attended = self.cross_attn(x + pos.flatten(1, 2), points, memory, shapes, padding_mask)
+        x = self.norm3(x + self.dropout(attended))
+        ffn = self.linear2(self.dropout(F.relu(self.linear1(x))))
+        return self.norm4(x + self.dropout(ffn)).view(batch, queries, joints, dim)
+
+
+class KeypointDecoder(nn.Module):
+    """Keypoints of every detection query, refined from the query's box. Boxes are only read (detached), so the
+    pose loss does not move them; the detection path is untouched."""
+
+    def __init__(self, config: DetrV2Config):
+        super().__init__()
+        dim = config.hidden_dim
+        self.joint_embed = nn.Embedding(NUM_KEYPOINTS, dim)
+        self.initial_offsets = MLP(dim, dim, NUM_KEYPOINTS * 2, 3)
+        self.point_pos = MLP(dim, dim, dim, 2)
+        self.layers = nn.ModuleList(KeypointLayer(config) for _ in range(config.keypoint_layers))
+        self.deltas = nn.ModuleList(MLP(dim, dim, 2, 3) for _ in range(config.keypoint_layers))
+        self.visibility = nn.Linear(dim, 1)
+        for module in self.layers.modules():
+            if isinstance(module, MSDeformAttn):
+                module._reset_parameters()
+        for head in (self.initial_offsets, *self.deltas):  # start at the box centre, without a correction
+            nn.init.zeros_(head.layers[-1].weight)
+            nn.init.zeros_(head.layers[-1].bias)
+
+    def forward(self, queries, boxes, memory, shapes, padding_mask, valid_ratios, use_checkpoint):
+        """``queries`` (B, Q, D) and ``boxes`` (B, Q, 4) of the candidates; return (layers + 1, B, Q, K, 3): x, y normalized to the unpadded image and a visibility logit."""
+        boxes = boxes.detach()[:, :, None]
+        offsets = self.initial_offsets(queries).float().unflatten(-1, (NUM_KEYPOINTS, 2))
+        x = queries[:, :, None] + self.joint_embed.weight
+        points = boxes[..., :2] + offsets * boxes[..., 2:]
+        outputs = [torch.cat((points, self.visibility(x).float()), -1)]
+        points = points.detach().clamp(1e-4, 1 - 1e-4)
+        for layer, delta in zip(self.layers, self.deltas):
+            pos = self.point_pos(box_position_embedding(points, queries.shape[-1] // 2).to(queries.dtype))
+            reference = points.flatten(1, 2)[:, :, None] * valid_ratios[:, None]
+            args = (x, pos, reference, memory, shapes, padding_mask)
+            if use_checkpoint:
+                x = checkpoint(layer, *args, use_reentrant=False)
+            else:
+                x = layer(*args)
+            refined = (delta(x).float() + inverse_sigmoid(points)).sigmoid()
+            outputs.append(torch.cat((refined, self.visibility(x).float()), -1))
+            points = refined.detach()
+        return torch.stack(outputs)
+
+
 class DetrV2(nn.Module):
     def __init__(self, config: DetrV2Config | None = None, load_pretrained: bool = True):
         """``load_pretrained=False``: build without downloading ImageNet weights (a checkpoint follows)."""
@@ -181,7 +300,7 @@ class DetrV2(nn.Module):
         self.num_classes = config.num_classes
         dim = config.hidden_dim
 
-        self.backbone = Backbone(config.backbone, config.backbone_weights, load_pretrained)
+        self.backbone = Backbone(config.backbone, config.backbone_weights, load_pretrained, "seg" in config.tasks)
         channels = self.backbone.num_channels
         if config.num_levels < len(channels):
             raise ValueError(f"num_levels must be at least {len(channels)}")
@@ -215,6 +334,26 @@ class DetrV2(nn.Module):
             self.bbox_embed = nn.ModuleList([box_head] * num_heads)
         self.grad_checkpoint = False
         self._reset_parameters()
+        # built last: for one seed the detector starts from the same weights whatever the task set is
+        if "seg" in config.tasks:
+            self.mask_head = MaskHead(channels[0] // 2, dim)
+        if "pose" in config.tasks and config.pose_head == "decoder":
+            self.keypoint_decoder = KeypointDecoder(config)
+        elif "pose" in config.tasks:
+            self.keypoint_head = nn.ModuleList(
+                MLP(dim, dim, NUM_KEYPOINTS * 3, 3) for _ in range(config.decoder_layers)
+            )
+            for head in self.keypoint_head:  # start with every keypoint at the box centre
+                nn.init.zeros_(head.layers[-1].weight)
+                nn.init.zeros_(head.layers[-1].bias)
+
+    def task_parameters(self) -> list[list[nn.Parameter]]:
+        """[detector], then one list per extra head (for separate gradient clipping)."""
+        names = ("mask_head", "keypoint_decoder", "keypoint_head")
+        heads = [getattr(self, name) for name in names if hasattr(self, name)]
+        extra = {id(p) for head in heads for p in head.parameters()}
+        detector = [p for p in self.parameters() if id(p) not in extra]
+        return [detector, *(list(head.parameters()) for head in heads)]
 
     def _reset_parameters(self):
         transformer = [self.encoder, self.decoder]
@@ -246,13 +385,14 @@ class DetrV2(nn.Module):
     def _features(self, images, padding_mask):
         """Projected feature maps of all levels and their padding masks."""
         backbone_features = self.backbone(images)
+        c2 = backbone_features.pop(0) if "seg" in self.config.tasks else None
         features = [proj(f) for proj, f in zip(self.input_proj, backbone_features)]
         previous = backbone_features[-1]
         for projection in self.input_proj[len(backbone_features) :]:
             previous = projection(previous)
             features.append(previous)
         masks = [F.interpolate(padding_mask[None].float(), size=f.shape[-2:])[0].bool() for f in features]
-        return features, masks
+        return features, masks, c2
 
     def _proposals(self, memory, masks, shapes):
         """Two-stage: one box proposal per encoder token (inverse sigmoid; inf where the token is unusable)."""
@@ -277,10 +417,17 @@ class DetrV2(nn.Module):
 
     def forward(self, images, padding_mask=None):
         """Return ``logits`` (L, B, Q, C) and ``boxes`` (L, B, Q, 4) of all decoder layers (the last one is the
-        prediction) and, two-stage, ``enc_logits`` / ``enc_boxes`` of all encoder proposals."""
+        prediction) and, two-stage, ``enc_logits`` / ``enc_boxes`` of all encoder proposals.
+
+        "pose" adds ``keypoint_queries`` (B, K), the queries the pose decoder ran on, and ``keypoints``
+        (1 + keypoint_layers, B, K, 17, 3): x, y normalized like the boxes and a
+        visibility logit, the last one is the prediction (``pose_head="query"``: (L, B, Q, 17, 3), one per
+        decoder layer).
+        "seg" adds ``pixel_embed`` (B, D, ceil(H/4), ceil(W/4)), ``mask_embed`` (L, B, Q, D) and ``mask_bias``;
+        masks are only assembled for the queries that need one (``einsum("qd,dhw->qhw") + mask_bias``)."""
         if padding_mask is None:
             padding_mask = images.new_zeros((images.shape[0], *images.shape[-2:]), dtype=torch.bool)
-        features, masks = self._features(images, padding_mask)
+        features, masks, c2 = self._features(images, padding_mask)
         shapes = [tuple(f.shape[-2:]) for f in features]
         src = torch.cat([f.flatten(2).transpose(1, 2) for f in features], 1)
         flat_mask = torch.cat([m.flatten(1) for m in masks], 1)
@@ -321,7 +468,8 @@ class DetrV2(nn.Module):
             query_pos, tgt = query_pos.expand(batch, -1, -1), tgt.expand(batch, -1, -1)
             reference = self.reference_points(query_pos).float().sigmoid()
 
-        all_logits, all_boxes = [], []
+        all_logits, all_boxes, all_keypoints, all_mask_embed = [], [], [], []
+        query_pose = "pose" in self.config.tasks and self.config.pose_head == "query"
         for i, layer in enumerate(self.decoder):
             if reference.shape[-1] == 4:
                 points = reference[:, :, None] * torch.cat((valid_ratios, valid_ratios), -1)[:, None]
@@ -340,20 +488,53 @@ class DetrV2(nn.Module):
             boxes = delta.sigmoid()
             all_logits.append(self.class_embed[i](tgt))
             all_boxes.append(boxes)
+            if query_pose:
+                raw = self.keypoint_head[i](tgt).float().unflatten(-1, (NUM_KEYPOINTS, 3))
+                box = boxes.detach()[:, :, None]  # keypoint losses do not move the box
+                all_keypoints.append(torch.cat((box[..., :2] + raw[..., :2] * box[..., 2:], raw[..., 2:]), -1))
+            if "seg" in self.config.tasks:
+                all_mask_embed.append(self.mask_head.query_embed(tgt))
             if self.config.box_refine:
                 reference = boxes.detach()
         output.update(logits=torch.stack(all_logits), boxes=torch.stack(all_boxes))
+        if query_pose:
+            output.update(keypoints=torch.stack(all_keypoints), keypoints_per_decoder_layer=True)
+        elif "pose" in self.config.tasks:
+            use_checkpoint = self.grad_checkpoint and self.training
+            # the best persons (class 0, the first COCO category), best first; all 300 x 17 keypoint queries
+            # would take several times the memory
+            count = min(self.config.keypoint_queries, tgt.shape[1])
+            best = all_logits[-1][..., 0].topk(count, dim=1).indices
+            output["keypoint_queries"] = best
+            output["keypoints"] = self.keypoint_decoder(
+                tgt.gather(1, best[..., None].expand(-1, -1, tgt.shape[-1])),
+                boxes.gather(1, best[..., None].expand(-1, -1, 4)),
+                memory,
+                shapes,
+                flat_mask,
+                valid_ratios,
+                use_checkpoint,
+            )
+        if all_mask_embed:
+            height, width = shapes[0]
+            encoder_map = memory[:, : height * width].transpose(1, 2).unflatten(-1, (height, width))
+            output["pixel_embed"] = self.mask_head.pixels(c2, encoder_map)
+            output["mask_embed"] = torch.stack(all_mask_embed)
+            output["mask_bias"] = self.mask_head.bias
         return output
 
 
 @torch.no_grad()
-def decode_detr_v2(output, max_det=100):
-    """Per image ``(boxes xyxy normalized to the unpadded image, scores, labels)`` on the CPU; no NMS."""
+def decode_detr_v2(output, max_det=100, return_queries=False):
+    """Per image ``(boxes xyxy normalized to the unpadded image, scores, labels)`` on the CPU; no NMS.
+    ``return_queries`` appends the query index of every detection (to pick its mask and keypoints)."""
     logits, boxes = output["logits"][-1].float(), output["boxes"][-1].float()
     batch, _, num_classes = logits.shape
     scores, index = logits.sigmoid().flatten(1).topk(min(max_det, logits[0].numel()), dim=1)
     labels = index % num_classes
-    boxes = boxes.gather(1, (index // num_classes)[..., None].expand(-1, -1, 4))
+    queries = index // num_classes
+    boxes = boxes.gather(1, queries[..., None].expand(-1, -1, 4))
     boxes = torch.cat((boxes[..., :2] - boxes[..., 2:] / 2, boxes[..., :2] + boxes[..., 2:] / 2), -1).clamp(0, 1)
     boxes, scores, labels = boxes.cpu(), scores.cpu(), labels.cpu()
-    return [(boxes[i], scores[i], labels[i]) for i in range(batch)]
+    columns = (boxes, scores, labels, queries.cpu()) if return_queries else (boxes, scores, labels)
+    return [tuple(column[i] for column in columns) for i in range(batch)]

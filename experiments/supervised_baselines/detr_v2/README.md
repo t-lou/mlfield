@@ -34,6 +34,42 @@ that are left; augmentation and dropout draw new random numbers, so it is not bi
 without the hub kernel (slow). `--backbone-weights none` trains the backbone from random weights with GroupNorm.
 Out of memory: `--grad-checkpoint`, then smaller `--scales` / `--max-size`.
 
+## Multi-task (optional)
+
+```bash
+for tasks in "det" "det seg" "det pose" "det seg pose"; do
+  python -m experiments.supervised_baselines.detr_v2.detr_v2 --tasks $tasks \
+      --data-root ./data/kaggle/coco/coco2017/ --save-dir "runs/detr_v2_${tasks// /_}"
+done
+```
+
+Needs the dataset with `include_masks` / `include_keypoints` (added with `yolo_multitask`); `det` alone works
+without it. `pose` reads `person_keypoints_*2017.json`.
+
+| Task | Head on each decoder query | Loss (summed over layers) |
+| --- | --- | --- |
+| `det` | unchanged | unchanged |
+| `seg` | mask embedding x stride 4 pixel map (C2 + encoder stride 8 map) | 5 BCE + 5 dice on sampled points |
+| `pose` | keypoint decoder, one query per joint, persons only | 10 L1 + 4 OKS + 1 visibility |
+
+* Mask loss: 1 point per 16 mask pixels, mostly on the uncertain boundary (PointRend, as in Mask2Former and
+  RF-DETR), instead of every pixel.
+* Pose head (ED-Pose arXiv:2302.01593, GroupPose arXiv:2308.07313, DETRPose arXiv:2506.13027): 4 layers of
+  attention within a person, across persons, and deformable attention at each joint, refining the position.
+  It runs on the 100 queries with the best person score (all 300 took several times the memory), so a matched
+  person outside those gets no pose loss in that step.
+  `--pose-head query` is the cheaper MLP on the detection query. Which is better here is not measured; compare
+  them on COCO. The OKS loss uses the segment area, as pycocotools does.
+* Not adopted: mask costs in the matching (it would make detection depend on the task set), DETRPose's keypoint
+  denoising and OKS-weighted class score.
+* The extra losses use the queries matched for detection; the matching itself is the same for every task set.
+* For one seed, the detector starts from the same weights. Each head is gradient-clipped on its own.
+* The loss weights are untuned choices (`--mask-weight`, `--keypoint-weight` scale them). "Task X hurts
+  detection" may only mean its weight is too high; compare 2-3 seeds.
+* Evaluation adds `segm_ap` / `segm_ap50` and `kpt_ap` / `kpt_ap50`. Masks are encoded for 100 detections per
+  image, so it is much slower (`--eval-interval`).
+* Start a multi-task run from scratch: a `det` checkpoint cannot be resumed with more tasks.
+
 ## Time and memory
 
 * **Memory** is dominated by the encoder. Kept for the backward pass, one 640x832 image, bfloat16, the kernel code

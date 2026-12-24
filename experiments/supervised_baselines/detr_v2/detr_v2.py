@@ -1,6 +1,7 @@
 """Train DETR V2 (Deformable DETR, ``components.vit.detr_v2``) on COCO with the recipe of the paper:
 AdamW 2e-4 (backbone and the sampling offset / reference point projections 2e-5), weight decay 1e-4,
 gradient clipping 0.1, 50 epochs with a tenfold drop after 40. Evaluation is pycocotools COCO AP.
+``--tasks det seg pose`` adds instance masks and person keypoints (their gradients are clipped per head).
 
 Run from the repository root:
 
@@ -17,7 +18,9 @@ import random
 import time
 from pathlib import Path
 
+import numpy as np
 import torch
+import torch.nn.functional as F
 from components.utils.config import parse_args_with_yaml
 from components.utils.device import get_device, resolve_num_workers
 from components.utils.logger import logger
@@ -25,6 +28,7 @@ from components.utils.run import setup_run
 from components.vit.detr_v2 import DetrV2, DetrV2Config, decode_detr_v2
 from experiments.supervised_baselines.detr_v2.data import PAPER_SCALES, make_loaders, normalize
 from experiments.supervised_baselines.detr_v2.losses import detr_v2_loss
+from pycocotools import mask as mask_utils
 from pycocotools.coco import COCO
 from pycocotools.cocoeval import COCOeval
 
@@ -70,36 +74,107 @@ def save_checkpoint(state, save_dir, names):
         (save_dir / (name + ".tmp")).replace(save_dir / name)
 
 
-@torch.no_grad()
-def evaluate(model, loader, annotation_file, device, amp):
-    """pycocotools COCO metrics of ``model`` on ``loader``."""
-    model.eval()
-    category_ids = loader.dataset.category_ids
-    results, image_ids = [], []
-    for images, mask, targets in loader:
-        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
-            mask = mask.to(device)
-            output = model(normalize(images.to(device), mask), mask)
-        for (boxes, scores, labels), target in zip(decode_detr_v2(output), targets):
-            image_id = int(target["image_id"])
-            image_ids.append(image_id)
-            boxes = boxes * target["orig_size"].repeat(2)
-            boxes[:, 2:] -= boxes[:, :2]  # xyxy -> xywh
-            results.extend(
-                {"image_id": image_id, "category_id": category_ids[label], "bbox": box, "score": score}
-                for box, score, label in zip(boxes.tolist(), scores.tolist(), labels.tolist())
-                if label < len(category_ids)  # the model may have more classes than the dataset
-            )
-    model.train()
+def encode_masks(logits, size, orig_size, chunk=20):
+    """COCO RLEs at the original size from stride 4 logits (n, h4, w4) of the padded batch.
+
+    ``size`` is the (height, width) of the network input without padding, ``orig_size`` that of the file.
+    """
+    height, width = size
+    logits = logits[:, : (height + 3) // 4, : (width + 3) // 4]
+    rles = []
+    for start in range(0, len(logits), chunk):
+        part = logits[start : start + chunk, None]
+        scale = (part.shape[-2] * 4, part.shape[-1] * 4)
+        part = F.interpolate(part, size=scale, mode="bilinear", align_corners=False)[..., :height, :width]
+        part = F.interpolate(part, size=orig_size, mode="bilinear", align_corners=False)[:, 0]
+        binary = (part > 0).permute(1, 2, 0).to(torch.uint8).cpu().numpy()
+        rles.extend(mask_utils.encode(np.asfortranarray(binary)))
+    return rles
+
+
+def coco_stats(ground_truth_file, results, image_ids, iou_type):
+    """The pycocotools summary numbers; zeros without any prediction."""
+    if not results:
+        return [0.0] * 12
     with contextlib.redirect_stdout(io.StringIO()):  # pycocotools prints its tables
-        ground_truth = COCO(str(annotation_file))
-        evaluator = COCOeval(ground_truth, ground_truth.loadRes(results), "bbox")
+        ground_truth = COCO(str(ground_truth_file))
+        evaluator = COCOeval(ground_truth, ground_truth.loadRes(results), iou_type)
         evaluator.params.imgIds = image_ids
         evaluator.evaluate()
         evaluator.accumulate()
         evaluator.summarize()
+    return evaluator.stats
+
+
+@torch.no_grad()
+def evaluate(model, loader, annotation_file, device, amp):
+    """pycocotools COCO metrics of ``model`` on ``loader``: box AP, plus "segm_*" and "kpt_*" for a model
+    that predicts masks / keypoints."""
+    model.eval()
+    category_ids = loader.dataset.category_ids
+    person = category_ids.index(1) if 1 in category_ids else None
+    results, image_ids = [], []
+    segmentations, poses = [], []
+    has_masks = has_keypoints = False
+    for images, mask, targets in loader:
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+            mask = mask.to(device)
+            output = model(normalize(images.to(device), mask), mask)
+        has_masks, has_keypoints = "mask_embed" in output, "keypoints" in output
+        detections = decode_detr_v2(output, return_queries=True)
+        for i, ((boxes, scores, labels, queries), target) in enumerate(zip(detections, targets)):
+            image_id = int(target["image_id"])
+            image_ids.append(image_id)
+            boxes = boxes * target["orig_size"].repeat(2)
+            boxes[:, 2:] -= boxes[:, :2]  # xyxy -> xywh
+            known = labels < len(category_ids)  # the model may have more classes than the dataset
+            entries = [
+                {"image_id": image_id, "category_id": category_ids[label], "score": score}
+                for score, label in zip(scores[known].tolist(), labels[known].tolist())
+            ]
+            results.extend({**entry, "bbox": box} for entry, box in zip(entries, boxes[known].tolist()))
+            queries = queries[known].to(device)
+            if has_masks:
+                logits = (
+                    torch.einsum(
+                        "qd,dhw->qhw", output["mask_embed"][-1, i, queries].float(), output["pixel_embed"][i].float()
+                    )
+                    + output["mask_bias"].float()
+                )
+                size = (int((~mask[i, :, 0]).sum()), int((~mask[i, 0]).sum()))
+                orig_width, orig_height = target["orig_size"].tolist()
+                rles = encode_masks(logits, size, (orig_height, orig_width))
+                segmentations.extend({**entry, "segmentation": rle} for entry, rle in zip(entries, rles))
+            if has_keypoints and person is not None:
+                # the 20 best persons (what COCO scores), not those that made the all-class top 100
+                score = output["logits"][-1, i, :, person].float().sigmoid()
+                if "keypoint_queries" in output:  # the decoder's candidates, best person first
+                    best = output["keypoint_queries"][i][:20]
+                    points = output["keypoints"][-1, i, : len(best)].float().cpu()
+                    score = score[best]
+                else:
+                    score, best = score.topk(min(20, len(score)))
+                    points = output["keypoints"][-1, i, best].float().cpu()
+                points[..., :2] *= target["orig_size"]
+                points[..., 2] = points[..., 2].sigmoid()
+                poses.extend(
+                    {"image_id": image_id, "category_id": 1, "score": value, "keypoints": point}
+                    for value, point in zip(score.tolist(), points.flatten(1).tolist())
+                )
+    model.train()
     names = ("ap", "ap50", "ap75", "ap_small", "ap_medium", "ap_large")
-    return {name: float(value) for name, value in zip(names, evaluator.stats)}
+    stats = coco_stats(annotation_file, results, image_ids, "bbox")
+    metrics = {name: float(value) for name, value in zip(names, stats)}
+    if has_masks:
+        stats = coco_stats(annotation_file, segmentations, image_ids, "segm")
+        metrics.update(segm_ap=float(stats[0]), segm_ap50=float(stats[1]))
+    if has_keypoints:
+        keypoint_file = Path(annotation_file).with_name(
+            Path(annotation_file).name.replace("instances", "person_keypoints")
+        )
+        stats = coco_stats(keypoint_file, poses, image_ids, "keypoints")
+        metrics.update(kpt_ap=float(stats[0]), kpt_ap50=float(stats[1]))
+    return metrics
 
 
 def train(
@@ -135,6 +210,10 @@ def train(
     log_interval=50,
     group_aspect=True,
     save_interval=1000,
+    tasks=("det",),
+    pose_head="decoder",
+    mask_weight=1.0,
+    keypoint_weight=1.0,
     resume=None,
     eval_only=False,
 ):
@@ -171,6 +250,8 @@ def train(
             encoder_layers=encoder_layers,
             decoder_layers=decoder_layers,
             deformable_impl=deformable_impl,
+            tasks=tuple(tasks),
+            pose_head=pose_head,
         )
     model = DetrV2(config, load_pretrained=checkpoint is None)
     if checkpoint is not None:
@@ -178,7 +259,8 @@ def train(
     model.grad_checkpoint = grad_checkpoint
     model.to(device)
     logger.info(
-        "DETR V2 (%s, %s): %.1f M parameters",
+        "DETR V2 (%s, %s, %s): %.1f M parameters",
+        "+".join(config.tasks),
         config.backbone,
         config.backbone_weights,
         sum(p.numel() for p in model.parameters()) / 1e6,
@@ -193,9 +275,15 @@ def train(
         scales,
         max_size,
         cache_dir=save_dir if group_aspect and not eval_only else None,
+        tasks=() if eval_only else config.tasks,
     )
     if len(train_loader.dataset.category_ids) > config.num_classes:
         raise ValueError(f"The dataset has {len(train_loader.dataset.category_ids)} categories, model has fewer")
+    person_class = 0
+    if "pose" in config.tasks:
+        if 1 not in train_loader.dataset.category_ids:
+            raise ValueError("The pose task needs the COCO person category (id 1)")
+        person_class = train_loader.dataset.category_ids.index(1)
     annotation_file = Path(data_root) / "annotations" / "instances_val2017.json"
     if eval_only:
         metrics = evaluate(model, val_loader, annotation_file, device, amp)
@@ -247,11 +335,12 @@ def train(
             images = normalize(images.to(device, non_blocking=True), mask)
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
                 output = model(images, mask)
-            loss, parts = detr_v2_loss(output, targets)
+            loss, parts = detr_v2_loss(output, targets, person_class, mask_weight, keypoint_weight)
             (loss / accumulate).backward()
             if (step + 1) % accumulate == 0 or step + 1 >= steps_per_epoch:
                 if grad_clip > 0:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                    for parameters in model.task_parameters():
+                        torch.nn.utils.clip_grad_norm_(parameters, grad_clip)
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
                 updates = (step + 1) // accumulate
@@ -362,6 +451,10 @@ def build_parser():
     parser.add_argument("--log-interval", type=int, default=50, help="Batches between progress lines (0 = off)")
     parser.add_argument("--group-aspect", action=argparse.BooleanOptionalAction, default=True, help="Less padding")
     parser.add_argument("--save-interval", type=int, default=1000, help="Optimizer steps between saves (0 = off)")
+    parser.add_argument("--tasks", nargs="+", choices=["det", "seg", "pose"], default=["det"])
+    parser.add_argument("--pose-head", choices=["decoder", "query"], default="decoder", help="See the README")
+    parser.add_argument("--mask-weight", type=float, default=1.0, help="Factor on the mask losses")
+    parser.add_argument("--keypoint-weight", type=float, default=1.0, help="Factor on the keypoint losses")
     parser.add_argument("--resume", help="last.pth / epoch_*.pth of a V2 run")
     parser.add_argument("--eval-only", action="store_true", help="Evaluate the --resume checkpoint")
     return parser

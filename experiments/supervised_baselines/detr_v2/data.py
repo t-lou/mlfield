@@ -1,6 +1,7 @@
 """COCO data for DETR V2 with the augmentation of the official Deformable DETR code (``datasets/coco.py``):
 horizontal flip, multi-scale resize (short side 480..800, long side at most 1333), half of the time a random
-crop in between. Images keep their aspect ratio and are padded per batch."""
+crop in between. Images keep their aspect ratio and are padded per batch. Instance masks and person keypoints,
+when the dataset loads them, follow the same geometry."""
 
 import json
 import random
@@ -17,6 +18,9 @@ from components.dataset.coco_like_detection_dataset import (
 from torch.utils.data import DataLoader, Sampler
 from torchvision.transforms.v2 import functional as TF
 
+MASK_STRIDE = 4
+# keypoint order after a horizontal flip: the COCO left / right pairs swap
+_FLIPPED_KEYPOINTS = [0, 2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 14, 13, 16, 15]
 PAPER_SCALES = (480, 512, 544, 576, 608, 640, 672, 704, 736, 768, 800)
 
 
@@ -32,7 +36,11 @@ def resized_size(height, width, short, max_size):
 
 class DetrTransform:
     """(image uint8 or float, dataset targets in absolute XYWH) -> (image, {"labels", "boxes" cxcywh in [0, 1],
-    "orig_size" (w, h), "image_id"}). Crowd annotations and boxes that become empty are removed."""
+    "orig_size" (w, h), "image_id"}). Crowd annotations and boxes that become empty are removed.
+
+    Optional ``masks`` (N, H, W) come out at stride 4 of the new image, optional ``keypoints`` (N, 17, 3) in
+    pixels come out normalized like the boxes, with visibility 0 (and x = y = 0) outside the image, together
+    with ``keypoint_scale`` (N, 2): sqrt(segment area) in units of the new width and height, for the OKS."""
 
     def __init__(self, augment, scales=PAPER_SCALES, max_size=1333):
         self.augment, self.scales, self.max_size = augment, tuple(scales), max_size
@@ -41,14 +49,18 @@ class DetrTransform:
         self.crop_range = (max(1, round(384 * factor)), max(1, round(600 * factor)))
 
     @staticmethod
-    def _resize(image, boxes, short, max_size):
+    def _resize(image, boxes, extras, short, max_size):
         height, width = image.shape[-2:]
         new_height, new_width = resized_size(height, width, short, max_size)
         image = TF.resize(image, [new_height, new_width], antialias=True)
         scale = boxes.new_tensor([new_width / width, new_height / height] * 2)
+        if "masks" in extras:
+            extras["masks"] = _resize_masks(extras["masks"], new_height, new_width)
+        if "keypoints" in extras:
+            extras["keypoints"] = extras["keypoints"] * boxes.new_tensor([new_width / width, new_height / height, 1])
         return image, boxes * scale
 
-    def _crop(self, image, boxes):
+    def _crop(self, image, boxes, extras):
         height, width = image.shape[-2:]
         low, high = self.crop_range
         crop_width = random.randint(min(low, width), min(width, high))
@@ -57,6 +69,14 @@ class DetrTransform:
         image = TF.crop(image, top, left, crop_height, crop_width)
         boxes = boxes - boxes.new_tensor([left, top, left, top])
         boxes = torch.minimum(boxes.clamp(min=0), boxes.new_tensor([crop_width, crop_height] * 2))
+        if "masks" in extras:
+            extras["masks"] = extras["masks"][:, top : top + crop_height, left : left + crop_width]
+        if "keypoints" in extras:
+            points = extras["keypoints"] - boxes.new_tensor([left, top, 0])
+            inside = (points[..., 0] >= 0) & (points[..., 1] >= 0)
+            inside &= (points[..., 0] <= crop_width) & (points[..., 1] <= crop_height)
+            points[~inside] = 0
+            extras["keypoints"] = points
         return image, boxes
 
     def __call__(self, image, targets):
@@ -65,29 +85,63 @@ class DetrTransform:
         xywh, labels = targets["boxes"][keep].float(), targets["labels"][keep]
         boxes = torch.cat((xywh[:, :2], xywh[:, :2] + xywh[:, 2:].clamp(min=0)), 1)
         boxes = torch.minimum(boxes.clamp(min=0), boxes.new_tensor([orig_width, orig_height] * 2))
+        extras = {key: targets[key][keep] for key in ("masks", "keypoints") if key in targets}
+        if "keypoints" in extras:  # share of the box that the segment fills (kept through resize and crop)
+            box_area = (xywh[:, 2] * xywh[:, 3]).clamp(min=1)
+            fill = targets["area"][keep] / box_area if "area" in targets else torch.full_like(box_area, 0.53)
+            extras["fill"] = fill.float().clamp(0.05, 1.0)
 
         if self.augment:
             if random.random() < 0.5:
                 image = TF.horizontal_flip(image)
                 boxes = torch.stack((orig_width - boxes[:, 2], boxes[:, 1], orig_width - boxes[:, 0], boxes[:, 3]), 1)
+                if "masks" in extras:
+                    extras["masks"] = extras["masks"].flip(-1)
+                if "keypoints" in extras:
+                    points = extras["keypoints"][:, _FLIPPED_KEYPOINTS].clone()
+                    points[..., 0] = torch.where(points[..., 2] > 0, orig_width - points[..., 0], 0.0)
+                    extras["keypoints"] = points
             if random.random() < 0.5:
-                image, boxes = self._resize(image, boxes, random.choice(self.pre_scales), max_size=10**9)
-                image, boxes = self._crop(image, boxes)
-            image, boxes = self._resize(image, boxes, random.choice(self.scales), self.max_size)
+                image, boxes = self._resize(image, boxes, extras, random.choice(self.pre_scales), max_size=10**9)
+                image, boxes = self._crop(image, boxes, extras)
+            image, boxes = self._resize(image, boxes, extras, random.choice(self.scales), self.max_size)
         else:
-            image, boxes = self._resize(image, boxes, max(self.scales), self.max_size)
+            image, boxes = self._resize(image, boxes, extras, max(self.scales), self.max_size)
 
         nonempty = (boxes[:, 2] > boxes[:, 0]) & (boxes[:, 3] > boxes[:, 1])
         boxes, labels = boxes[nonempty], labels[nonempty]
         height, width = image.shape[-2:]
         cxcywh = torch.cat(((boxes[:, :2] + boxes[:, 2:]) / 2, boxes[:, 2:] - boxes[:, :2]), 1)
         cxcywh = cxcywh / cxcywh.new_tensor([width, height, width, height])
+        extras = {key: value[nonempty] for key, value in extras.items()}
+        if "masks" in extras:
+            extras["masks"] = stride_masks(extras["masks"])
+        if "keypoints" in extras:
+            extras["keypoints"] = extras["keypoints"] / boxes.new_tensor([width, height, 1])
+            side = (extras.pop("fill") * (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])).sqrt()
+            extras["keypoint_scale"] = side[:, None] / boxes.new_tensor([width, height])
         return image, {
+            **extras,
             "labels": labels,
             "boxes": cxcywh,
             "orig_size": torch.tensor([orig_width, orig_height]),
             "image_id": targets["image_id"],
         }
+
+
+def _resize_masks(masks, height, width):
+    if len(masks) == 0:
+        return masks.new_zeros((0, height, width))
+    return TF.resize(masks, [height, width], interpolation=TF.InterpolationMode.NEAREST)
+
+
+def stride_masks(masks, stride=MASK_STRIDE):
+    """(n, H, W) -> (n, ceil(H / stride), ceil(W / stride)), sampled at the centres of the stride cells; this
+    is the size of the backbone's stride 4 map."""
+    height, width = masks.shape[-2:]
+    rows = (torch.arange((height + stride - 1) // stride) * stride + stride // 2).clamp(max=height - 1)
+    columns = (torch.arange((width + stride - 1) // stride) * stride + stride // 2).clamp(max=width - 1)
+    return masks[:, rows[:, None], columns]
 
 
 def collate(batch):
@@ -155,12 +209,18 @@ class AspectGroupedBatchSampler(Sampler):
             yield batches[index]
 
 
-def make_loaders(data_root, batch_size, num_workers, seed, augment, scales, max_size, cache_dir=None):
+def make_loaders(data_root, batch_size, num_workers, seed, augment, scales, max_size, cache_dir=None, tasks=("det",)):
     """Loaders of padded uint8 batches (see ``normalize``). Training batches are grouped by orientation if a
-    ``cache_dir`` for the image shapes is given."""
+    ``cache_dir`` for the image shapes is given. ``tasks`` selects the training targets; evaluation reads its ground
+    truth from the annotation files, so the validation loader needs boxes only."""
     loaders = []
     for split in ("train", "val"):
         is_train = split == "train"
+        extra = {}
+        if is_train and "seg" in tasks:
+            extra["include_masks"] = True
+        if is_train and "pose" in tasks:
+            extra["include_keypoints"] = True
         dataset = COCOLikeDetectionDataset(
             data_root,
             split=split,
@@ -168,6 +228,7 @@ def make_loaders(data_root, batch_size, num_workers, seed, augment, scales, max_
             mode=Mode.DETR,
             detr_transform=DetrTransform(augment and is_train, scales, max_size),
             return_uint8=True,  # a quarter of the bytes and a much faster resize than float32
+            **extra,
         )
         common = {
             "num_workers": num_workers,

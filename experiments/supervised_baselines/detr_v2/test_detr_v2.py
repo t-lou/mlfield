@@ -245,9 +245,9 @@ def test_resume_inside_an_epoch(tmp_path, monkeypatch):
     seen = []
     loss_function = trainer.detr_v2_loss
 
-    def spy(output, targets):
+    def spy(output, targets, *args):
         seen.append(int(targets[0]["image_id"]))
-        return loss_function(output, targets)
+        return loss_function(output, targets, *args)
 
     class Stop(Exception):
         pass
