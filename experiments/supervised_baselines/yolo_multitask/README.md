@@ -5,13 +5,16 @@ person pose on the same backbone and neck. Part of [`supervised_baselines`](../R
 
 ```bash
 for tasks in "det" "det seg" "det pose" "det seg pose"; do
-  python -m experiments.supervised_baselines.yolo_multitask.multitask \
-    --tasks $tasks --save-dir "runs/mt_${tasks// /_}"
+  python experiments/supervised_baselines/yolo_multitask/train.py \
+    --tasks "$tasks" --output-dir "runs/mt_${tasks// /_}"
 done
 ```
 
-Data: COCO 2017 with `instances_*.json` and, for `pose`, `person_keypoints_*.json`. All options can also come from
-`--path-config run.yaml` (created from the given arguments if missing); `--resume` continues a run.
+Data: COCO 2017 with `instances_*.json` and, for `pose`, `person_keypoints_*.json`. Like `semi_detr`, the options are
+the fields of `YOLOMultiTaskConfig` (`components/cnn/yolo_multitask_config.py`): `--path-config` names a YAML file
+(default `experiments/supervised_baselines/yolo_multitask/default_yolo_multitask.yaml`, created with the defaults if
+missing), flags override it, and the run directory gets a `config.yaml` snapshot and a log. Booleans are
+`--amp` / `--no-amp`; `--resume` continues from the latest `epoch_<n>.pth` in `--output-dir`.
 
 ## Model (`components/cnn/yolo_multitask.py`)
 

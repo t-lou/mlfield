@@ -6,12 +6,10 @@ from components.cnn.yolo import YOLOv8
 from components.cnn.yolo_multitask import MultiTaskYOLO, decode_keypoint_scale
 from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset, Mode
 from experiments.supervised_baselines.yolo_multitask.losses import multitask_loss
-from experiments.supervised_baselines.yolo_multitask.multitask import (
-    build_dataset,
-    build_parser,
-    collate_multitask,
-    train,
-)
+from components.cnn.yolo_multitask_config import YOLOMultiTaskConfig
+from components.utils.config import parse_config_args
+from experiments.supervised_baselines.yolo_multitask.train import build_dataset, collate_multitask, train
+import argparse
 from PIL import Image, ImageDraw
 
 ALL_TASKS = ("det", "seg", "pose")
@@ -178,33 +176,35 @@ def test_keypoint_decoding_is_relative_to_the_cell():
 
 @pytest.mark.parametrize("tasks", [("det",), ALL_TASKS])
 def test_train_evaluate_resume(coco, tmp_path, tasks):
-    args = build_parser().parse_args(
-        [
-            "--data-root",
-            str(coco),
-            "--tasks",
-            *tasks,
-            "--image-size",
-            "64",
-            "--batch-size",
-            "2",
-            "--epochs",
-            "1",
-            "--num-workers",
-            "0",
-            "--eval-ap-interval",
-            "1",
-            "--save-dir",
-            str(tmp_path / "run"),
-        ]
+    cfg = YOLOMultiTaskConfig(
+        data_root=str(coco),
+        tasks=" ".join(tasks),
+        image_size=64,
+        batch_size=2,
+        epochs=1,
+        num_workers=0,
+        eval_ap_interval=1,
+        output_dir=str(tmp_path / "run"),
     )
-    train(args)
-    args.epochs, args.resume = 2, True
-    train(args)
+    train(cfg)
+    cfg.epochs, cfg.resume = 2, True
+    train(cfg)
     report = json.loads((tmp_path / "run" / "training_report.json").read_text())
     assert [e["epoch"] for e in report["epochs"]] == [1, 2]
     validation = report["epochs"][-1]["validation"]
     assert ("segm" in validation) == ("seg" in tasks) and ("keypoints" in validation) == ("pose" in tasks)
-    args.resume = False
+    cfg.resume = False
     with pytest.raises(FileExistsError):
-        train(args)
+        train(cfg)
+
+
+def test_flags_and_yaml_configure_the_run(tmp_path):
+    path = tmp_path / "run.yaml"
+    argv = ["--path-config", str(path), "--tasks", "det,seg", "--no-amp", "--epochs", "3", "--output-dir", "x"]
+    cfg = parse_config_args(argparse.ArgumentParser(), YOLOMultiTaskConfig, path, argv=argv)
+    assert (cfg.tasks, cfg.amp, cfg.epochs, cfg.output_dir, cfg.batch_size) == ("det,seg", False, 3, "x", 32)
+    path.write_text("epochs: 7\nbatch_size: 4\n")  # the file is the base, flags win
+    cfg = parse_config_args(
+        argparse.ArgumentParser(), YOLOMultiTaskConfig, path, argv=["--path-config", str(path), "--epochs", "2"]
+    )
+    assert (cfg.epochs, cfg.batch_size, cfg.amp) == (2, 4, True)

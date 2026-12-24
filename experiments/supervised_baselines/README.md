@@ -7,7 +7,7 @@ Run everything as modules from the repository root (see the top-level README), e
 | Folder | Model | Entry points |
 | --- | --- | --- |
 | `yolo/` | YOLOv8 (`components.cnn.yolo`), optional ViT-teacher distillation (MAE, DINO, I-JEPA) | `yolo`, `yolo_inference`, `report_yolo`, `compare_yolo_epchos` |
-| `yolo_multitask/` | YOLOv8 with optional instance segmentation and person pose heads | `multitask` |
+| `yolo_multitask/` | YOLOv8 with optional instance segmentation and person pose heads | `train` |
 | `detr/` | DETR and frozen-DINO DETR (`components.vit.detr`) | `detr`, `detr_dino`, `detr_eval`, `detr_inference`, `benchmark_speed` |
 | `fast_rcnn/` | Faster R-CNN, ResNet-FPN (torchvision parts) | `fast_rcnn` (trainer), `fast_rcnn_model` (`build_fast_rcnn`, `predict`, `load_fast_rcnn`) |
 | `classifier/` | torchvision classifiers and DeiT | `classifier` (trainer), `classifier_model` (`build_classifier`, `preprocess`, `load_classifier`) |
