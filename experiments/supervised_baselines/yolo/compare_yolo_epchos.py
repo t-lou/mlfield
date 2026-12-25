@@ -14,8 +14,8 @@ from matplotlib import pyplot as plt
 from yolo_inference import inference_and_draw
 
 base_ckpt_paths = [
-    "yolo_checkpoints/nodistill/",
-    "yolo_checkpoints/mae_distilled/",
+    "runs/yolo/nodistill/",
+    "runs/yolo/mae_distilled/",
 ]
 
 epoches = [10, 20, 30, 40, 50]

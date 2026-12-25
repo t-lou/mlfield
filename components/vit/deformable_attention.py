@@ -259,6 +259,10 @@ class MSDeformAttn(nn.Module):
         value_input:      ``(B, N, D)`` tokens of all levels concatenated.
         spatial_shapes:   ``[(H_l, W_l), ...]``.
         padding_mask:     optional ``(B, N)`` bool, True = padding (its values are zeroed).
+        value_index:      optional ``(B, N)`` positions of the ``value_input`` tokens on a single-level
+                          ``H * W`` grid (``H * W`` marks a padded token). The tokens of the other grid positions
+                          are holes: zero value, and the output is renormalized over the samples that land on
+                          present tokens, so its scale does not depend on how many tokens are present.
     """
 
     def __init__(
@@ -306,17 +310,28 @@ class MSDeformAttn(nn.Module):
         value_input: torch.Tensor,
         spatial_shapes: SpatialShapes,
         padding_mask: torch.Tensor | None = None,
+        value_index: torch.Tensor | None = None,
     ) -> torch.Tensor:
         batch, num_queries, _ = query.shape
         num_tokens = value_input.shape[1]
         if len(spatial_shapes) != self.num_levels:
             raise ValueError(f"Expected {self.num_levels} feature levels, got {len(spatial_shapes)}")
-        if num_tokens != sum(h * w for h, w in spatial_shapes):
+        if value_index is None and num_tokens != sum(h * w for h, w in spatial_shapes):
             raise ValueError("value_input length does not match spatial_shapes")
+        if value_index is not None and (self.num_levels != 1 or value_index.shape != value_input.shape[:2]):
+            raise ValueError("value_index needs one level and the shape (B, N) of value_input")
 
         value = self.value_proj(value_input)
         if padding_mask is not None:
             value = value.masked_fill(padding_mask[..., None], 0.0)
+        present = None
+        if value_index is not None:  # scatter the present tokens into the grid, the rest stays zero
+            total = spatial_shapes[0][0] * spatial_shapes[0][1]
+            index = value_index.long()
+            grid = value.new_zeros(batch, total + 1, value.shape[-1])  # slot `total` takes the padded tokens
+            value = grid.scatter(1, index[..., None].expand(-1, -1, value.shape[-1]), value)[:, :total]
+            present = value.new_zeros(batch, total + 1).scatter(1, index, 1.0)[:, :total]
+            num_tokens = total
         value = value.view(batch, num_tokens, self.num_heads, self.embed_dim // self.num_heads)
 
         offsets = self.sampling_offsets(query).view(
@@ -341,7 +356,21 @@ class MSDeformAttn(nn.Module):
         output = ms_deform_attn_core(
             value, spatial_shapes, locations, weights, impl=self.impl, recompute=self.low_memory
         )
+        if present is not None:
+            output = output * self._hole_scale(present, spatial_shapes, locations, weights).to(output.dtype)
         return self.output_proj(output)
+
+    def _hole_scale(self, present, spatial_shapes, locations, weights):
+        """Per head and query: attention weight inside the map / attention weight on present tokens (0 if none),
+        so that holes do not shrink the output the way zero values would. 1 without holes."""
+        batch, num_tokens = present.shape
+        mask = present[:, :, None, None].expand(-1, -1, self.num_heads, 1)
+        aux = torch.cat((mask, torch.ones_like(mask)), dim=-1).float()  # channels: present, inside the map
+        sampled = ms_deform_attn_core_torch(aux, spatial_shapes, locations, weights.float())
+        sampled = sampled.view(batch, -1, self.num_heads, 2)
+        on_present, inside = sampled[..., 0], sampled[..., 1]
+        scale = torch.where(on_present > 1e-6, inside / on_present.clamp_min(1e-6), torch.zeros_like(inside))
+        return scale.repeat_interleave(self.embed_dim // self.num_heads, dim=-1)
 
 
 def _smoke_test():

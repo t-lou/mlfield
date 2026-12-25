@@ -7,7 +7,7 @@ Data layout (``torchvision.datasets.ImageFolder``): ``<data-root>/train/<class>/
 ``<data-root>/val/<class>/*.jpg`` or ``<data-root>/test/<class>/*.jpg``. Nested roots such as the Kaggle CIFAR
 datasets under ``versions/<n>/...`` are discovered automatically; both splits must have the same classes.
 
-Loading: when all images of a split have the same size and fit in ``--cache-max-mb`` (CIFAR, small crops), they are
+Loading: when all images of a split have the same size and fit in ``cache_max_mb`` (CIFAR, small crops), they are
 decoded once into one uint8 tensor, kept on the GPU if there is room, and cropped / flipped / resized in batches on
 the device (``components.dataset.cached_image_batches``): no per-epoch decoding, no worker processes. Larger or mixed
 size datasets use ``DataLoader`` workers with PIL transforms (``--cache off`` forces that).
@@ -16,20 +16,28 @@ Recipe: AdamW (or SGD) with linear warm-up and cosine decay per step, no weight 
 label smoothing, optional Mixup / CutMix (``components.vit.deit_recipe``), optional weight EMA that is evaluated
 instead of the raw weights.
 
-    python -m experiments.supervised_baselines.classifier.classifier --data-root data/imagenet --arch resnet50
+    python experiments/supervised_baselines/classifier/classifier.py --data-root data/imagenet --arch resnet50
+    python experiments/supervised_baselines/classifier/classifier.py --path-config my_run.yaml
 """
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # project root -> `components`
 
 import argparse
 import time
 from dataclasses import asdict
-from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from components.cnn.baseline_train_config import ClassifierTrainConfig
 from components.dataset.cached_image_batches import CachedImageBatches, cache_uint8_images
 from components.dataset.classifier_dataset import make_classifier_datasets
 from components.utils.checkpoint_io import load_checkpoint, save_checkpoint
-from components.utils.config import parse_args_with_yaml
+from components.utils.config import parse_config_args
 from components.utils.device import get_device, resolve_num_workers
 from components.utils.logger import logger
 from components.utils.run import setup_run
@@ -326,71 +334,11 @@ def train(  # noqa: C901
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Supervised image classification on a class-folder dataset")
-    parser.add_argument(
-        "--data-root",
-        type=str,
-        required=True,
-        help="Dataset root containing train/ and val/ or test/ class folders (may be nested)",
-    )
-    parser.add_argument("--save-dir", type=str, default="classifier_checkpoints")
-    parser.add_argument(
-        "--arch",
-        type=str,
-        default="resnet50",
-        help="torchvision model name, transformer deit_tiny/small/base or CNN convnet_tiny/small/base",
-    )
-    parser.add_argument(
-        "--patch-size", type=int, default=0, help="stem / patch size of deit_* and convnet_* (0 = default)"
-    )
-    parser.add_argument("--width-mult", type=float, default=1.0, help="channel multiplier of convnet_*")
-    parser.add_argument(
-        "--match-capacity-of",
-        type=str,
-        default="",
-        help="size a convnet_* arch like this model (e.g. deit_small), see capacity.py",
-    )
-    parser.add_argument("--match-metric", type=str, default="params", choices=["params", "flops"])
-    parser.add_argument(
-        "--reference-patch-size", type=int, default=0, help="patch size of the --match-capacity-of model (0 = default)"
-    )
-    parser.add_argument("--pretrained", action="store_true", help="torchvision ImageNet weights (not for DeiT)")
-    parser.add_argument("--image-size", type=int, default=224)
-    parser.add_argument("--epochs", type=int, default=100)
-    parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--optimizer", type=str, default="adamw", choices=["adamw", "sgd"])
-    parser.add_argument(
-        "--learning-rate",
-        type=float,
-        default=None,
-        help="Peak LR (default: AdamW 1e-3 / SGD 0.1 per 1024 / 256 images)",
-    )
-    parser.add_argument("--weight-decay", type=float, default=None, help="Default: AdamW 0.05, SGD 5e-5")
-    parser.add_argument("--warmup-epochs", type=int, default=5)
-    parser.add_argument("--label-smoothing", type=float, default=0.1)
-    parser.add_argument("--mixup-cutmix", action="store_true", help="DeiT-style Mixup / CutMix with soft targets")
-    parser.add_argument("--ema-decay", type=float, default=0.0, help="Weight EMA used for validation (0 = off)")
-    parser.add_argument("--grad-clip", type=float, default=0.0, help="Max gradient norm (0 = no clipping)")
-    parser.add_argument("--disable-amp", action="store_true", help="Disable mixed precision on CUDA")
-    parser.add_argument("--amp-dtype", type=str, default="bfloat16", choices=["bfloat16", "float16"])
-    parser.add_argument("--max-steps", type=int, default=-1, help="Steps (and val batches) per epoch, -1 = all")
-    parser.add_argument("--num-workers", type=int, default=None)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument(
-        "--cache",
-        type=str,
-        default="auto",
-        choices=["auto", "on", "off"],
-        help="Decode small equal-size datasets (CIFAR) once and augment on the device; off = DataLoader workers",
-    )
-    parser.add_argument("--cache-max-mb", type=int, default=4096, help="Pixel budget of --cache (train + val)")
-    parser.add_argument("--resume", action="store_true", help="Continue from the newest epoch checkpoint in --save-dir")
-
-    args = parse_args_with_yaml(parser)
-    setup_run("classifier", args.save_dir, args=args)
+    args = parse_args()
+    setup_run("classifier", args.output_dir, args)
     train(
         data_root=args.data_root,
-        save_dir=args.save_dir,
+        save_dir=args.output_dir,
         arch=args.arch,
         pretrained=args.pretrained,
         image_size=args.image_size,
@@ -409,7 +357,7 @@ def main():
         mixup_cutmix=args.mixup_cutmix,
         ema_decay=args.ema_decay,
         grad_clip=args.grad_clip,
-        use_amp=not args.disable_amp,
+        use_amp=args.amp,
         amp_dtype=args.amp_dtype,
         max_steps=args.max_steps,
         num_workers=args.num_workers,
@@ -418,6 +366,35 @@ def main():
         cache=args.cache,
         cache_max_mb=args.cache_max_mb,
     )
+
+
+def parse_args() -> ClassifierTrainConfig:
+    parser = argparse.ArgumentParser(description="Supervised image classification on a class-folder dataset")
+    help_text = {
+        "data_root": "Dataset root containing train/ and val/ or test/ class folders (may be nested)",
+        "arch": "torchvision model name, transformer deit_tiny/small/base or CNN convnet_tiny/small/base",
+        "patch_size": "Stem / patch size of deit_* and convnet_* (0 = default)",
+        "match_capacity_of": "Size a convnet_* arch like this model (e.g. deit_small), see capacity.py",
+        "reference_patch_size": "Patch size of the --match-capacity-of model (0 = default)",
+        "pretrained": "torchvision ImageNet weights (not for DeiT)",
+        "learning_rate": "Peak LR (default: AdamW 1e-3 / SGD 0.1 per 1024 / 256 images)",
+        "weight_decay": "Default: AdamW 0.05, SGD 5e-5",
+        "mixup_cutmix": "DeiT-style Mixup / CutMix with soft targets",
+        "ema_decay": "Weight EMA used for validation (0 = off)",
+        "amp": "Mixed precision on CUDA (--no-amp disables)",
+        "max_steps": "Steps (and val batches) per epoch, -1 = all",
+        "cache": "auto / on / off: decode small equal-size datasets (CIFAR) once and augment on the device; off = workers",
+        "cache_max_mb": "Pixel budget of the cache (train + val)",
+        "resume": "Continue from the newest epoch checkpoint in --output-dir",
+    }
+    cfg = parse_config_args(
+        parser,
+        ClassifierTrainConfig,
+        "experiments/supervised_baselines/classifier/default_classifier.yaml",
+        help_text=help_text,
+    )
+    cfg.__post_init__()  # flags are set after construction: validate again
+    return cfg
 
 
 if __name__ == "__main__":

@@ -5,10 +5,10 @@ import torch
 from torch import nn
 
 from components.utils.logger import logger
+from components.vit.deformable_vit_encoder import make_vit_encoder
 from components.vit.mae_defs import MAEConfig
 from components.vit.position_embedding import build_2d_sincos_position_embedding
 from components.vit.vit_block import VitBlock
-from components.vit.vit_encoder import VitEncoder
 
 
 class MAE(nn.Module):
@@ -73,7 +73,7 @@ class MAE(nn.Module):
         self.patch_dim = config.patch_size * config.patch_size * config.in_chans
 
         # Encoder: patch embedding, CLS token, fixed sin-cos position embedding, blocks, final norm
-        self.encoder = VitEncoder(config=config.vit_config())
+        self.encoder = make_vit_encoder(config.vit_config())
 
         # Build decoder components: embedding, mask token, position embeddings, and transformer blocks
         self.decoder_embed = nn.Linear(config.encoder_dim, config.decoder_dim)
@@ -131,6 +131,8 @@ class MAE(nn.Module):
         - CLS and MASK tokens: Normal distribution (std=0.02)
         - Position embeddings: Pre-computed sinusoidal (fixed buffers)
         - Linear layers and the patch projection (as a flattened linear layer): Xavier uniform, zero bias
+        - Deformable attention in the encoder keeps its own initialization (zero offset weights, directional
+          offset bias), which the Xavier loop would overwrite
         - Norm layers: weight=1, bias=0 (the defaults)
 
         Proper initialization is critical for transformer training stability.
@@ -143,6 +145,10 @@ class MAE(nn.Module):
                 nn.init.xavier_uniform_(m.weight)
                 if m.bias is not None:
                     nn.init.zeros_(m.bias)
+
+        for block in self.encoder.blocks:
+            if hasattr(block, "attn") and hasattr(block.attn, "sampling_offsets"):
+                block.attn._reset_parameters()
 
         proj = self.encoder.patch_embed.proj
         nn.init.xavier_uniform_(proj.weight.view(proj.weight.shape[0], -1))
@@ -458,4 +464,13 @@ class MAE(nn.Module):
         state_dict = torch.load(path_ckpt, map_location=device, weights_only=True)
         if "model" in state_dict and isinstance(state_dict["model"], dict):
             state_dict = state_dict["model"]
-        self.load_state_dict(state_dict)
+        try:
+            self.load_state_dict(state_dict)
+        except RuntimeError as error:
+            saved_deformable = any(".attn.sampling_offsets." in key for key in state_dict)
+            if saved_deformable != (self.cfg.encoder_attention == "deformable"):
+                raise ValueError(
+                    f"{path_ckpt} was trained with {'deformable' if saved_deformable else 'standard'} encoder attention, "
+                    f"this model has {self.cfg.encoder_attention!r}: the weights are not interchangeable"
+                ) from error
+            raise

@@ -25,8 +25,8 @@ import torch
 import torch.nn.functional as F
 
 from components.utils.logger import logger
+from components.vit.deformable_vit_encoder import make_vit_encoder
 from components.vit.vit_config import ViTConfig, ViTVariant
-from components.vit.vit_encoder import VitEncoder
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -186,10 +186,12 @@ def _extract_backbone(ckpt: dict, sections: tuple[str, ...], prefixes: tuple[str
 _HEADS_BY_DIM = {v.embed_dim: v.num_heads for v in ViTVariant}
 
 
-def _config_from_encoder_state(state: dict, variant: str) -> tuple[ViTConfig, str]:
+def _config_from_encoder_state(state: dict, variant: str, deformable_impl: str = "kernels") -> tuple[ViTConfig, str]:
     """Rebuild the ViTConfig of an encoder from the shapes of its weights.
 
-    Returns the config and the name of the matching ViTVariant ("custom" if none matches).
+    Returns the config and the name of the matching ViTVariant ("custom" if none matches). Encoders with deformable
+    attention (``blocks.*.attn.sampling_offsets``) are recognized; ``deformable_impl`` is the sampling
+    implementation to run them with, it is not stored in a checkpoint.
     """
     proj = state["patch_embed.proj.weight"]  # (embed_dim, in_chans, patch, patch)
     embed_dim, in_chans, patch_size = proj.shape[0], proj.shape[1], proj.shape[2]
@@ -214,6 +216,15 @@ def _config_from_encoder_state(state: dict, variant: str) -> tuple[ViTConfig, st
             f"(embed_dim={embed_dim}, depth={depth}); using the checkpoint's architecture"
         )
 
+    deformable = "blocks.0.attn.sampling_offsets.weight" in state
+    extra = {}
+    if deformable:
+        offsets = state["blocks.0.attn.sampling_offsets.weight"].shape[0]  # heads * points * 2
+        extra = dict(
+            attention="deformable", deformable_points=offsets // (2 * num_heads), deformable_impl=deformable_impl
+        )
+    qkv_bias = ("blocks.0.cls_q.bias" if deformable else "blocks.0.qkv.bias") in state
+
     config = ViTConfig.from_variant(
         ViTVariant[inferred] if inferred != "custom" else ViTVariant.S,
         embed_dim=embed_dim,
@@ -224,9 +235,10 @@ def _config_from_encoder_state(state: dict, variant: str) -> tuple[ViTConfig, st
         base_res=grid * patch_size,
         in_chans=in_chans,
         add_cls_token=has_cls,
-        qkv_bias="blocks.0.qkv.bias" in state,
+        qkv_bias=qkv_bias,
         norm_layer="LayerNorm" if "norm.bias" in state else "RMSNorm",
         drop_path_rate=0.0,
+        **extra,
     )
     return config, inferred
 
@@ -253,6 +265,7 @@ class _VitTeacher(TeacherModel):
         input_norm: str = "imagenet",
         use_amp: bool = True,
         random_init: bool = False,
+        deformable_impl: str = "kernels",
     ):
         """
         Args:
@@ -270,14 +283,16 @@ class _VitTeacher(TeacherModel):
                 freshly (randomly) initialized and frozen. Distilling from this teacher measures how much of a
                 distillation gain comes from the *architecture / extra supervision signal* and not from the
                 SSL knowledge. Compare against the real teacher with identical settings.
+            deformable_impl: Only for a teacher with deformable attention: "kernels" (CUDA only, raises elsewhere) or
+                "torch". The attention type itself is read from the checkpoint.
         """
         if input_norm not in ("imagenet", "none", "denormalize"):
             raise ValueError("input_norm must be 'imagenet', 'none' or 'denormalize'")
         path = _resolve_checkpoint(checkpoint_path, self.DEFAULT_DIR, self.PATTERNS)
         state = _extract_backbone(_load_state(path), self.SECTIONS, self.PREFIXES, path)
-        config, inferred = _config_from_encoder_state(state, variant)
+        config, inferred = _config_from_encoder_state(state, variant, deformable_impl)
 
-        self.encoder = VitEncoder(config=config)
+        self.encoder = make_vit_encoder(config)
         self.random_init = bool(random_init)
         if self.random_init:
             logger.warning(
@@ -340,7 +355,12 @@ class _VitTeacher(TeacherModel):
         patches = (self._input_size // cfg.patch_size) ** 2
         tokens = patches + (1 if cfg.add_cls_token else 0)
         dim = cfg.embed_dim
-        per_layer = (4 + 2 * cfg.mlp_ratio) * tokens * dim**2 + 2 * tokens**2 * dim
+        if cfg.attention == "deformable":  # value / output projection, offsets + weights, bilinear sampling
+            attention = 2 * tokens * dim**2 + tokens * dim * cfg.num_heads * cfg.deformable_points * 3
+            attention += 4 * tokens * dim * cfg.deformable_points + 2 * tokens * dim
+            per_layer = 2 * cfg.mlp_ratio * tokens * dim**2 + attention
+        else:
+            per_layer = (4 + 2 * cfg.mlp_ratio) * tokens * dim**2 + 2 * tokens**2 * dim
         patch_embed = patches * dim * cfg.in_chans * cfg.patch_size**2
         return 2 * (cfg.depth * per_layer + patch_embed) / 1e9
 

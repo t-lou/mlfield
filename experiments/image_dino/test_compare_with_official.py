@@ -7,7 +7,7 @@ import pytest
 import torch
 from components.vit.dino_defs import DINOConfig
 from components.vit.dino_model import DINOModel, ViTBackbone
-from experiments.image_dino.compare_official import (
+from experiments.image_dino.compare_with_official import (
     aligned_patches,
     class_split,
     compare_features,
@@ -150,7 +150,7 @@ def test_cli_loads_checkpoint_and_compares_patches_and_cls(tmp_path, monkeypatch
     monkeypatch.setattr(
         "sys.argv",
         [
-            "compare_official",
+            "compare_with_official",
             "--path-config",
             str(config_path),
             "--checkpoint",

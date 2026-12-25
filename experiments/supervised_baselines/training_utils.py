@@ -24,4 +24,6 @@ def latest_epoch_checkpoint(save_dir: str | Path) -> tuple[int, Path] | None:
 def refuse_to_overwrite(save_dir: str | Path) -> None:
     """Fresh runs must not silently continue in (or overwrite) a directory that already holds epoch checkpoints."""
     if latest_epoch_checkpoint(save_dir) is not None:
-        raise FileExistsError(f"{save_dir} already contains epoch checkpoints: pass --resume or use another --save-dir")
+        raise FileExistsError(
+            f"{save_dir} already contains epoch checkpoints: pass --resume or use another --output-dir"
+        )

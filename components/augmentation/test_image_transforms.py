@@ -1,4 +1,5 @@
 import pickle
+import random
 
 import numpy as np
 import pytest
@@ -64,19 +65,27 @@ def test_dino_multicrop_pickling_and_legacy_import(dino_augmentations):
 def test_experiment_pipelines_use_shared_recipes(tmp_path):
     from experiments.image_jepa.i_jepa import _build_transform
     from experiments.image_mae.mae import _make_image_transform
-    from experiments.unlabeled_distillation.distill import _build_loader
+    from experiments.unlabeled_distillation.config import DistillationConfig
+    from experiments.unlabeled_distillation.data import build_datasets
+    from experiments.unlabeled_distillation.distill import build_distillation_datasets
     from experiments.unlabeled_distillation.distill_yolo import YOLODistillationConfig
-    from experiments.unlabeled_distillation.distill_yolo import _build_loader as build_yolo_loader
 
     image = Image.fromarray(np.random.default_rng(4).integers(0, 256, (39, 61, 3), dtype=np.uint8))
     image.save(tmp_path / "image.png")
     torch.testing.assert_close(_build_transform(24)(image), _make_image_transform(24, "classification")(image))
 
-    loader, _ = _build_loader([str(tmp_path)], 24, 1, 0, False)
-    config = YOLODistillationConfig(data_dirs=[str(tmp_path)], image_size=24, batch_size=1, num_workers=0)
-    yolo_loader, _ = build_yolo_loader(config, False)
+    vit_config = DistillationConfig(
+        data_dirs=[str(tmp_path)], image_size=24, batch_size=1, num_workers=0, val_images=0, patch_weight=0.0
+    )
+    yolo_config = YOLODistillationConfig(
+        data_dirs=[str(tmp_path)], image_size=24, batch_size=1, num_workers=0, val_images=0
+    )
+    vit_set, _ = build_distillation_datasets(vit_config)
+    yolo_set, _ = build_datasets(yolo_config)
     torch.manual_seed(10)
-    first = loader.dataset[0]
+    random.seed(10)
+    first = vit_set[0]
     torch.manual_seed(10)
-    second = yolo_loader.dataset[0]
+    random.seed(10)
+    second = yolo_set[0]
     torch.testing.assert_close(first, second)

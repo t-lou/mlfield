@@ -81,12 +81,12 @@ imports resolve there; import failures are intentionally left visible rather tha
 
 ```bash
 python -m experiments.image_dino.dino --path-config experiments/image_dino/dino_config.yaml
-python -m experiments.supervised_baselines.classifier.classifier --data-root data/cifar10 --arch deit_tiny
 python -m experiments.ssl.sonata --path-config experiments/ssl/sonata_config.yml
 ```
 
-Some older scripts (`semi_detr`, `mixed_pl`, `efficient_teacher`) are started as files, for example
-`python experiments/semi_detr/train.py ...`; each experiment README shows the exact command. Configurations are YAML
+Some scripts (`semi_detr`, `mixed_pl`, `efficient_teacher`, `supervised_baselines/*`) are started as files, for example
+`python experiments/semi_detr/train.py ...`; each experiment README shows the exact command; the classifier, for example, is
+`python experiments/supervised_baselines/classifier/classifier.py --data-root data/cifar10 --arch deit_tiny`. Configurations are YAML
 files loaded into dataclasses; a missing file is written with the defaults on first use.
 
 ### Tests

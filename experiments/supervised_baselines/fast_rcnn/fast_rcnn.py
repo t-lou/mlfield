@@ -6,20 +6,28 @@ teacher.
 Validation reports the same COCO-style AP / AP50 as ``yolo.py`` (``average_precision``; not official COCO crowd/area
 evaluation), so the numbers compare across the detectors of this folder.
 
-    python -m experiments.supervised_baselines.fast_rcnn.fast_rcnn --data-root data/coco2017 --save-dir frcnn_runs/a
+    python experiments/supervised_baselines/fast_rcnn/fast_rcnn.py --data-root data/coco2017 --output-dir runs/a
+    python experiments/supervised_baselines/fast_rcnn/fast_rcnn.py --path-config my_run.yaml
 """
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # project root -> `components`
 
 import argparse
 import time
 from dataclasses import asdict
-from pathlib import Path
 
 import torch
 from components.augmentation.cnn_augmentations import gpu_color_jitter
 from components.augmentation.detr import DETRTrainingAugmentation
+from components.cnn.baseline_train_config import FastRCNNTrainConfig
 from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset, Mode
 from components.utils.checkpoint_io import load_checkpoint, save_checkpoint
-from components.utils.config import parse_args_with_yaml
+from components.utils.config import parse_config_args
 from components.utils.device import get_device, resolve_num_workers
 from components.utils.logger import logger
 from components.utils.run import setup_run
@@ -207,37 +215,8 @@ def train(  # noqa: C901
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Faster R-CNN (ResNet-FPN) supervised baseline on COCO")
-    parser.add_argument("--data-root", type=str, default="./data/kaggle/coco/coco2017")
-    parser.add_argument("--save-dir", type=str, default="fast_rcnn_checkpoints")
-    parser.add_argument("--backbone", type=str, default="resnet50", choices=RESNET_BACKBONES)
-    parser.add_argument("--pretrained-backbone", action="store_true", help="ImageNet weights for the backbone")
-    parser.add_argument(
-        "--backbone-checkpoint",
-        type=str,
-        default="",
-        help="classifier.py checkpoint of the same ResNet as the backbone start (instead of --pretrained-backbone)",
-    )
-    parser.add_argument("--trainable-layers", type=int, default=5, help="ResNet stages to train (5 = all)")
-    parser.add_argument("--num-classes", type=int, default=80)
-    parser.add_argument("--image-size", type=int, default=640)
-    parser.add_argument("--epochs", type=int, default=12)
-    parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--learning-rate", type=float, default=0.01, help="Peak learning rate (SGD)")
-    parser.add_argument("--weight-decay", type=float, default=1e-4)
-    parser.add_argument("--warmup-iters", type=int, default=500)
-    parser.add_argument("--grad-clip", type=float, default=10.0, help="Max gradient norm (0 = no clipping)")
-    parser.add_argument("--disable-amp", action="store_true", help="Disable mixed precision on CUDA")
-    parser.add_argument("--amp-dtype", type=str, default="bfloat16", choices=["bfloat16", "float16"])
-    parser.add_argument("--augment", action="store_true", help="Shared detection augmentation (as yolo / detr)")
-    parser.add_argument("--max-steps", type=int, default=-1, help="Steps (and val batches) per epoch, -1 = all")
-    parser.add_argument("--eval-ap-interval", type=int, default=1, help="AP every N epochs (0 = never)")
-    parser.add_argument("--num-workers", type=int, default=None)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--resume", action="store_true", help="Continue from the newest epoch checkpoint in --save-dir")
-
-    args = parse_args_with_yaml(parser)
-    setup_run("fast_rcnn", args.save_dir, args=args)
+    args = parse_args()
+    setup_run("fast_rcnn", args.output_dir, args)
     cfg = FastRCNNConfig(
         num_classes=args.num_classes,
         backbone=args.backbone,
@@ -248,7 +227,7 @@ def main():
     )
     train(
         data_root=args.data_root,
-        save_dir=args.save_dir,
+        save_dir=args.output_dir,
         cfg=cfg,
         epochs=args.epochs,
         batch_size=args.batch_size,
@@ -256,7 +235,7 @@ def main():
         weight_decay=args.weight_decay,
         warmup_iters=args.warmup_iters,
         grad_clip=args.grad_clip,
-        use_amp=not args.disable_amp,
+        use_amp=args.amp,
         amp_dtype=args.amp_dtype,
         augment=args.augment,
         max_steps=args.max_steps,
@@ -265,6 +244,31 @@ def main():
         seed=args.seed,
         resume=args.resume,
     )
+
+
+def parse_args() -> FastRCNNTrainConfig:
+    parser = argparse.ArgumentParser(description="Faster R-CNN (ResNet-FPN) supervised baseline on COCO")
+    help_text = {
+        "backbone": f"ResNet backbone, one of {', '.join(RESNET_BACKBONES)}",
+        "backbone_checkpoint": "classifier.py checkpoint of the same ResNet as the backbone start (instead of "
+        "--pretrained-backbone)",
+        "trainable_layers": "ResNet stages to train (5 = all)",
+        "learning_rate": "Peak learning rate (SGD)",
+        "amp": "Mixed precision on CUDA (--no-amp disables)",
+        "max_steps": "Steps (and val batches) per epoch, -1 = all",
+        "eval_ap_interval": "AP every N epochs (0 = never)",
+        "resume": "Continue from the newest epoch checkpoint in --output-dir",
+    }
+    cfg = parse_config_args(
+        parser,
+        FastRCNNTrainConfig,
+        "experiments/supervised_baselines/fast_rcnn/default_fast_rcnn.yaml",
+        help_text=help_text,
+    )
+    cfg.__post_init__()  # flags are set after construction: validate again
+    if cfg.backbone not in RESNET_BACKBONES:
+        raise ValueError(f"backbone must be one of {RESNET_BACKBONES}, got {cfg.backbone!r}")
+    return cfg
 
 
 if __name__ == "__main__":

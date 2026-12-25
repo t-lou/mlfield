@@ -1,9 +1,11 @@
 # supervised_baselines
 
 Supervised detectors and an image classifier for testing augmentations, distillation and teacher-student methods.
-Run from the repository root (see the top-level README). `yolo`, `fast_rcnn` and `classifier` run as modules, e.g.
-`python -m experiments.supervised_baselines.yolo.yolo --help`; `detr`, `detr_v2` and `yolo_multitask` run as files with a
-config dataclass and YAML file, like `semi_detr`, e.g. `python experiments/supervised_baselines/detr/detr.py --help`.
+Run from the repository root (see the top-level README). All trainers (`yolo`, `fast_rcnn`, `classifier`, `detr`, `detr_v2`, `yolo_multitask`) run as files with a config dataclass
+and YAML file, like `semi_detr`, e.g. `python experiments/supervised_baselines/yolo/yolo.py --help`. Every field is a flag
+(`--output-dir`; booleans also `--no-amp`) and a key of the file given by `--path-config` (flags win; a missing file is
+written with the defaults). The configs live in `components/cnn/baseline_train_config.py`. Renamed flags:
+`--save-dir` -> `--output-dir`, `--disable-amp` -> `--no-amp`, `--no-eval-ap` / `--no-eval-teacher` unchanged.
 
 | Folder | Model | Entry points |
 | --- | --- | --- |
@@ -19,7 +21,7 @@ config dataclass and YAML file, like `semi_detr`, e.g. `python experiments/super
 * `fast_rcnn` is Faster R-CNN: a Fast R-CNN box head on proposals of a learned RPN. Fast R-CNN proper needs
   externally computed proposals (Selective Search), which this repository does not have.
 * `fast_rcnn` and `classifier` save `epoch_<n>.pth` with the model config, so `load_fast_rcnn` / `load_classifier` can
-  rebuild them as teachers without extra arguments. Fresh runs refuse a `--save-dir` with epoch checkpoints; use
+  rebuild them as teachers without extra arguments. Fresh runs refuse an `--output-dir` with epoch checkpoints; use
   `--resume` to continue.
 * `classifier` reads `train/` plus `val/` or `test/` class-folder splits; nested roots are supported, including
   `data/cifar10` and `data/cifar-100-dataset-original`. The split search is a bounded folder-only walk (it never
@@ -52,11 +54,11 @@ config dataclass and YAML file, like `semi_detr`, e.g. `python experiments/super
 ## Quick use
 
 `fast_rcnn` is the RPN-based successor of Fast R-CNN (Fast R-CNN proper needs external proposals). Both new trainers
-save `epoch_<n>.pth`, refuse to continue in a used `--save-dir` unless `--resume` is given, and reload as teachers:
+save `epoch_<n>.pth`, refuse to continue in a used `--output-dir` unless `--resume` is given, and reload as teachers:
 
 ```bash
-python -m experiments.supervised_baselines.fast_rcnn.fast_rcnn --data-root data/kaggle/coco/coco2017 --augment
-python -m experiments.supervised_baselines.classifier.classifier --data-root data/imagenet --arch resnet50
+python experiments/supervised_baselines/fast_rcnn/fast_rcnn.py --data-root data/kaggle/coco/coco2017 --augment
+python experiments/supervised_baselines/classifier/classifier.py --data-root data/imagenet --arch resnet50
 ```
 
 ```python
@@ -65,7 +67,7 @@ from experiments.supervised_baselines.classifier.classifier_model import load_cl
 
 detector, _ = load_fast_rcnn("frcnn_runs/a/epoch_12.pth", "cuda")
 pseudo_labels = predict(detector, images_in_0_1, score_threshold=0.7)  # [(boxes XYXY, scores, 0-based labels)]
-classifier, _ = load_classifier("classifier_checkpoints/epoch_100.pth", "cuda")  # EMA weights if the run kept them
+classifier, _ = load_classifier("runs/classifier/epoch_100.pth", "cuda")  # EMA weights if the run kept them
 logits = classifier(preprocess(images_uint8))
 ```
 

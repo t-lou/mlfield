@@ -22,7 +22,17 @@ Why Teacher Models Help:
 1. Learned from massive unlabeled data (ImageNet) → generic visual knowledge
 2. Features act as regularization signal, smoothing YOLO's loss landscape
 3. Student (YOLO) doesn't need to learn everything from scratch on COCO
+
+    python experiments/supervised_baselines/yolo/yolo.py --data-root data/coco2017 --output-dir runs/yolo
+    python experiments/supervised_baselines/yolo/yolo.py --path-config my_run.yaml --teacher dino-v2
 """
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # project root -> `components`
 
 import argparse
 import json
@@ -31,7 +41,6 @@ import os
 import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from pathlib import Path
 
 import numpy as np
 import torch
@@ -39,6 +48,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from components.augmentation.cnn_augmentations import gpu_color_jitter, xywh_to_xyxy
 from components.augmentation.yolo import YOLOTrainingAugmentation
+from components.cnn.baseline_train_config import YoloTrainConfig
 from components.cnn.yolo import (
     BottleNeck,  # noqa: F401
     C2fBlock,  # noqa: F401
@@ -56,7 +66,7 @@ from components.cnn.yolo import (
 )
 from components.dataset.coco_like_detection_dataset import IMAGENET_MEAN, IMAGENET_STD, COCOLikeDetectionDataset
 from components.efficient_teacher.losses import ciou_loss
-from components.utils.config import parse_args_with_yaml
+from components.utils.config import parse_config_args
 from components.utils.device import get_device, resolve_num_workers
 from components.utils.logger import logger
 from components.utils.run import setup_run
@@ -844,7 +854,7 @@ def train(  # noqa: C901
     start_epoch: int = 0,
     batch_size: int = 32,
     learning_rate: float = 1e-2,
-    save_dir: str = "yolo_checkpoints",
+    save_dir: str = "runs/yolo",
     distill_weight: float = 0.1,
     max_steps: int = -1,
     num_workers: int | None = None,
@@ -1266,177 +1276,67 @@ def train(  # noqa: C901
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Flexible YOLO with Optional Knowledge Distillation")
-    parser.add_argument(
-        "--data-root", type=str, default="./data/kaggle/coco/coco2017", help="Root directory for COCO dataset"
-    )
-    parser.add_argument(
-        "--variant",
-        type=str,
-        default="s",
-        choices=["s", "m", "l", "xl"],
-        help="YOLO variant to train: s (small), m (medium), l (large), xl (extra large)",
-    )
-    parser.add_argument(
-        "--teacher",
-        type=str,
-        default="none",
-        choices=["none", "mae", "dino", "dino-v1", "dino-v2", "ijepa"],
-        help="Teacher: dino = in-house checkpoint; dino-v1/dino-v2 = official pretrained Hub backbone",
-    )
-    parser.add_argument(
-        "--teacher-checkpoint",
-        type=str,
-        default=None,
-        help="In-house checkpoint (auto-detected if omitted), or official raw backbone weights (download if omitted)",
-    )
-    parser.add_argument(
-        "--teacher-variant",
-        type=str,
-        default="auto",
-        help="In-house: auto infers architecture. Official: small (default), base; v2 also large, giant",
-    )
-    parser.add_argument(
-        "--teacher-input-size",
-        type=int,
-        default=None,
-        help="Resolution the teacher sees (default: the resolution it was trained at)",
-    )
-    parser.add_argument(
-        "--teacher-input-norm",
-        type=str,
-        default=None,
-        choices=["imagenet", "none", "denormalize"],
-        help="Teacher input transform: imagenet = normalize; none = unchanged; denormalize = undo ImageNet norm. "
-        "Default: denormalize for in-house DINO; none for MAE, I-JEPA and official DINO.",
-    )
-    parser.add_argument("--epochs", type=int, default=100, help="Number of training epochs")
-    parser.add_argument("--start-epoch", type=int, default=0, help="Starting epoch for training (useful for resuming)")
-    parser.add_argument("--batch-size", type=int, default=32, help="Batch size (adjust for GPU memory)")
-    parser.add_argument("--learning-rate", type=float, default=1e-2, help="Peak learning rate (SGD)")
-    parser.add_argument(
-        "--save-dir", type=str, default="yolo_checkpoints", help="Directory to save checkpoints and logs"
-    )
-    parser.add_argument(
-        "--report-path",
-        type=str,
-        default=None,
-        help="JSON training report path (default: <save-dir>/training_report.json)",
-    )
-    parser.add_argument(
-        "--distill-weight", type=float, default=0.1, help="Weight for knowledge distillation loss (start value)"
-    )
-    parser.add_argument("--distill-loss", choices=["mse", "cosine", "cosine_mse"], default="cosine_mse")
-    parser.add_argument(
-        "--distill-schedule",
-        choices=["constant", "linear", "cosine"],
-        default="cosine",
-        help="Decay of the distillation weight over the run",
-    )
-    parser.add_argument(
-        "--distill-final-fraction",
-        type=float,
-        default=0.0,
-        help="Distillation weight at the end as a fraction of --distill-weight",
-    )
-    parser.add_argument(
-        "--distill-fg-floor", type=float, default=1.0, help="Weight of background cells (1.0 = no foreground weighting)"
-    )
-    parser.add_argument(
-        "--no-eval-teacher",
-        action="store_true",
-        help="Skip the teacher in validation (faster, the validation distillation loss is not logged)",
-    )
-    parser.add_argument(
-        "--teacher-random-init",
-        action="store_true",
-        help="Control: teacher with the checkpoint's architecture but random weights",
-    )
-    parser.add_argument(
-        "--max-steps",
-        type=int,
-        default=-1,
-        help="Maximum number of training steps per epoch (default: -1 for no limit)",
-    )
-    parser.add_argument(
-        "--loss",
-        type=str,
-        default="v2",
-        choices=["v2", "legacy"],
-        help="Detection loss: v2 (anchor free, CIoU, AP evaluation) or legacy (loss up to version 1)",
-    )
-    parser.add_argument("--disable-amp", action="store_true", help="Disable mixed precision on CUDA")
-    parser.add_argument(
-        "--amp-dtype", type=str, default="bfloat16", choices=["bfloat16", "float16"], help="Autocast dtype on CUDA"
-    )
-    parser.add_argument(
-        "--ema-decay", type=float, default=0.9999, help="Decay of the weight EMA used for validation (0 = off)"
-    )
-    parser.add_argument("--grad-clip", type=float, default=10.0, help="Max gradient norm (0 = no clipping)")
-    parser.add_argument(
-        "--distill-batch-fraction",
-        type=str,
-        default="auto",
-        help="Fraction of each batch the teacher sees: 'auto' (teacher at most +50%% step time) or a number in (0, 1]",
-    )
-    parser.add_argument("--no-eval-ap", action="store_true", help="Skip the AP computation after each epoch")
-    parser.add_argument(
-        "--eval-ap-interval", type=int, default=1, help="Compute AP every N epochs (and after the last epoch)"
-    )
-    parser.add_argument(
-        "--augment",
-        action="store_true",
-        help="Apply random crop, affine, horizontal flip, color jitter and noise to training images",
-    )
-    parser.add_argument(
-        "--nms-on-cpu",
-        action="store_true",
-        help="Run validation NMS on CPU (useful when the torchvision CUDA kernel does not support the GPU)",
-    )
-    parser.add_argument(
-        "--num-workers",
-        type=int,
-        default=None,
-        help="Number of DataLoader workers. Default: one per CPU usable by this container/cgroup, minus one (max 16).",
-    )
-
-    args = parse_args_with_yaml(parser)
-    setup_run("yolo", args.save_dir, args=args)
-
+    cfg = parse_args()
+    setup_run("yolo", cfg.output_dir, cfg)
     train(
-        data_root=args.data_root,
-        variant=args.variant,
-        teacher_model_name=args.teacher,
-        teacher_checkpoint_path=args.teacher_checkpoint,
-        teacher_variant=args.teacher_variant,
-        epochs=args.epochs,
-        start_epoch=args.start_epoch,
-        batch_size=args.batch_size,
-        learning_rate=args.learning_rate,
-        save_dir=args.save_dir,
-        distill_weight=args.distill_weight,
-        max_steps=args.max_steps,
-        num_workers=args.num_workers,
-        teacher_input_size=args.teacher_input_size,
-        teacher_input_norm=args.teacher_input_norm,
-        loss_type=args.loss,
-        use_amp=not args.disable_amp,
-        amp_dtype=args.amp_dtype,
-        ema_decay=args.ema_decay,
-        grad_clip=args.grad_clip,
-        eval_ap=not args.no_eval_ap,
-        eval_ap_interval=args.eval_ap_interval,
-        nms_on_cpu=args.nms_on_cpu,
-        augment=args.augment,
-        distill_batch_fraction=args.distill_batch_fraction,
-        distill_loss_type=args.distill_loss,
-        distill_schedule=args.distill_schedule,
-        distill_final_fraction=args.distill_final_fraction,
-        distill_fg_floor=args.distill_fg_floor,
-        teacher_random_init=args.teacher_random_init,
-        eval_with_teacher=not args.no_eval_teacher,
-        report_path=args.report_path,
+        data_root=cfg.data_root,
+        variant=cfg.variant,
+        teacher_model_name=cfg.teacher,
+        teacher_checkpoint_path=cfg.teacher_checkpoint,
+        teacher_variant=cfg.teacher_variant,
+        epochs=cfg.epochs,
+        start_epoch=cfg.start_epoch,
+        batch_size=cfg.batch_size,
+        learning_rate=cfg.learning_rate,
+        save_dir=cfg.output_dir,
+        distill_weight=cfg.distill_weight,
+        max_steps=cfg.max_steps,
+        num_workers=cfg.num_workers,
+        teacher_input_size=cfg.teacher_input_size,
+        teacher_input_norm=cfg.teacher_input_norm,
+        loss_type=cfg.loss,
+        use_amp=cfg.amp,
+        amp_dtype=cfg.amp_dtype,
+        ema_decay=cfg.ema_decay,
+        grad_clip=cfg.grad_clip,
+        eval_ap=cfg.eval_ap,
+        eval_ap_interval=cfg.eval_ap_interval,
+        nms_on_cpu=cfg.nms_on_cpu,
+        augment=cfg.augment,
+        distill_batch_fraction=cfg.distill_batch_fraction,
+        distill_loss_type=cfg.distill_loss,
+        distill_schedule=cfg.distill_schedule,
+        distill_final_fraction=cfg.distill_final_fraction,
+        distill_fg_floor=cfg.distill_fg_floor,
+        teacher_random_init=cfg.teacher_random_init,
+        eval_with_teacher=cfg.eval_teacher,
+        report_path=cfg.report_path,
     )
+
+
+def parse_args() -> YoloTrainConfig:
+    parser = argparse.ArgumentParser(description="YOLO with optional knowledge distillation (COCO)")
+    help_text = {
+        "teacher": "dino = in-house checkpoint; dino-v1 / dino-v2 = official pretrained Hub backbone",
+        "teacher_checkpoint": "In-house checkpoint (auto-detected if omitted), or official raw backbone weights (download)",
+        "teacher_variant": "In-house: auto infers the architecture. Official: small (default), base; v2 also large, giant",
+        "teacher_input_size": "Resolution the teacher sees (default: the resolution it was trained at)",
+        "teacher_input_norm": "imagenet = normalize; none = unchanged; denormalize = undo the ImageNet norm. "
+        "Default: denormalize for in-house DINO; none for MAE, I-JEPA and official DINO",
+        "start_epoch": "Epoch to resume from (the last finished epoch in --output-dir)",
+        "learning_rate": "Peak learning rate (SGD)",
+        "amp": "Mixed precision on CUDA (--no-amp disables)",
+        "eval_ap": "Compute AP after the epochs (--no-eval-ap skips it)",
+        "eval_teacher": "Compute the teacher during validation (--no-eval-teacher skips it: faster, no validation "
+        "distillation loss)",
+        "distill_batch_fraction": "Fraction of each batch the teacher sees: 'auto' or a number in (0, 1]",
+        "num_workers": "DataLoader workers (default: one per usable CPU minus one, max 16)",
+    }
+    cfg = parse_config_args(
+        parser, YoloTrainConfig, "experiments/supervised_baselines/yolo/default_yolo.yaml", help_text=help_text
+    )
+    cfg.__post_init__()  # flags are set after construction: validate again
+    return cfg
 
 
 if __name__ == "__main__":
