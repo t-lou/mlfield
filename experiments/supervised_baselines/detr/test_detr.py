@@ -557,7 +557,7 @@ def test_frozen_dino_script_saves_and_resumes_detector_without_refactoring(tmp_p
     loader = _DetectionLoader([(images, targets, [0])])
     common = [
         "detr_dino",
-        "--save-dir",
+        "--output-dir",
         str(tmp_path),
         "--image-size",
         "32",
@@ -565,9 +565,13 @@ def test_frozen_dino_script_saves_and_resumes_detector_without_refactoring(tmp_p
         "dino-v2",
         "--backbone-input-size",
         "28",
-        "--disable-amp",
+        "--no-amp",
         "--augment",
     ]
+
+    def config_file(name):  # a fresh YAML per start, so that no run inherits the values of an earlier one
+        return ["--path-config", str(tmp_path / f"{name}.yaml")]
+
     with (
         patch("experiments.supervised_baselines.detr.detr_dino.get_device", return_value=torch.device("cpu")),
         patch(
@@ -583,7 +587,7 @@ def test_frozen_dino_script_saves_and_resumes_detector_without_refactoring(tmp_p
         ),
     ):
         recipe_args = ["--recipe", recipe] if recipe else []
-        monkeypatch.setattr("sys.argv", common + ["--epochs", "2", *recipe_args])
+        monkeypatch.setattr("sys.argv", common + config_file("a") + ["--epochs", "2", *recipe_args])
         frozen_dino_main()
         assert create_loaders.call_args.kwargs["augment"] is True
         saved = torch.load(tmp_path / "epoch_001.pth", weights_only=True)
@@ -597,9 +601,11 @@ def test_frozen_dino_script_saves_and_resumes_detector_without_refactoring(tmp_p
         if recipe == "legacy":
             del saved["training_recipe"]
             torch.save(saved, tmp_path / "epoch_001.pth")
-        monkeypatch.setattr("sys.argv", common + ["--epochs", "1", "--start-epoch", "1"])
+        monkeypatch.setattr("sys.argv", common + config_file("b") + ["--epochs", "1", "--start-epoch", "1"])
         frozen_dino_main()
-        monkeypatch.setattr("sys.argv", common + ["--epochs", "1", "--start-epoch", "1", "--backbone", "dino-v1"])
+        monkeypatch.setattr(
+            "sys.argv", common + config_file("c") + ["--epochs", "1", "--start-epoch", "1", "--backbone", "dino-v1"]
+        )
         with pytest.raises(ValueError, match="same frozen DINO source"):
             frozen_dino_main()
     resumed = torch.load(tmp_path / "epoch_002.pth", weights_only=True)
@@ -816,3 +822,47 @@ def test_deformable_training_saves_config_resumes_and_reloads(tmp_path, box_refi
     assert detector.model.arch.deformable_levels == 2 and detector.model.arch.deformable_points == 3
     assert detector.model.arch.box_refine is box_refine
     assert detector(torch.randn(1, 3, 32, 32)).pred_boxes.shape == (1, 50, 4)
+
+
+def test_trainer_flags_and_yaml_configure_the_runs(tmp_path):
+    import argparse
+
+    from components.utils.config import parse_config_args
+    from components.vit.detr_train_config import DetrTrainConfig, DetrV2TrainConfig
+
+    path = tmp_path / "detr.yaml"
+    argv = [
+        "--path-config",
+        str(path),
+        "--output-dir",
+        "x",
+        "--no-eval-teacher",
+        "--no-aux-loss",
+        "--attention",
+        "deformable",
+    ]
+    cfg = parse_config_args(argparse.ArgumentParser(), DetrTrainConfig, path, argv=argv)
+    assert (cfg.output_dir, cfg.eval_teacher, cfg.aux_loss, cfg.attention, cfg.box_refine) == (
+        "x",
+        False,
+        False,
+        "deformable",
+        True,
+    )
+    path.write_text("epochs: 7\nlearning_rate: 1e-4\n")  # the file is the base, flags win
+    cfg = parse_config_args(
+        argparse.ArgumentParser(), DetrTrainConfig, path, argv=["--path-config", str(path), "--epochs", "2"]
+    )
+    assert (cfg.epochs, cfg.learning_rate) == (2, 1e-4)
+    with pytest.raises(ValueError, match="attention"):
+        DetrTrainConfig(attention="linear")
+
+    v2 = parse_config_args(
+        argparse.ArgumentParser(),
+        DetrV2TrainConfig,
+        tmp_path / "v2.yaml",
+        argv=["--path-config", str(tmp_path / "v2.yaml"), "--tasks", "det,seg", "--no-amp"],
+    )
+    assert (v2.tasks, v2.amp, v2.scales[0]) == ("det,seg", False, 480)
+    with pytest.raises(ValueError, match="tasks"):
+        DetrV2TrainConfig(tasks="det depth")

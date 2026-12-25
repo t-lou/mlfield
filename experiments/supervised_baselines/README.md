@@ -1,8 +1,9 @@
 # supervised_baselines
 
 Supervised detectors and an image classifier for testing augmentations, distillation and teacher-student methods.
-Run everything as modules from the repository root (see the top-level README), e.g.
-`python -m experiments.supervised_baselines.yolo.yolo --help`.
+Run from the repository root (see the top-level README). `yolo`, `fast_rcnn` and `classifier` run as modules, e.g.
+`python -m experiments.supervised_baselines.yolo.yolo --help`; `detr`, `detr_v2` and `yolo_multitask` run as files with a
+config dataclass and YAML file, like `semi_detr`, e.g. `python experiments/supervised_baselines/detr/detr.py --help`.
 
 | Folder | Model | Entry points |
 | --- | --- | --- |

@@ -1,7 +1,15 @@
 # DETR
 
 DETR and frozen-DINO DETR (`components.vit.detr`) with COCO evaluation, inference and a speed benchmark.
-Part of [`supervised_baselines`](../README.md); run everything as modules from the repository root.
+Part of [`supervised_baselines`](../README.md); run the scripts from the repository root as files, like
+[`semi_detr`](../../semi_detr): `python experiments/supervised_baselines/detr/detr.py ...`.
+
+`detr` and `detr_dino` take their options from `DetrTrainConfig` / `DetrDinoTrainConfig`
+(`components/vit/detr_train_config.py`): every field is a flag, `--path-config` names a YAML file (default
+`experiments/supervised_baselines/detr/default_detr.yaml` / `default_detr_dino.yaml`, created with the defaults if
+missing) and flags override the file. The run directory (`--output-dir`) gets a log and a `config.yaml` snapshot.
+Booleans are `--augment` / `--no-augment`; the former negative flags became `--no-eval-teacher` (`eval_teacher`),
+`--no-box-refine`, `--no-aux-loss` and, for `detr_dino`, `--no-amp` (was `--disable-amp`).
 
 | Entry point | Purpose |
 | --- | --- |
@@ -39,7 +47,7 @@ is rejected rather than loading SGD state into AdamW. To use the corrected
 recipe after a legacy run, start fresh in a separate directory:
 
 ```bash
-python -m experiments.supervised_baselines.detr.detr --recipe improved --save-dir detr_corrected
+python experiments/supervised_baselines/detr/detr.py --recipe improved --output-dir detr_corrected
 ```
 
 Fresh runs refuse to overwrite a directory containing epoch checkpoints.
@@ -57,8 +65,8 @@ Do not use image-only SSL crops or classification MixUp/CutMix directly on DETR
 targets; they require corresponding box handling.
 
 ```bash
-python -m experiments.supervised_baselines.detr.detr --augment --save-dir detr_augmented
-python -m experiments.supervised_baselines.detr.detr_dino --augment --save-dir detr_dino_augmented
+python experiments/supervised_baselines/detr/detr.py --augment --output-dir detr_augmented
+python experiments/supervised_baselines/detr/detr_dino.py --augment --output-dir detr_dino_augmented
 ```
 
 Checkpoints record `augmentation`; when resuming, pass `--augment` again to keep
@@ -71,9 +79,9 @@ measured in a fresh full run; a small training-set overfit test is not a forecas
 of COCO validation AP.
 
 ```bash
-python -m experiments.supervised_baselines.detr.detr_eval --checkpoint detr_checkpoints/epoch_100.pth \
+python experiments/supervised_baselines/detr/detr_eval.py --checkpoint detr_checkpoints/epoch_100.pth \
     --data-root data/kaggle/coco/coco2017 --output metrics.json
-python -m experiments.supervised_baselines.detr.detr_inference --checkpoint detr_checkpoints/epoch_100.pth \
+python experiments/supervised_baselines/detr/detr_inference.py --checkpoint detr_checkpoints/epoch_100.pth \
     -i input.jpg -o detections.png --json-output detections.json \
     --data-root data/kaggle/coco/coco2017 --conf-threshold 0.5
 ```

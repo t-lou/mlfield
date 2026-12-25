@@ -22,8 +22,8 @@ from contextlib import nullcontext
 import torch
 from components.cnn.yolo import YOLOArchConfig, YOLOVariant
 from components.cnn.yolo_multitask import MASK_STRIDE, MultiTaskYOLO, normalize_tasks
-from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset
 from components.cnn.yolo_multitask_config import YOLOMultiTaskConfig
+from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset
 from components.utils.config import config_to_dict, parse_config_args
 from components.utils.device import get_device, resolve_num_workers
 from components.utils.logger import logger

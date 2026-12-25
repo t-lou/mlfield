@@ -5,9 +5,16 @@ gradient clipping 0.1, 50 epochs with a tenfold drop after 40. Evaluation is pyc
 
 Run from the repository root:
 
-    python -m experiments.supervised_baselines.detr_v2.detr_v2 --data-root ./data/kaggle/coco/coco2017/ \
-        --save-dir runs/detr_v2
+    python experiments/supervised_baselines/detr_v2/detr_v2.py --data-root ./data/kaggle/coco/coco2017/ \
+        --output-dir runs/detr_v2
 """
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # project root -> `components`
 
 import argparse
 import contextlib
@@ -16,15 +23,15 @@ import json
 import math
 import random
 import time
-from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn.functional as F
-from components.utils.config import parse_args_with_yaml
+from components.utils.config import parse_config_args
 from components.utils.device import get_device, resolve_num_workers
 from components.utils.logger import logger
 from components.utils.run import setup_run
+from components.vit.detr_train_config import DetrV2TrainConfig
 from components.vit.detr_v2 import DetrV2, DetrV2Config, decode_detr_v2
 from experiments.supervised_baselines.detr_v2.data import PAPER_SCALES, make_loaders, normalize
 from experiments.supervised_baselines.detr_v2.losses import detr_v2_loss
@@ -417,54 +424,44 @@ def train(
     return metrics
 
 
-def build_parser():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--data-root", default="./data/kaggle/coco/coco2017/")
-    parser.add_argument("--save-dir", default="detr_v2_checkpoints")
-    parser.add_argument("--backbone", choices=["resnet18", "resnet34", "resnet50", "resnet101"], default="resnet50")
-    parser.add_argument("--backbone-weights", choices=["imagenet", "none"], default="imagenet")
-    parser.add_argument("--box-refine", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--two-stage", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--num-queries", type=int, default=300)
-    parser.add_argument("--encoder-layers", type=int, default=6)
-    parser.add_argument("--decoder-layers", type=int, default=6)
-    parser.add_argument("--num-classes", type=int, default=80)
-    parser.add_argument("--batch-size", type=int, default=2)
-    parser.add_argument("--epochs", type=int, default=50, help="Total epochs of the run")
-    parser.add_argument("--lr-drop", type=int, default=40, help="Epoch after which the rates drop tenfold")
-    parser.add_argument("--learning-rate", type=float, default=2e-4)
-    parser.add_argument("--backbone-lr", type=float)
-    parser.add_argument("--weight-decay", type=float, default=1e-4)
-    parser.add_argument("--warmup-steps", type=int, default=0)
-    parser.add_argument("--grad-clip", type=float, default=0.1)
-    parser.add_argument("--augment", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--scales", type=int, nargs="+", default=list(PAPER_SCALES), help="Short sides")
-    parser.add_argument("--max-size", type=int, default=1333, help="Long side limit")
-    parser.add_argument("--deformable-impl", choices=["kernels", "torch"], default="kernels")
-    parser.add_argument("--no-amp", dest="use_amp", action="store_false")
-    parser.add_argument("--grad-checkpoint", action="store_true", help="Recompute layers to save memory")
-    parser.add_argument("--eval-interval", type=int, default=1)
-    parser.add_argument("--num-workers", type=int)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--max-steps", type=int, default=-1, help="Limit of steps per epoch (smoke tests)")
-    parser.add_argument("--accumulate", type=int, default=1, help="Batches per optimizer step")
-    parser.add_argument("--log-interval", type=int, default=50, help="Batches between progress lines (0 = off)")
-    parser.add_argument("--group-aspect", action=argparse.BooleanOptionalAction, default=True, help="Less padding")
-    parser.add_argument("--save-interval", type=int, default=1000, help="Optimizer steps between saves (0 = off)")
-    parser.add_argument("--tasks", nargs="+", choices=["det", "seg", "pose"], default=["det"])
-    parser.add_argument("--pose-head", choices=["decoder", "query"], default="decoder", help="See the README")
-    parser.add_argument("--mask-weight", type=float, default=1.0, help="Factor on the mask losses")
-    parser.add_argument("--keypoint-weight", type=float, default=1.0, help="Factor on the keypoint losses")
-    parser.add_argument("--resume", help="last.pth / epoch_*.pth of a V2 run")
-    parser.add_argument("--eval-only", action="store_true", help="Evaluate the --resume checkpoint")
-    return parser
+def parse_args() -> DetrV2TrainConfig:
+    parser = argparse.ArgumentParser(description="Deformable DETR (V2) on COCO")
+    help_text = {
+        "epochs": "Total epochs of the run",
+        "lr_drop": "Epoch after which the rates drop tenfold",
+        "backbone_lr": "Default: a tenth of learning_rate with ImageNet weights",
+        "max_size": "Long side limit",
+        "grad_checkpoint": "Recompute layers to save memory",
+        "max_steps": "Limit of steps per epoch (smoke tests)",
+        "accumulate": "Batches per optimizer step",
+        "log_interval": "Batches between progress lines (0 = off)",
+        "group_aspect": "Group images of similar aspect ratio (less padding)",
+        "save_interval": "Optimizer steps between saves (0 = off)",
+        "tasks": 'Quoted, space or comma separated subset of det, seg, pose, e.g. "det seg pose"',
+        "pose_head": "decoder or query, see the README",
+        "mask_weight": "Factor on the mask losses",
+        "keypoint_weight": "Factor on the keypoint losses",
+        "resume": "last.pth / epoch_*.pth of a V2 run",
+        "eval_only": "Evaluate the --resume checkpoint",
+    }
+    return parse_config_args(
+        parser,
+        DetrV2TrainConfig,
+        "experiments/supervised_baselines/detr_v2/default_detr_v2.yaml",
+        help_text=help_text,
+    )
 
 
 def main():
-    args = parse_args_with_yaml(build_parser())
-    setup_run("detr_v2", args.save_dir, args=args)
-    options = vars(args)
-    options.pop("path_config", None)
+    cfg = parse_args()
+    setup_run("detr_v2", cfg.output_dir, cfg)
+    options = {
+        **vars(cfg),
+        "save_dir": cfg.output_dir,
+        "use_amp": cfg.amp,
+        "tasks": cfg.tasks.replace(",", " ").split(),
+    }
+    del options["output_dir"], options["amp"]
     train(**options)
 
 

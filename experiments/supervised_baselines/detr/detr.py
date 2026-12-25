@@ -6,13 +6,22 @@ Compare COCO AP with a separately trained legacy baseline; improvement is not
 guaranteed. The detector starts from random weights, including with distillation.
 ``--attention deformable`` swaps in Deformable DETR (components.vit.deformable_*), which trains much faster.
 Resume with the same recipe; the evaluator runs a separate validation pass.
+
+    python experiments/supervised_baselines/detr/detr.py --recipe improved --output-dir runs/detr
+    python experiments/supervised_baselines/detr/detr.py --path-config my_run.yaml
 """
 
-import argparse
+from __future__ import annotations
+
+import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # project root -> `components`
+
+import argparse
+
 import torch
-from components.utils.config import parse_args_with_yaml
+from components.utils.config import parse_config_args
 from components.utils.device import get_device
 from components.utils.logger import logger
 from components.utils.run import setup_run
@@ -31,6 +40,7 @@ from components.vit.detr import (
 from components.vit.detr import (
     _load_teacher_model as _component_load_teacher_model,
 )
+from components.vit.detr_train_config import DetrTrainConfig
 from components.vit.teacher_models import create_teacher_model
 from experiments.supervised_baselines.detr.evaluation import EvaluationDetector, build_evaluator
 
@@ -354,130 +364,61 @@ def train(  # noqa: C901
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Flexible DETR with Optional Knowledge Distillation")
-    parser.add_argument(
-        "--data-root", type=str, default="./data/kaggle/coco/coco2017", help="Root directory for COCO dataset"
-    )
-    parser.add_argument(
-        "--variant",
-        type=str,
-        default="s",
-        choices=["s", "m", "l", "xl"],
-        help="DETR variant to train: s (small), m (medium), l (large), xl (extra large)",
-    )
-    parser.add_argument(
-        "--teacher",
-        type=str,
-        default="none",
-        choices=["none", "mae", "dino", "dino-v1", "dino-v2", "ijepa"],
-        help="Teacher: dino = in-house checkpoint; dino-v1/dino-v2 = official pretrained backbone",
-    )
-    parser.add_argument(
-        "--teacher-checkpoint",
-        type=str,
-        default=None,
-        help="In-house checkpoint (auto-detected if omitted), or official raw weights (download if omitted)",
-    )
-    parser.add_argument(
-        "--teacher-variant",
-        type=str,
-        default="auto",
-        help="In-house: auto infers architecture. Official: small (default), base; v2 also large, giant",
-    )
-    parser.add_argument("--teacher-input-size", type=int, help="Override teacher training resolution")
-    parser.add_argument(
-        "--teacher-input-norm",
-        choices=("none", "imagenet", "denormalize"),
-        help="Default: undo dataset normalization for in-house DINO; leave it unchanged for other teachers",
-    )
-    parser.add_argument("--teacher-random-init", action="store_true", help="Use random teacher weights as a control")
-    parser.add_argument("--no-eval-teacher", action="store_true", help="Skip teacher computation during validation")
-    parser.add_argument("--epochs", type=int, default=100, help="Number of training epochs")
-    parser.add_argument("--start-epoch", type=int, default=0, help="Starting epoch for training (useful for resuming)")
-    parser.add_argument("--batch-size", type=int, default=32, help="Batch size (adjust for GPU memory)")
-    parser.add_argument("--image-size", type=int, default=640, help="Square input resolution, divisible by 16")
-    parser.add_argument(
-        "--augment",
-        action="store_true",
-        help="Training-only joint random crop, affine, flip, color jitter and noise (same recipe as YOLO)",
-    )
-    parser.add_argument(
-        "--gradient-checkpointing",
-        action="store_true",
-        help="Reduce activation memory by recomputing backbone/transformer layers during backward",
-    )
-    parser.add_argument("--learning-rate", type=float, help="Initial learning rate (default depends on recipe)")
-    parser.add_argument(
-        "--recipe",
-        choices=("legacy", "improved"),
-        help="Default: improved for new runs; saved recipe when resuming",
-    )
-    parser.add_argument(
-        "--attention",
-        choices=("standard", "deformable"),
-        default="standard",
-        help="standard = dense DETR attention; deformable = Deformable DETR (much faster convergence)",
-    )
-    parser.add_argument("--deformable-levels", type=int, default=2, choices=(1, 2, 3, 4), help="Feature pyramid levels")
-    parser.add_argument("--deformable-points", type=int, default=4, help="Sampled points per head and level")
-    parser.add_argument(
-        "--deformable-low-memory",
-        action="store_true",
-        help="Recompute deformable sampling in backward (slower; torch impl only)",
-    )
-    parser.add_argument(
-        "--deformable-impl",
-        choices=("kernels", "torch"),
-        default="kernels",
-        help="Deformable sampling: kernels = prebuilt hub CUDA kernel (default; needs `pip install kernels` and "
-        "CUDA, raises instead of falling back); torch = pure PyTorch (explicit, slower)",
-    )
-    parser.add_argument("--no-box-refine", action="store_true", help="Deformable: disable iterative box refinement")
-    parser.add_argument("--no-aux-loss", action="store_true", help="Deformable: only supervise the last decoder layer")
-    parser.add_argument("--eval-map-every", type=int, default=1, help="Evaluate COCO AP every N epochs; 0 disables")
-    parser.add_argument(
-        "--save-dir", type=str, default="detr_checkpoints", help="Directory to save checkpoints and logs"
-    )
-    parser.add_argument("--distill-weight", type=float, default=0.1, help="Weight for knowledge distillation loss")
-    parser.add_argument(
-        "--num-workers",
-        type=int,
-        default=None,
-        help="Number of DataLoader workers. Defaults to automatic CPU-count based selection.",
-    )
-
-    args = parse_args_with_yaml(parser)
-    setup_run("detr", args.save_dir, args=args)
-
+    cfg = parse_args()
+    setup_run("detr", cfg.output_dir, cfg)
     train(
-        data_root=args.data_root,
-        variant=args.variant,
-        teacher_model_name=args.teacher,
-        teacher_checkpoint_path=args.teacher_checkpoint,
-        teacher_variant=args.teacher_variant,
-        epochs=args.epochs,
-        start_epoch=args.start_epoch,
-        batch_size=args.batch_size,
-        learning_rate=args.learning_rate,
-        save_dir=args.save_dir,
-        distill_weight=args.distill_weight,
-        num_workers=args.num_workers,
-        image_size=args.image_size,
-        gradient_checkpointing=args.gradient_checkpointing,
-        teacher_input_size=args.teacher_input_size,
-        teacher_input_norm=args.teacher_input_norm,
-        teacher_random_init=args.teacher_random_init,
-        eval_with_teacher=not args.no_eval_teacher,
-        recipe=args.recipe,
-        eval_map_every=args.eval_map_every,
-        attention=args.attention,
-        deformable_levels=args.deformable_levels,
-        deformable_points=args.deformable_points,
-        box_refine=not args.no_box_refine,
-        aux_loss=not args.no_aux_loss,
-        deformable_low_memory=args.deformable_low_memory,
-        deformable_impl=args.deformable_impl,
-        augment=args.augment,
+        data_root=cfg.data_root,
+        variant=cfg.variant,
+        teacher_model_name=cfg.teacher,
+        teacher_checkpoint_path=cfg.teacher_checkpoint,
+        teacher_variant=cfg.teacher_variant,
+        epochs=cfg.epochs,
+        start_epoch=cfg.start_epoch,
+        batch_size=cfg.batch_size,
+        learning_rate=cfg.learning_rate,
+        save_dir=cfg.output_dir,
+        distill_weight=cfg.distill_weight,
+        num_workers=cfg.num_workers,
+        image_size=cfg.image_size,
+        gradient_checkpointing=cfg.gradient_checkpointing,
+        teacher_input_size=cfg.teacher_input_size,
+        teacher_input_norm=cfg.teacher_input_norm,
+        teacher_random_init=cfg.teacher_random_init,
+        eval_with_teacher=cfg.eval_teacher,
+        recipe=cfg.recipe,
+        eval_map_every=cfg.eval_map_every,
+        attention=cfg.attention,
+        deformable_levels=cfg.deformable_levels,
+        deformable_points=cfg.deformable_points,
+        box_refine=cfg.box_refine,
+        aux_loss=cfg.aux_loss,
+        deformable_low_memory=cfg.deformable_low_memory,
+        deformable_impl=cfg.deformable_impl,
+        augment=cfg.augment,
+    )
+
+
+def parse_args() -> DetrTrainConfig:
+    parser = argparse.ArgumentParser(description="DETR with optional knowledge distillation (COCO)")
+    help_text = {
+        "teacher": "dino = in-house checkpoint; dino-v1 / dino-v2 = official pretrained backbone",
+        "teacher_checkpoint": "In-house checkpoint (auto-detected if omitted), or official raw weights (downloaded)",
+        "teacher_variant": "In-house: auto infers the architecture. Official: small (default), base; v2 also large, giant",
+        "teacher_input_norm": "Default: undo the dataset normalization for in-house DINO, unchanged otherwise",
+        "learning_rate": "Initial learning rate (default depends on the recipe)",
+        "recipe": "legacy or improved; default: improved for new runs, the saved recipe when resuming",
+        "augment": "Training-only joint random crop, affine, flip, color jitter and noise (same recipe as YOLO)",
+        "start_epoch": "Epoch to resume from (the last finished epoch in --output-dir)",
+        "eval_map_every": "Evaluate COCO AP every N epochs; 0 disables",
+        "eval_teacher": "Compute the teacher during validation (--no-eval-teacher skips it)",
+        "deformable_levels": "Deformable: feature pyramid levels, 1-4",
+        "deformable_impl": "Deformable sampling: kernels (prebuilt CUDA kernel, raises instead of falling back) or torch",
+        "box_refine": "Deformable: iterative box refinement (--no-box-refine disables)",
+        "aux_loss": "Deformable: supervise all decoder layers (--no-aux-loss: only the last)",
+        "num_workers": "DataLoader workers (default: chosen from the CPU count)",
+    }
+    return parse_config_args(
+        parser, DetrTrainConfig, "experiments/supervised_baselines/detr/default_detr.yaml", help_text=help_text
     )
 
 

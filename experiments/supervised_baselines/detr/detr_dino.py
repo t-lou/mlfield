@@ -1,16 +1,22 @@
 """DETR with a frozen DINO backbone, rather than a separate distillation teacher.
 
-Run from the project root and use ``--help`` to see the available options.
+    python experiments/supervised_baselines/detr/detr_dino.py --backbone dino-v2 --output-dir runs/detr_dino
+    python experiments/supervised_baselines/detr/detr_dino.py --path-config my_run.yaml
+
+Use ``--help`` to see the available options.
 """
 
 from __future__ import annotations
 
-import argparse
+import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # project root -> `components`
+
+import argparse
+
 import torch
-import torch.nn as nn
-from components.utils.config import parse_args_with_yaml
+from components.utils.config import parse_config_args
 from components.utils.device import get_device
 from components.utils.logger import logger
 from components.utils.run import setup_run
@@ -28,8 +34,10 @@ from components.vit.detr import (
     _resolve_training_recipe,
     _restore_training_state,
 )
+from components.vit.detr_train_config import DetrDinoTrainConfig
 from components.vit.teacher_models import TeacherModel
 from experiments.supervised_baselines.detr.evaluation import EvaluationDetector, build_evaluator
+from torch import nn
 
 
 class FrozenDinoDetr(nn.Module):
@@ -84,19 +92,19 @@ class FrozenDinoDetr(nn.Module):
         return outputs, features.new_zeros(())
 
 
-def train(args: argparse.Namespace) -> None:  # noqa: C901
+def train(args: DetrDinoTrainConfig) -> None:  # noqa: C901
     if min(args.epochs, args.batch_size, args.image_size, args.num_classes) < 1 or args.start_epoch < 0:
         raise ValueError("epochs, batch-size, image-size and num-classes must be positive; start-epoch non-negative")
     if args.backbone_input_size is not None and args.backbone_input_size < 1:
         raise ValueError("backbone-input-size must be positive")
     if args.learning_rate is not None and not 0 < args.learning_rate < float("inf"):
         raise ValueError("learning-rate must be finite and positive")
-    recipe = _resolve_training_recipe(args.recipe, args.save_dir, args.start_epoch)
+    recipe = _resolve_training_recipe(args.recipe, args.output_dir, args.start_epoch)
     if args.eval_map_every < 0:
         raise ValueError("eval-map-every must be non-negative")
     torch.manual_seed(args.seed)
     device = get_device()
-    amp_enabled = not args.disable_amp and device.type == "cuda"
+    amp_enabled = args.amp and device.type == "cuda"
     amp_dtype = torch.bfloat16 if amp_enabled and torch.cuda.is_bf16_supported() else torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled and amp_dtype == torch.float16)
     backbone = _load_teacher_model(
@@ -106,7 +114,7 @@ def train(args: argparse.Namespace) -> None:  # noqa: C901
         device,
         input_size=args.backbone_input_size,
         input_norm=args.backbone_input_norm,
-        use_amp=not args.disable_amp,
+        use_amp=args.amp,
     )
     if backbone is None:
         raise ValueError("A DINO backbone is required")
@@ -138,7 +146,7 @@ def train(args: argparse.Namespace) -> None:  # noqa: C901
     if recipe == "legacy":
         logger.warning("Resuming/using legacy SGD and loss scaling; prefer --recipe improved for a fresh run.")
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.start_epoch + args.epochs)
-    save_dir = Path(args.save_dir)
+    save_dir = Path(args.output_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
     settings = {
         "backbone": args.backbone,
@@ -256,40 +264,34 @@ def train(args: argparse.Namespace) -> None:  # noqa: C901
         temporary.replace(path)
 
 
+def parse_args() -> DetrDinoTrainConfig:
+    parser = argparse.ArgumentParser(description="DETR with a frozen DINO backbone")
+    help_text = {
+        "variant": "Trainable DETR variant",
+        "backbone": "dino = in-house checkpoint, dino-v1 / dino-v2 = official backbone",
+        "backbone_checkpoint": "In-house DINO checkpoint or official raw backbone weights",
+        "backbone_variant": "Official: small / base (v2 also large / giant)",
+        "backbone_input_size": "Frozen DINO input resolution",
+        "image_size": "Detection dataset resize and target normalization",
+        "augment": "Training-only joint random crop, affine, flip, color jitter and noise (same recipe as YOLO)",
+        "epochs": "Additional epochs within the saved schedule horizon",
+        "learning_rate": "Default: 2e-4 improved, 1e-3 legacy",
+        "recipe": "legacy or improved; default: improved for new runs, the saved recipe when resuming",
+        "eval_map_every": "Evaluate COCO AP every N epochs; 0 disables",
+        "gradient_checkpointing": "Checkpoint trainable DETR layers only",
+    }
+    return parse_config_args(
+        parser,
+        DetrDinoTrainConfig,
+        "experiments/supervised_baselines/detr/default_detr_dino.yaml",
+        help_text=help_text,
+    )
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-root", default="./data/kaggle/coco/coco2017")
-    parser.add_argument("--variant", choices=("s", "m", "l", "xl"), default="s", help="Trainable DETR variant")
-    parser.add_argument("--backbone", choices=("dino", "dino-v1", "dino-v2"), default="dino-v2")
-    parser.add_argument("--backbone-checkpoint", help="In-house DINO checkpoint or official raw backbone weights")
-    parser.add_argument("--backbone-variant", default="auto", help="Official: small/base (v2 also large/giant)")
-    parser.add_argument("--backbone-input-size", type=int, help="Frozen DINO input resolution")
-    parser.add_argument("--backbone-input-norm", choices=("none", "imagenet", "denormalize"))
-    parser.add_argument("--image-size", type=int, default=640, help="Detection dataset resize and target normalization")
-    parser.add_argument(
-        "--augment",
-        action="store_true",
-        help="Training-only joint random crop, affine, flip, color jitter and noise (same recipe as YOLO)",
-    )
-    parser.add_argument("--num-classes", type=int, default=80)
-    parser.add_argument("--batch-size", type=int, default=2)
-    parser.add_argument("--epochs", type=int, default=100, help="Additional epochs within the saved schedule horizon")
-    parser.add_argument("--start-epoch", type=int, default=0)
-    parser.add_argument("--learning-rate", type=float, help="Default: 2e-4 improved, 1e-3 legacy")
-    parser.add_argument(
-        "--recipe",
-        choices=("legacy", "improved"),
-        help="Default: improved for new runs; saved recipe when resuming",
-    )
-    parser.add_argument("--save-dir", default="detr_dino_checkpoints")
-    parser.add_argument("--num-workers", type=int)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--disable-amp", action="store_true")
-    parser.add_argument("--eval-map-every", type=int, default=1, help="Evaluate COCO AP every N epochs; 0 disables")
-    parser.add_argument("--gradient-checkpointing", action="store_true", help="Checkpoint trainable DETR layers only")
-    args = parse_args_with_yaml(parser)
-    setup_run("detr_dino", args.save_dir, args=args)
-    train(args)
+    cfg = parse_args()
+    setup_run("detr_dino", cfg.output_dir, cfg)
+    train(cfg)
 
 
 if __name__ == "__main__":

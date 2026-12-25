@@ -5,7 +5,7 @@ import it (`from components.vit... import ...`), so run scripts from the reposit
 
 | Package | Content |
 | --- | --- |
-| `vit/` | ViT encoder (patch embedding, positions, blocks, optional deformable attention), DeiT recipe, MAE, DINO, I-JEPA models and configs, DETR, teacher wrappers for distillation |
+| `vit/` | ViT encoder (patch embedding, positions, blocks, optional deformable attention), DeiT recipe, MAE, DINO, I-JEPA models and configs, DETR (and the configs of its supervised trainers), teacher wrappers for distillation |
 | `cnn/` | CNN blocks, YOLOv8-style detector (`yolo.py`) and its multi-task variant (`yolo_multitask.py`, config in `yolo_multitask_config.py`), U-Net variants (residual, context, time-conditioned) |
 | `mmperc/` | multimodal BEV perception: backbones, camera / point cloud / CAN encoders (incl. Point Transformer V3), fusion blocks, heads, losses, A2D2 pipeline |
 | `semi_detr/` | EMA teacher, pseudo-label matching, consistency and export for semi-supervised DETR |

@@ -19,12 +19,15 @@ It uses nothing from the YOLO detector. Model: [`components/vit/detr_v2.py`](../
 
 ## Usage
 
-From the repository root:
+From the repository root. Options are the fields of `DetrV2TrainConfig` (`components/vit/detr_train_config.py`): flags,
+or a YAML file via `--path-config` (default `experiments/supervised_baselines/detr_v2/default_detr_v2.yaml`, created
+with the defaults if missing; flags win). `--scales` is a list and only available in the YAML file; `--tasks` is a
+quoted string such as `"det seg"`.
 
 ```bash
-python -m experiments.supervised_baselines.detr_v2.detr_v2 \
-    --data-root ./data/kaggle/coco/coco2017/ --save-dir runs/detr_v2
-python -m experiments.supervised_baselines.detr_v2.detr_v2 --resume runs/detr_v2/last.pth --eval-only \
+python experiments/supervised_baselines/detr_v2/detr_v2.py \
+    --data-root ./data/kaggle/coco/coco2017/ --output-dir runs/detr_v2
+python experiments/supervised_baselines/detr_v2/detr_v2.py --resume runs/detr_v2/last.pth --eval-only \
     --data-root ./data/kaggle/coco/coco2017/
 ```
 
@@ -38,8 +41,8 @@ Out of memory: `--grad-checkpoint`, then smaller `--scales` / `--max-size`.
 
 ```bash
 for tasks in "det" "det seg" "det pose" "det seg pose"; do
-  python -m experiments.supervised_baselines.detr_v2.detr_v2 --tasks $tasks \
-      --data-root ./data/kaggle/coco/coco2017/ --save-dir "runs/detr_v2_${tasks// /_}"
+  python experiments/supervised_baselines/detr_v2/detr_v2.py --tasks "$tasks" \
+      --data-root ./data/kaggle/coco/coco2017/ --output-dir "runs/detr_v2_${tasks// /_}"
 done
 ```
 

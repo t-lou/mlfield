@@ -1,6 +1,6 @@
 """Run DETR image inference, without a distillation teacher or NMS.
 
-python -m experiments.supervised_baselines.detr.detr_inference --checkpoint detr_checkpoints/epoch_100.pth -i input.jpg -o output.png
+python experiments/supervised_baselines/detr/detr_inference.py --checkpoint detr_checkpoints/epoch_100.pth -i input.jpg -o output.png
 
 Use --data-root to show category names from COCO annotations. Without it, labels
 are category IDs from checkpoint metadata, or contiguous class indices for old
@@ -9,9 +9,13 @@ Frozen-DINO checkpoints still need their saved backbone (override its path with
 --backbone-checkpoint). Inference confidence filtering does not affect training AP.
 """
 
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # project root -> `components`
+
 import argparse
 import json
-from pathlib import Path
 
 import torch
 from components.dataset.coco_like_detection_dataset import IMAGENET_MEAN, IMAGENET_STD

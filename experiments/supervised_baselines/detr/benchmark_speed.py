@@ -1,11 +1,16 @@
 """Time one DETR training step (forward + loss + backward) for different attention settings.
 
 Run it on the GPU you train on, e.g.:
-    python -m experiments.supervised_baselines.detr.benchmark_speed --variant s --batch-size 32 --image-size 640
+    python experiments/supervised_baselines/detr/benchmark_speed.py --variant s --batch-size 32 --image-size 640
 
 It uses random images and boxes, so it needs no dataset. Compare ``standard`` with the deformable settings and
 pick the cheapest one that you are happy with; `--deformable-levels 3` is the expensive one (stride-8 level).
 """
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # project root -> `components`
 
 import argparse
 import time

@@ -1,6 +1,6 @@
 """Evaluate a DETR checkpoint on COCO val2017.
 
-python -m experiments.supervised_baselines.detr.detr_eval --checkpoint detr_checkpoints/epoch_100.pth --data-root data/coco
+python experiments/supervised_baselines/detr/detr_eval.py --checkpoint detr_checkpoints/epoch_100.pth --data-root data/coco
 
 Reports official COCO mAP (IoU 0.50:0.95), AP50 and AP75 in [0, 1].
 No visualization threshold or NMS is applied. Supports standalone, frozen-DINO,
@@ -8,9 +8,13 @@ and MixPL/Semi-DETR checkpoints. Old standalone checkpoints need --image-size
 if they were not trained at 640px. Frozen DINO requires its original backbone.
 """
 
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # project root -> `components`
+
 import argparse
 import json
-from pathlib import Path
 
 import torch
 from components.semi_detr.semi_detr_defs import SemiDETRConfig
