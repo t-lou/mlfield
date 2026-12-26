@@ -89,6 +89,14 @@ class _TestsNotVerified(Exception):
     pass
 
 
+class _RequirementNotApproved(Exception):
+    pass
+
+
+class _RequirementReviewFailed(Exception):
+    pass
+
+
 def _trim_middle(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
@@ -242,7 +250,7 @@ class Coder:
     def _ask(self, stage: str, build, sections: dict[str, str], shrinkable=(), **sampling) -> str:
         if time.monotonic() > self._deadline:
             raise _OutOfTime
-        backend = self.review_backend if stage == "test_review" else self.backend
+        backend = self.review_backend if stage in {"requirement_review", "test_review"} else self.backend
         budget_of = getattr(backend, "prompt_char_budget", None)
         budget = budget_of(sampling.get("max_tokens")) if budget_of else 10**9
         prompt = fit_prompt(build, sections, budget, shrinkable) if shrinkable else build(sections)
@@ -271,6 +279,120 @@ class Coder:
     def _code(self, raw: str, backend=None) -> str:
         code = extract_code(raw)
         return salvage_python(code) if self._cut_off(backend) else code
+
+    def _review_requirement(self, req: str) -> str:
+        def build(s):
+            return (
+                f"Original requirement:\n{s['req']}\n\n"
+                "You are a senior requirements analyst. Review this requirement for specificity, consistency, "
+                "testability, and feasibility for a small Python module. Reject it if a material decision is "
+                "ambiguous, contradictory, impossible to verify deterministically, or depends on an unspecified "
+                "external system. Check that the public API is identifiable; if the function name or required "
+                "signature is absent, report it rather than inventing one. Do not silently invent decisions. "
+                "Only raise ambiguities that affect implementation or acceptance testing; do not ask for a semantic "
+                "definition of ordinary literal wording such as 'have a nice day'.\n\n"
+                "If approved, rewrite it as a formal, professional, testable specification in an ISTQB-style "
+                "structure: purpose/scope, inputs and outputs, behavioral rules, constraints, and numbered "
+                "acceptance criteria in Given/When/Then form. Preserve the original intent and examples, marking "
+                "illustrative examples as non-normative. State explicit assumptions only when they do not change "
+                "behavior. Acceptance criteria must be observable, unambiguous, and feasible to test.\n\n"
+                "If rejected, explain only the material gaps and give specific clarification questions/suggestions. "
+                "Ask only for the smallest decision needed (for example, whether to use system-local time or UTC); "
+                "do not propose new features. Do not make up missing decisions or produce a normative refinement; "
+                "return an empty detailed_requirement. The application will save the original text with your open "
+                "questions.\n\n"
+                "Return only a Python dict literal in a python code block with exactly these keys: "
+                "{'approved': bool, 'analysis': str, 'issues': list[str], 'suggestions': list[str], "
+                "'detailed_requirement': str}. Approved verdicts must have an empty issues list and a complete "
+                "detailed_requirement; rejected verdicts must include at least one issue and one suggestion."
+            )
+
+        raw = self._ask(
+            "requirement_review",
+            build,
+            {"req": req},
+            max_tokens=768,
+            temperature=0.1,
+            seed=50,
+        )
+        try:
+            verdict = ast.literal_eval(self._code(raw, self.review_backend))
+        except (SyntaxError, ValueError):
+            verdict = None
+        valid = (
+            isinstance(verdict, dict)
+            and set(verdict) == {"approved", "analysis", "issues", "suggestions", "detailed_requirement"}
+            and isinstance(verdict["approved"], bool)
+            and isinstance(verdict["analysis"], str)
+            and isinstance(verdict["issues"], list)
+            and all(isinstance(issue, str) for issue in verdict["issues"])
+            and isinstance(verdict["suggestions"], list)
+            and all(isinstance(item, str) for item in verdict["suggestions"])
+            and isinstance(verdict["detailed_requirement"], str)
+            and bool(verdict["analysis"].strip())
+            and (not verdict["approved"] or not verdict["issues"])
+            and (not verdict["approved"] or bool(verdict["detailed_requirement"].strip()))
+            and (verdict["approved"] or bool(verdict["issues"] and verdict["suggestions"]))
+        )
+        if not valid:
+            review = {
+                "approved": False,
+                "analysis": "The requirement reviewer returned an invalid or incomplete verdict.",
+                "issues": ["A complete structured review was not produced."],
+                "suggestions": ["Retry the requirement review or provide a separate review backend."],
+                "detailed_requirement": req,
+            }
+            (self.workspace / "logs" / "requirement_review.json").write_text(json.dumps(review, indent=2))
+            (self.workspace / "detailed_req").write_text(
+                "DRAFT - NOT APPROVED\n\n" + req.rstrip() + "\n"
+            )
+            raise _RequirementReviewFailed(review["analysis"])
+
+        api_name = r"\b(?:def|class)\s+[A-Za-z_]\w*|\b[A-Za-z_]\w*\s*\("
+        if not re.search(api_name, req) or not re.search(api_name, verdict["detailed_requirement"]):
+            verdict["approved"] = False
+            verdict["analysis"] += " The public function or class name is missing from the source or refinement."
+            verdict["issues"].append("The public API name is missing.")
+            verdict["suggestions"].append(
+                "Provide the required function/class name or explicitly allow it to be chosen."
+            )
+
+        detailed = verdict["detailed_requirement"].strip() + "\n"
+        (self.workspace / "logs" / "requirement_review.json").write_text(json.dumps(verdict, indent=2))
+        if not verdict["approved"]:
+            detailed = self._rejected_requirement_draft(req, verdict)
+            verdict["detailed_requirement"] = detailed
+            (self.workspace / "logs" / "requirement_review.json").write_text(json.dumps(verdict, indent=2))
+            (self.workspace / "detailed_req").write_text("DRAFT - NOT APPROVED\n\n" + detailed)
+            report = [
+                "Requirement rejected; implementation was not started.",
+                f"Analysis: {verdict['analysis']}",
+                "Issues:",
+                *(f"- {item}" for item in verdict["issues"]),
+                "Suggestions:",
+                *(f"- {item}" for item in verdict["suggestions"]),
+                f"Draft saved to {self.workspace / 'detailed_req'}",
+            ]
+            raise _RequirementNotApproved("\n".join(report))
+
+        (self.workspace / "detailed_req").write_text(detailed)
+        return detailed
+
+    @staticmethod
+    def _rejected_requirement_draft(req: str, verdict: dict) -> str:
+        return (
+            "# Detailed Requirement Draft - NOT APPROVED\n\n"
+            "## Original requirement\n"
+            f"{req.strip()}\n\n"
+            "## Review analysis\n"
+            f"{verdict['analysis'].strip()}\n\n"
+            "## Clarifications required\n"
+            + "\n".join(f"{i}. {issue}" for i, issue in enumerate(verdict["issues"], 1))
+            + "\n\n## Suggested clarifications\n"
+            + "\n".join(f"{i}. {suggestion}" for i, suggestion in enumerate(verdict["suggestions"], 1))
+            + "\n\n## Acceptance criteria\n"
+            "Pending clarification. Do not implement or generate tests from this draft.\n"
+        )
 
     # ------------------------------------------------------------------ stages
     def _interface(self, req: str, examples: list[Example]) -> str:
@@ -553,23 +675,32 @@ class Coder:
         (self.workspace / "req" / "requirements.txt").write_text(req_text)
         (self.workspace / "src" / "module.py").unlink(missing_ok=True)
         (self.workspace / "logs" / "llm_calls.jsonl").write_text("")
+        (self.workspace / "detailed_req").unlink(missing_ok=True)
+        (self.workspace / "logs" / "requirement_review.json").unlink(missing_ok=True)
         for name in ("test_spec.py", "test_model.py"):
             (self.workspace / "tests" / name).unlink(missing_ok=True)
-        examples = extract_examples(req_text)
         self.tests, self.weights = {}, {}
         self.test_reviews = []
-        if spec_tests := examples_to_tests(examples):
-            self.tests["test_spec.py"], self.weights["test_spec.py"] = spec_tests, SPEC_WEIGHT
         best: tuple[float, str, TestOutcome] | None = None
         ever_passed: set[str] = set()
         rounds = 0
         message = ""
         try:
-            wanted, sections = self._prepare(req_text, examples)
+            detailed_req = self._review_requirement(req_text)
+            examples = extract_examples(req_text)
+            seen_examples = {(example.call, example.expected, example.raises) for example in examples}
+            for example in extract_examples(detailed_req):
+                key = (example.call, example.expected, example.raises)
+                if key not in seen_examples:
+                    examples.append(example)
+                    seen_examples.add(key)
+            if spec_tests := examples_to_tests(examples):
+                self.tests["test_spec.py"], self.weights["test_spec.py"] = spec_tests, SPEC_WEIGHT
+            wanted, sections = self._prepare(detailed_req, examples)
             best, ever_passed, rounds, message = self._search(sections, wanted)
         except _OutOfTime:
             message = f"time budget of {self.config.max_seconds:.0f}s used up"
-        except (_PromptTooLarge, _TestsNotVerified) as e:
+        except (_PromptTooLarge, _TestsNotVerified, _RequirementNotApproved, _RequirementReviewFailed) as e:
             message = str(e)
         return self._finish(best, ever_passed, rounds, time.monotonic() - started, message)
 

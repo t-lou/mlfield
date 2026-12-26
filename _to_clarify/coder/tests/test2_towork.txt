@@ -1,0 +1,9 @@
+Given a name, the function shall return a greeting with time in CET timezone.
+
+Example, if the given name is "Max", the output shall be like "Hi Max, today is 3rd of May, have a nice day" or "Hello Max, today is 2026-05-03".
+
+Make some variation in greetings randomly each time it is called, the style is casual and friendly.
+
+The function has signature
+
+say_hi(name: str) -> str.

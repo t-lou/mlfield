@@ -15,11 +15,15 @@ python agent.py --req requirements.txt --workspace ws   # writes logs/result.jso
 python agent.py --hardware [--n-ctx 8192]               # detected memory and the models that fit
 ```
 
-Pipeline: spec examples, interface stubs, quality-gated model tests, independent requirement-to-test review with
-revisions on rejection, several candidate implementations, and repair of failing tests starting from the best code.
+Pipeline: an initial requirements review checks specificity, consistency, feasibility, and testability. An approved
+formal refinement is saved to `ws/detailed_req` and is the only requirement used by later stages. A rejected
+requirement stops before interface or code generation; the analysis, clarification suggestions, and an explicitly
+unapproved draft are saved in `logs/requirement_review.json` and `detailed_req`. The remaining pipeline generates
+spec-example tests, interface stubs, quality-gated model tests, an independent requirement-to-test review with
+revisions on rejection, several candidate implementations, and repairs of failing tests starting from the best code.
 The exact accepted tests are saved in the workspace and included in every implementation and repair prompt. A
 separate reviewer backend can be supplied with `Coder(..., review_backend=...)`; by default the same local backend
-performs the reviewer role to avoid loading a second model. A prompt that cannot fit the complete requirement and
+performs both review roles to avoid loading another model. A prompt that cannot fit the complete requirement and
 tests is reported as a failure instead of silently dropping test context. See `agent.py` for details.
 
 Model choice: the budget is the usable GPU memory (all CUDA GPUs, free memory minus a reserve), about 65 % of the RAM

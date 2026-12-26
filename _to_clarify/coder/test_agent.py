@@ -27,6 +27,31 @@ MODEL_TESTS = (
     "def test_slug_extra_spaces():\n    assert slugify('  A   b ') == 'a-b'\n\n\n"
     "def test_count_empty():\n    assert word_count('') == 0\n```"
 )
+REQUIREMENT_REVIEW = (
+    "```python\n"
+    + repr(
+        {
+            "approved": True,
+            "analysis": "The requirement is feasible and its examples are testable.",
+            "issues": [],
+            "suggestions": [],
+            "detailed_requirement": REQ,
+        }
+    )
+    + "\n```"
+)
+
+
+def requirement_review(approved, analysis, issues, suggestions, detailed_requirement):
+    return "```python\n" + repr(
+        {
+            "approved": approved,
+            "analysis": analysis,
+            "issues": issues,
+            "suggestions": suggestions,
+            "detailed_requirement": detailed_requirement,
+        }
+    ) + "\n```"
 
 
 class Script:
@@ -34,6 +59,7 @@ class Script:
 
     def __init__(self, interface=INTERFACE, tests=MODEL_TESTS, codes=(GOOD_CODE,), repairs=()):
         self.queues = {
+            "requirement_review": [REQUIREMENT_REVIEW],
             "API": [interface],
             "tests": [tests],
             "review": ["```python\n{'approved': True, 'issues': []}\n```"],
@@ -45,7 +71,9 @@ class Script:
     def generate(self, prompt, **kw):
         self.prompts.append(prompt)
         self.kw.append(kw)
-        if "List the public API" in prompt:
+        if "You are a senior requirements analyst" in prompt:
+            kind = "requirement_review"
+        elif "List the public API" in prompt:
             kind = "API"
         elif "Write a SHORT pytest" in prompt:
             kind = "tests"
@@ -120,23 +148,88 @@ def test_good_candidate_passes_and_everything_is_written(tmp_path):
     backend = Script()
     result = solve(tmp_path, backend)
     assert result.status == "passed" and result.ok and result.passed == result.total == 4
-    assert result.rounds == 0 and result.llm_calls == 4  # interface, tests, review, one candidate
+    assert result.rounds == 0 and result.llm_calls == 5  # requirement review, interface, tests, test review, candidate
     ws = tmp_path / "ws"
     assert "def slugify" in (ws / "src" / "module.py").read_text()
+    assert (ws / "detailed_req").read_text() == REQ
+    assert json.loads((ws / "logs" / "requirement_review.json").read_text())["approved"] is True
     assert (ws / "tests" / "test_spec.py").exists() and (ws / "tests" / "test_model.py").exists()
     assert json.loads((ws / "logs" / "result.json").read_text())["status"] == "passed"
-    assert len((ws / "logs" / "llm_calls.jsonl").read_text().splitlines()) == 4
+    assert len((ws / "logs" / "llm_calls.jsonl").read_text().splitlines()) == 5
     assert json.loads((ws / "logs" / "test_review.json").read_text()) == [
         {"attempt": 1, "approved": True, "issues": []}
     ]
     assert MODEL_TESTS.removeprefix("```python\n").removesuffix("```") in backend.prompts_of("Accepted tests")[0]
     # the requirement text comes first in every prompt: the same prefix is reused from the model's cache
-    assert all(p.startswith("Requirements:\n" + REQ) for p in backend.prompts)
+    downstream = [p for p in backend.prompts if "You are a senior requirements analyst" not in p]
+    assert all(p.startswith("Requirements:\n" + REQ) for p in downstream)
 
 
 def test_best_of_several_candidates_is_selected_without_repair(tmp_path):
     result = solve(tmp_path, Script(codes=(WRONG_CODE, GOOD_CODE)), n_candidates=2)
-    assert result.status == "passed" and result.rounds == 0 and result.llm_calls == 5
+    assert result.status == "passed" and result.rounds == 0 and result.llm_calls == 6
+
+
+def test_refined_requirement_is_saved_and_used_for_all_downstream_prompts(tmp_path):
+    detailed = (
+        "Purpose: normalize whitespace-separated words into a lowercase hyphenated slug and count words.\n"
+        "Public API: `slugify(text: str)` and `word_count(text: str)`.\n"
+        "Acceptance criteria:\n"
+        "- AC-1: Given 'Hello World', when slugified, then return 'hello-world'.\n"
+        "- AC-2: Given 'a b c', when counted, then return 3.\n"
+    )
+    backend = Script()
+    backend.queues["requirement_review"] = [
+        requirement_review(True, "The scope and outputs are testable.", [], [], detailed)
+    ]
+
+    result = Coder(tmp_path / "ws", backend, CoderConfig()).solve(REQ)
+
+    assert result.ok
+    assert (tmp_path / "ws" / "req" / "requirements.txt").read_text() == REQ
+    assert (tmp_path / "ws" / "detailed_req").read_text() == detailed
+    assert "slugify('Hello World') == 'hello-world'" in (tmp_path / "ws" / "tests" / "test_spec.py").read_text()
+    downstream = [p for p in backend.prompts if "You are a senior requirements analyst" not in p]
+    assert downstream and all(p.startswith("Requirements:\n" + detailed) for p in downstream)
+
+
+def test_unclear_requirement_is_rejected_with_analysis_and_suggestions(tmp_path):
+    invented_draft = "Assume UTC and require DDth of Month formatting."
+    original = "Return a greeting with a date, somehow."
+    backend = Script()
+    backend.queues["requirement_review"] = [
+        requirement_review(
+            False,
+            "The date and greeting behavior cannot be tested consistently as written.",
+            ["The timezone and accepted date formats are unspecified."],
+            ["Choose a timezone and define which date formats are permitted."],
+            invented_draft,
+        )
+    ]
+
+    result = Coder(tmp_path / "ws", backend).solve(original)
+
+    assert result.status == "failed" and result.llm_calls == 1
+    assert "The date and greeting behavior cannot be tested consistently" in result.message
+    assert "Choose a timezone" in result.message
+    blocked_draft = (tmp_path / "ws" / "detailed_req").read_text()
+    assert blocked_draft.startswith("DRAFT - NOT APPROVED\n\n# Detailed Requirement Draft - NOT APPROVED")
+    assert original in blocked_draft and "Clarifications required" in blocked_draft
+    assert invented_draft not in blocked_draft and "Do not implement" in blocked_draft
+    assert not backend.prompts_of("List the public API")
+    assert not backend.prompts_of("Write a SHORT pytest")
+    assert not (tmp_path / "ws" / "src" / "module.py").exists()
+
+
+def test_missing_public_api_is_rejected_even_if_model_approves(tmp_path):
+    backend = Script()
+
+    result = Coder(tmp_path / "ws", backend).solve("The function should greet the supplied name.")
+
+    assert result.status == "failed"
+    assert "public function or class name is missing" in result.message
+    assert "Provide the required function/class name" in result.message
+    assert not backend.prompts_of("List the public API")
 
 
 def test_repair_gets_full_verified_suite_and_the_last_patch_is_verified(tmp_path):
@@ -218,6 +311,9 @@ def test_exact_dynamic_output_test_is_rejected_before_review(tmp_path):
     stable = "```python\nfrom module import greet\n\n\ndef test_greet_includes_name():\n    assert 'Max' in greet('Max')\n```"
     code = "```python\ndef greet(name):\n    return f'Hello {name}, today is 2026-12-26'\n```"
     backend = Script(interface=interface, tests=unstable, codes=(code,))
+    backend.queues["requirement_review"] = [
+        requirement_review(True, "The greeting requirement is testable.", [], [], req)
+    ]
     backend.queues["tests"] = [unstable, stable]
 
     result = Coder(tmp_path / "ws", backend, CoderConfig(n_candidates=1)).solve(req)
@@ -265,7 +361,9 @@ def test_reviewer_can_use_a_distinct_backend(tmp_path):
     backend, reviewer = Script(), Script()
     result = Coder(tmp_path / "ws", backend, CoderConfig(), review_backend=reviewer).solve(REQ)
     assert result.ok
+    assert reviewer.prompts_of("You are a senior requirements analyst")
     assert reviewer.prompts_of("You are an independent test reviewer")
+    assert not backend.prompts_of("You are a senior requirements analyst")
     assert not backend.prompts_of("You are an independent test reviewer")
 
 
@@ -296,7 +394,7 @@ def test_time_budget_returns_the_best_code_found_so_far(tmp_path, monkeypatch):
         return generate(prompt, **kw)
 
     backend.generate = slow_generate
-    result = solve(tmp_path, backend, n_candidates=1, max_rounds=5, patience=5, max_seconds=130)
+    result = solve(tmp_path, backend, n_candidates=1, max_rounds=5, patience=5, max_seconds=180)
     assert result.status == "partial" and "time budget" in result.message
     assert "return '_'.join" in (tmp_path / "ws" / "src" / "module.py").read_text()  # best so far is still delivered
 
