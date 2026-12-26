@@ -28,6 +28,7 @@ from components.utils.config import config_to_dict, parse_config_args
 from components.utils.device import get_device, resolve_num_workers
 from components.utils.logger import logger
 from components.utils.run import setup_run
+from components.utils.sampler import EPOCH_SEED_STEP, EpochSampler
 from experiments.supervised_baselines.training_utils import (
     epoch_checkpoint_path,
     latest_epoch_checkpoint,
@@ -155,9 +156,9 @@ def train(cfg: YOLOMultiTaskConfig) -> None:
         "pin_memory": on_cuda,
         "persistent_workers": num_workers > 0,
     }
-    train_loader = DataLoader(
-        train_set, shuffle=True, drop_last=True, generator=torch.Generator().manual_seed(cfg.seed), **loader_args
-    )
+    sampler = EpochSampler(len(train_set), cfg.seed)
+    loader_generator = torch.Generator().manual_seed(cfg.seed)  # seeds the workers
+    train_loader = DataLoader(train_set, sampler=sampler, drop_last=True, generator=loader_generator, **loader_args)
     val_loader = DataLoader(Subset(val_set, range(val_images)), shuffle=False, **loader_args)
     if len(train_loader) == 0:
         raise ValueError("The training set is smaller than one batch")
@@ -197,6 +198,8 @@ def train(cfg: YOLOMultiTaskConfig) -> None:
             scaler.load_state_dict(checkpoint["scaler_state_dict"])
         report["epochs"] = checkpoint["report_epochs"]
         logger.info(f"Resuming after epoch {start_epoch} from {path}")
+        loader_generator.manual_seed(cfg.seed + EPOCH_SEED_STEP * start_epoch)
+        torch.manual_seed(cfg.seed + EPOCH_SEED_STEP * start_epoch)
 
     steps = len(train_loader) if cfg.max_steps <= 0 else min(len(train_loader), cfg.max_steps)
     warmup_steps = cfg.warmup_epochs * steps
@@ -206,6 +209,7 @@ def train(cfg: YOLOMultiTaskConfig) -> None:
 
     for epoch in range(start_epoch, cfg.epochs):
         model.train()
+        sampler.set_epoch(epoch)
         sums: dict[str, torch.Tensor] = {}
         epoch_start = time.perf_counter()
         for step, (images, targets, _) in enumerate(train_loader):

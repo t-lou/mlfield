@@ -25,13 +25,14 @@ from components.utils.config import parse_config_args
 from components.utils.device import get_device
 from components.utils.logger import logger
 from components.utils.run import setup_run
+from components.utils.sampler import EPOCH_SEED_STEP
 from components.vit.detr import (
     DeTr,
     DetrArchConfig,
     DetrVariant,
-    _abs_xywh_to_norm_cxcywh,
     _create_detection_loaders,
     _create_detr_optimization,
+    _criterion_targets,
     _evaluate_validation_proxy,
     _outputs_to_float,
     _resolve_training_recipe,
@@ -187,7 +188,7 @@ def train(  # noqa: C901
         use_amp=use_amp,
     )
     train_loader, val_loader = _create_detection_loaders(
-        data_root, batch_size, num_workers, seed, image_size, augment=augment
+        data_root, batch_size, num_workers, seed, image_size, augment=augment, start_epoch=start_epoch
     )
     logger.info("Training augmentation: %s", "enabled" if augment else "disabled")
 
@@ -251,21 +252,20 @@ def train(  # noqa: C901
             "use the remaining epoch count rather than restarting the schedule"
         )
 
+    if start_epoch > 0:
+        torch.manual_seed(seed + EPOCH_SEED_STEP * start_epoch)
+    set_epoch = getattr(getattr(train_loader, "sampler", None), "set_epoch", None)
     for epoch_rel in range(epochs):
         epoch = start_epoch + epoch_rel
 
         model.train()
+        if set_epoch is not None:
+            set_epoch(epoch)
         totals = torch.zeros(3, device=device)
 
         for images, targets, _ in train_loader:
             images = images.to(device, non_blocking=True)
-            targets = [
-                {
-                    "boxes": _abs_xywh_to_norm_cxcywh(t["boxes"].to(device), image_size),
-                    "labels": t["labels"].to(device),
-                }
-                for t in targets
-            ]
+            targets = [_criterion_targets(t, image_size, device) for t in targets]
 
             optimizer.zero_grad(set_to_none=True)
 

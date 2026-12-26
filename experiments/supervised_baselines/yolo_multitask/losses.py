@@ -104,7 +104,13 @@ def pose_loss(kpt_maps, targets, positives, person_class: int):
 
 
 def multitask_loss(outputs, targets, num_classes, tasks, person_class: int = 0) -> dict[str, torch.Tensor]:
-    """Unweighted loss per term: "det", and "mask" / "kpt" + "kpt_vis" for the enabled tasks."""
+    """Unweighted loss per term: "det", and "mask" / "kpt" + "kpt_vis" for the enabled tasks.
+
+    Crowd regions are dropped for every term, so "det" equals the single-task loss.
+    """
+    crowd = targets.get("iscrowd")
+    if crowd is not None and crowd.any():
+        targets = {key: value[~crowd] for key, value in targets.items()}
     device = outputs["det"][0].device
     losses = {"det": compute_yolo_loss(outputs["det"], targets["boxes"], num_classes=num_classes, device=device)}
     if len(tasks) > 1:

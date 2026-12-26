@@ -11,7 +11,14 @@ from pathlib import Path
 import cv2
 import numpy as np
 import torch
-from components.cnn.yolo import YOLOArchConfig, YOLOv8, YOLOVariant, _reshape_yolo_prediction, decode_predictions
+from components.cnn.yolo import (
+    YOLOArchConfig,
+    YOLOv8,
+    YOLOVariant,
+    _reshape_yolo_prediction,
+    decode_predictions,
+    fuse_for_inference,
+)
 from components.utils.logger import configure_logger, logger
 from PIL import Image
 
@@ -55,6 +62,8 @@ class YOLOInference:
             logger.warning("⚠️  No checkpoint provided. Using untrained model (weights initialized randomly).")
 
         self.model.eval()
+        # BatchNorm folded into the convolutions and NHWC memory: same detections, faster
+        fuse_for_inference(self.model).to(memory_format=torch.channels_last)
 
         # COCO class names (80 classes)
         self.class_names = [
@@ -207,7 +216,7 @@ class YOLOInference:
         img_tensor = (img_tensor - mean) / std
 
         # Add batch dimension
-        img_tensor = img_tensor.unsqueeze(0).to(self.device)
+        img_tensor = img_tensor.unsqueeze(0).to(self.device, memory_format=torch.channels_last)
 
         return img_tensor, original_size
 

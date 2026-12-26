@@ -104,7 +104,7 @@ def test_optional_indexes_cache_roundtrip_and_detection_compatibility(coco_root,
         torch.testing.assert_close(plain_target[key], multitask_target[key])
     assert "masks" not in plain_target and "keypoints" not in plain_target
     yolo = COCOLikeDetectionDataset(str(coco_root), image_size=8)
-    assert yolo[0][1].shape == (3, 5)
+    assert yolo[0][1].shape == (2, 5)  # the crowd region is not a box target
     assert not hasattr(plain, "_segmentation_data") and not hasattr(plain, "_ann_keypoints")
     monkeypatch.setattr(
         "components.dataset.coco_like_detection_dataset._build_index",
@@ -124,9 +124,9 @@ def test_optional_indexes_cache_roundtrip_and_detection_compatibility(coco_root,
 
 
 @pytest.mark.parametrize("option", ["include_masks", "include_keypoints"])
-def test_multitask_requires_detr_and_joint_transform(coco_root, option):
-    with pytest.raises(ValueError, match="only supported in DETR"):
-        COCOLikeDetectionDataset(str(coco_root), **{option: True})
+def test_multitask_requires_joint_transform(coco_root, option):
+    with pytest.raises(ValueError, match="only transforms boxes"):
+        COCOLikeDetectionDataset(str(coco_root), image_size=8, yolo_transform=lambda i, t: (i, t), **{option: True})
     dataset = COCOLikeDetectionDataset(
         str(coco_root),
         mode=Mode.DETR,

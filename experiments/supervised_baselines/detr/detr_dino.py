@@ -26,9 +26,9 @@ from components.vit.detr import (
     DetrEncoder,
     DetrHead,
     DetrVariant,
-    _abs_xywh_to_norm_cxcywh,
     _create_detection_loaders,
     _create_detr_optimization,
+    _criterion_targets,
     _evaluate_validation_proxy,
     _load_teacher_model,
     _resolve_training_recipe,
@@ -125,7 +125,13 @@ def train(args: DetrDinoTrainConfig) -> None:  # noqa: C901
         args.gradient_checkpointing,
     ).to(device)
     train_loader, val_loader = _create_detection_loaders(
-        args.data_root, args.batch_size, args.num_workers, args.seed, args.image_size, augment=args.augment
+        args.data_root,
+        args.batch_size,
+        args.num_workers,
+        args.seed,
+        args.image_size,
+        augment=args.augment,
+        start_epoch=args.start_epoch,
     )
     logger.info("Training augmentation: %s", "enabled" if args.augment else "disabled")
     evaluator = (
@@ -172,18 +178,15 @@ def train(args: DetrDinoTrainConfig) -> None:  # noqa: C901
         backbone.input_size,
         args.variant,
     )
+    set_epoch = getattr(getattr(train_loader, "sampler", None), "set_epoch", None)
     for epoch in range(args.start_epoch, args.start_epoch + args.epochs):
         model.train()
+        if set_epoch is not None:
+            set_epoch(epoch)
         total = torch.zeros((), device=device)
         for images, targets, _ in train_loader:
             images = images.to(device, non_blocking=True)
-            targets = [
-                {
-                    "boxes": _abs_xywh_to_norm_cxcywh(target["boxes"].to(device), args.image_size),
-                    "labels": target["labels"].to(device),
-                }
-                for target in targets
-            ]
+            targets = [_criterion_targets(target, args.image_size, device) for target in targets]
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
                 outputs, _ = model(images)

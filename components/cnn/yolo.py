@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.utils.fusion import fuse_conv_bn_eval
 from torchvision.ops import batched_nms
 
 from components.vit.teacher_models import TeacherModel
@@ -580,6 +581,18 @@ class YOLOv8(nn.Module):
             state_dict = checkpoint
 
         self.load_state_dict(state_dict)
+
+
+def fuse_for_inference(model: nn.Module) -> nn.Module:
+    """Fold every BatchNorm into its convolution (same outputs, fewer operations), in place and for inference only.
+
+    A fused model cannot be trained and its state dict no longer matches the checkpoints.
+    """
+    model.eval()
+    for module in model.modules():
+        if isinstance(module, ConvBlock) and isinstance(module.bn, nn.BatchNorm2d):
+            module.conv, module.bn = fuse_conv_bn_eval(module.conv, module.bn), nn.Identity()
+    return model
 
 
 class YOLOv8s(YOLOv8):

@@ -18,6 +18,7 @@ from components.dataset.coco_like_detection_dataset import COCOLikeDetectionData
 from components.utils.checkpoint_io import load_checkpoint
 from components.utils.device import resolve_num_workers
 from components.utils.logger import logger
+from components.utils.sampler import EPOCH_SEED_STEP, EpochSampler
 from components.vit.deformable_attention import MSDeformAttn, check_impl
 from components.vit.deformable_transformer import DeformableDecoder, DeformableDetrHead, DeformableEncoder
 from components.vit.teacher_models import TeacherModel, create_teacher_model
@@ -40,6 +41,15 @@ def _abs_xywh_to_norm_cxcywh(boxes: torch.Tensor, image_size: int) -> torch.Tens
     return torch.stack([cx, cy, w_n, h_n], dim=-1)
 
 
+def _criterion_targets(target: dict, image_size: int, device) -> dict:
+    """One image's dataset target as ``SetCriterion`` input: normalized boxes and labels, without crowd regions."""
+    boxes, labels = target["boxes"], target["labels"]
+    if "iscrowd" in target:
+        keep = target["iscrowd"] == 0
+        boxes, labels = boxes[keep], labels[keep]
+    return {"boxes": _abs_xywh_to_norm_cxcywh(boxes.to(device), image_size), "labels": labels.to(device)}
+
+
 @torch.no_grad()
 def _evaluate_validation_proxy(
     model,
@@ -59,13 +69,7 @@ def _evaluate_validation_proxy(
 
     for images, targets, _ in val_loader:
         images = images.to(device, non_blocking=True)
-        targets = [
-            {
-                "boxes": _abs_xywh_to_norm_cxcywh(t["boxes"].to(device), image_size),
-                "labels": t["labels"].to(device),
-            }
-            for t in targets
-        ]
+        targets = [_criterion_targets(t, image_size, device) for t in targets]
 
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
             predictions, distill_loss = model(images, with_teacher=eval_with_teacher)
@@ -150,7 +154,7 @@ def _load_teacher_model(teacher_model_name, teacher_checkpoint_path, teacher_var
     return teacher_model
 
 
-def _create_detection_loaders(data_root, batch_size, num_workers, seed, image_size, augment=False):
+def _create_detection_loaders(data_root, batch_size, num_workers, seed, image_size, augment=False, start_epoch=0):
     resolved_num_workers = resolve_num_workers(num_workers)
     train_dataset = COCOLikeDetectionDataset(
         data_root,
@@ -162,10 +166,11 @@ def _create_detection_loaders(data_root, batch_size, num_workers, seed, image_si
     val_dataset = COCOLikeDetectionDataset(data_root, split="val", image_size=image_size, mode=Mode.DETR)
     train_loader_kwargs = {
         "batch_size": batch_size,
-        "shuffle": True,
+        "sampler": EpochSampler(len(train_dataset), seed),
         "pin_memory": torch.cuda.is_available(),
         "collate_fn": _collate_coco_detection,
-        "generator": torch.Generator().manual_seed(seed),
+        # seeds the workers (augmentation): a resumed run gets new randomness instead of the first epoch's
+        "generator": torch.Generator().manual_seed(seed + EPOCH_SEED_STEP * start_epoch),
     }
     val_loader_kwargs = {
         "batch_size": batch_size,

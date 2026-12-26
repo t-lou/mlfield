@@ -433,11 +433,15 @@ class COCOLikeDetectionDataset(Dataset):
         """Return YOLO-style normalized center-based boxes (n, 5): [x_center, y_center, w, h, class_id].
 
         The image is resized to a square, so normalizing by the original size equals normalizing by the
-        resized one. Very small objects (area < 1) and unknown categories are skipped.
+        resized one. Very small objects (area < 1) and unknown categories are skipped, and, when only boxes are
+        loaded, crowd regions.
         """
         bbox = self._ann_bbox[start:end]
         class_index = self._ann_category_index[start:end]
         keep = self._yolo_keep(start, end)
+        if not (self.include_masks or self.include_keypoints):
+            # crowd regions are not objects; the dict form keeps them and flags them as ``iscrowd``
+            keep = keep & (self._ann_iscrowd[start:end] == 0)
         if not keep.any():
             return torch.zeros((0, 5))
         x, y, w, h = bbox[keep].T

@@ -70,6 +70,7 @@ from components.utils.config import parse_config_args
 from components.utils.device import get_device, resolve_num_workers
 from components.utils.logger import logger
 from components.utils.run import setup_run
+from components.utils.sampler import EPOCH_SEED_STEP, EpochSampler
 from components.vit.teacher_models import create_teacher_model
 from torch.utils.data import DataLoader, default_collate
 
@@ -240,7 +241,8 @@ def _assign_cells(all_targets, batch_ids, scale_index, batch_size, height, width
 
     A box goes to the scale of its relative area (< 0.02, < 0.08, larger), to the cell of its centre and to the
     two neighbouring cells on the side the centre lies on (YOLOv5 style), which triples the positives.
-    If several boxes claim a cell, the last one wins. No host sync, no Python loop.
+    If several boxes claim a cell, a centre claim beats a neighbour claim (so that a neighbour cannot take a
+    small object's only remaining cell); among equal claims the last box wins. No host sync, no Python loop.
     """
     device = all_targets.device
     num_targets = all_targets.shape[0]
@@ -264,8 +266,10 @@ def _assign_cells(all_targets, batch_ids, scale_index, batch_size, height, width
     num_cells = batch_size * height * width
     cell = torch.where(valid, (batch_ids.repeat(3) * height + cand_y) * width + cand_x, num_cells)  # trash cell
     order = torch.arange(num_targets, device=device).repeat(3)
+    order[:num_targets] += num_targets  # centre claims rank above all neighbour claims
     winner = torch.full((num_cells + 1,), -1, dtype=torch.long, device=device)
     winner.scatter_reduce_(0, cell, order, reduce="amax", include_self=True)
+    winner = torch.where(winner >= 0, winner % max(num_targets, 1), winner)
     return winner[:num_cells].view(batch_size, height, width)
 
 
@@ -309,12 +313,13 @@ def _compute_v2_loss(predictions, targets, num_classes, device):
 
         class_ids = target[..., 4].long()
         class_ids = torch.where((class_ids >= 0) & (class_ids < num_classes), class_ids, num_classes)  # extra column
-        class_target = torch.zeros(*class_ids.shape, num_classes + 1, device=device)
-        class_target.scatter_(-1, class_ids.unsqueeze(-1), 1.0)
-        class_error = F.binary_cross_entropy_with_logits(
-            raw[..., 5:], class_target[..., :num_classes], reduction="none"
-        )
-        cls_sum = cls_sum + (class_error.sum(-1) * positive).sum()
+        # BCE with a one-hot target, summed over the classes: sum(softplus(logits)) - logit of the target class.
+        # Same value and gradient as with a dense (B, H, W, C) target and error map, which are not needed this way.
+        logits = raw[..., 5:]
+        known = class_ids < num_classes
+        target_logit = logits.gather(-1, class_ids.clamp(max=num_classes - 1).unsqueeze(-1)).squeeze(-1)
+        class_error = F.softplus(logits).sum(-1) - torch.where(known, target_logit, 0.0)
+        cls_sum = cls_sum + (class_error * positive).sum()
         num_positive = num_positive + positive.sum()
 
     scale = 1.0 / num_positive.clamp(min=1.0)
@@ -770,7 +775,7 @@ def _write_training_report(report_path: Path, report: dict) -> None:
     tmp_path.replace(report_path)
 
 
-def _create_detection_loaders(data_root, config, num_workers, seed, augment=False):
+def _create_detection_loaders(data_root, config, num_workers, seed, augment=False, start_epoch=0):
     """Train / val loaders that return uint8 images (normalized on the GPU) and flat (N, 6) targets."""
     train_dataset = COCOLikeDetectionDataset(
         data_root,
@@ -789,10 +794,11 @@ def _create_detection_loaders(data_root, config, num_workers, seed, augment=Fals
     }
     train_loader_kwargs = {
         **common,
-        "shuffle": True,
+        "sampler": EpochSampler(len(train_dataset), seed),
         # a constant batch shape: no extra cudnn benchmark run for the last batch, no tiny BatchNorm batch
         "drop_last": True,
-        "generator": torch.Generator().manual_seed(seed),
+        # seeds the workers (augmentation): a resumed run gets new randomness instead of the first epoch's
+        "generator": torch.Generator().manual_seed(seed + EPOCH_SEED_STEP * start_epoch),
     }
     val_loader_kwargs = {**common, "shuffle": False}
     if num_workers > 0:
@@ -982,7 +988,9 @@ def train(  # noqa: C901
         input_norm=teacher_input_norm,
         random_init=teacher_random_init,
     )
-    train_loader, val_loader = _create_detection_loaders(data_root, config, num_workers, seed, augment=augment)
+    train_loader, val_loader = _create_detection_loaders(
+        data_root, config, num_workers, seed, augment=augment, start_epoch=start_epoch
+    )
     report_output_path = Path(report_path) if report_path is not None else Path(save_dir) / "training_report.json"
 
     model = YOLOv8(
@@ -1095,6 +1103,13 @@ def train(  # noqa: C901
         },
         "epochs": [],
     }
+    if start_epoch > 0 and report_output_path.is_file():  # keep the history of the run that is resumed
+        history = json.loads(report_output_path.read_text(encoding="utf-8")).get("epochs", [])
+        report["epochs"] = [record for record in history if record["epoch"] <= start_epoch]
+
+    if start_epoch > 0:
+        torch.manual_seed(seed + EPOCH_SEED_STEP * start_epoch)  # GPU augmentation / teacher subset
+    set_epoch = getattr(getattr(train_loader, "sampler", None), "set_epoch", None)
 
     def learning_rate_at(epoch: int, step_in_epoch: int) -> float:
         lr = 0.5 * config.learning_rate * (1.0 + math.cos(math.pi * epoch / max(total_epochs, 1)))
@@ -1107,6 +1122,8 @@ def train(  # noqa: C901
         epoch = start_epoch + epoch_rel
 
         model.train()
+        if set_epoch is not None:
+            set_epoch(epoch)
         running_loss = torch.zeros((), device=device)
         running_detection_loss = torch.zeros((), device=device)
         running_distill_loss = torch.zeros((), device=device)
