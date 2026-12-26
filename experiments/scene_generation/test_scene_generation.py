@@ -15,7 +15,7 @@ from experiments.scene_generation import checks, generate, prompts
 from experiments.scene_generation import schemas as S
 from experiments.scene_generation.config import SceneConfig
 from experiments.scene_generation.layout import solve
-from experiments.scene_generation.llm import ScriptedBackend
+from experiments.scene_generation.llm import AgentRunner, ScriptedBackend
 from experiments.scene_generation.pipeline import Pipeline
 from experiments.scene_generation.recipe import build_recipe
 
@@ -59,6 +59,33 @@ def test_schema_rejects_unknown_fields_and_bad_values():
     with pytest.raises(ValueError):
         S.ObjectPlan(id="x", name="x", description="", size=(0, 1, 1))
     assert S.MaterialSpec(name="m", color=(255, 0, 0), color2=(0, 0, 0)).color == (1.0, 0.0, 0.0)
+
+
+def test_agent_runner_uses_json_grammar_and_validates_scene_schema(tmp_path):
+    class RecordingBackend(ScriptedBackend):
+        def generate(self, prompt, **kwargs):
+            self.response_format = kwargs["response_format"]
+            return super().generate(prompt, **kwargs)
+
+    backend = RecordingBackend({"reviewer": {"approved": True, "findings": []}})
+    result = AgentRunner(backend, tmp_path / "calls.jsonl", config()).ask("reviewer", "Review the scene.", S.Review)
+
+    assert result.approved
+    response_format = backend.response_format
+    assert response_format["type"] == "json_object"
+    assert "findings" in response_format["schema"]["properties"]
+    assert "$defs" in response_format["schema"]
+
+    def contains_size_bound(value):
+        if isinstance(value, dict):
+            return bool({"minLength", "maxLength", "minItems", "maxItems"} & value.keys()) or any(
+                contains_size_bound(item) for item in value.values()
+            )
+        if isinstance(value, list):
+            return any(contains_size_bound(item) for item in value)
+        return False
+
+    assert not contains_size_bound(response_format["schema"])
 
 
 def test_attach_places_a_part_flush_on_another():

@@ -3,6 +3,7 @@
 import json
 import time
 from pathlib import Path
+from typing import Any
 
 from components.llm.text import extract_json
 from components.utils.logger import logger
@@ -13,6 +14,16 @@ SYSTEM_PROMPT = (
     "Lengths are meters, angles degrees, Z is up. Object frame: origin at the centre of the base, front faces -Y, "
     "the long axis is X."
 )
+
+_GRAMMAR_SIZE_BOUNDS = {"minLength", "maxLength", "minItems", "maxItems"}
+
+
+def _grammar_schema(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _grammar_schema(item) for key, item in value.items() if key not in _GRAMMAR_SIZE_BOUNDS}
+    if isinstance(value, list):
+        return [_grammar_schema(item) for item in value]
+    return value
 
 
 class AgentError(RuntimeError):
@@ -105,7 +116,8 @@ class AgentRunner:
                     temperature=min(base_temperature + 0.15 * attempt, 1.0),
                     seed=self.config.seed + attempt,
                     stop_after_code=False,
-                    response_format={"type": "json_object", "schema": schema.model_json_schema()},
+                    # Large repeated bounds can crash llama.cpp's native grammar sampler; Pydantic still checks them.
+                    response_format={"type": "json_object", "schema": _grammar_schema(schema.model_json_schema())},
                     timeout=self.config.llm.timeout,
                     **extra,
                 )

@@ -29,6 +29,9 @@ python -m experiments.scene_generation.generate blender --run runs/room --glb   
 
 `--output runs/room.blend` also works: the run goes to `runs/room/` and it fails at once if Blender is missing.
 
+Model responses use a JSON-schema grammar, then are checked against the full Pydantic schema with retries. String and
+array length bounds are left to Pydantic because expanding them into llama.cpp's native grammar can crash its sampler.
+
 Without a model, to check the installation (replies are hand-written, the result says nothing about model quality):
 
 ```bash

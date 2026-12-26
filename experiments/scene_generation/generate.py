@@ -6,6 +6,7 @@ python -m experiments.scene_generation.generate hardware
 """
 
 import argparse
+import faulthandler
 import shutil
 import sys
 from pathlib import Path
@@ -157,4 +158,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    faulthandler.enable()
     sys.exit(main())
