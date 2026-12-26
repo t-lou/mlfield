@@ -8,12 +8,11 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from components.dataset.cached_image_batches import cache_uint8_images
 from PIL import Image, ImageOps
 from torch.utils.data import Dataset, Sampler
 from torchvision.datasets import ImageFolder
 from torchvision.datasets.folder import IMG_EXTENSIONS, has_file_allowed_extension
-
-from components.dataset.cached_image_batches import cache_uint8_images
 
 _SPLIT_NAMES = ("train", "val", "test")
 _MAX_SEARCH_DEPTH = 6  # below the data root: ``versions/2/cifar10/train`` is 4 deep

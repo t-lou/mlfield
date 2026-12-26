@@ -3,10 +3,8 @@
 import json
 import tempfile
 
-import agent
-import sandbox
-import spec
-from agent import Coder, CoderConfig, fit_prompt, sources_of_tests
+from experiments.coder import agent, sandbox, spec
+from experiments.coder.agent import Coder, CoderConfig, fit_prompt, sources_of_tests
 
 REQ = """Write slugify(text) and word_count(text).
 - slugify("Hello World") -> "hello-world"

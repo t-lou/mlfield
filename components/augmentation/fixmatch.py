@@ -11,7 +11,7 @@ Randomness comes from ``random``, which torch seeds per ``DataLoader`` worker.
 """
 
 import random
-from functools import lru_cache
+from functools import cache
 
 import numpy as np
 import torch
@@ -26,7 +26,7 @@ _ENHANCERS = {
 }
 
 
-@lru_cache(maxsize=None)
+@cache
 def _reflected(length: int, pad: int) -> np.ndarray:
     """Source index of every position of an axis of ``length`` padded by ``pad`` with reflection."""
     return np.pad(np.arange(length), pad, mode="reflect")

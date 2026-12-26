@@ -1,0 +1,718 @@
+{
+ "planner": {
+  "summary": "A room with a wooden table, four chairs, a lamp on the table and a window on the left wall.",
+  "environment": {
+   "setting": "indoor",
+   "size": [
+    5.5,
+    5.0,
+    2.7
+   ],
+   "ground": "floorboards",
+   "walls": "plaster"
+  },
+  "objects": [
+   {
+    "id": "table",
+    "name": "table",
+    "description": "wooden dining table",
+    "size": [
+     1.5,
+     1.0,
+     0.76
+    ],
+    "attributes": []
+   },
+   {
+    "id": "chair",
+    "name": "chair",
+    "description": "wooden chair with a backrest",
+    "size": [
+     0.46,
+     0.48,
+     0.95
+    ],
+    "attributes": [],
+    "quantity": 4
+   },
+   {
+    "id": "lamp",
+    "name": "lamp",
+    "description": "table lamp with a fabric shade",
+    "size": [
+     0.34,
+     0.34,
+     0.5
+    ],
+    "attributes": []
+   },
+   {
+    "id": "window",
+    "name": "window",
+    "description": "window with a cross-shaped frame",
+    "size": [
+     1.2,
+     0.14,
+     1.1
+    ],
+    "attributes": []
+   }
+  ],
+  "relations": [
+   {
+    "subject": "chair",
+    "relation": "around",
+    "target": "table",
+    "hard": true
+   },
+   {
+    "subject": "chair",
+    "relation": "facing",
+    "target": "table",
+    "hard": true
+   },
+   {
+    "subject": "lamp",
+    "relation": "on",
+    "target": "table",
+    "hard": true
+   },
+   {
+    "subject": "window",
+    "relation": "on_wall",
+    "target": "left",
+    "hard": true
+   }
+  ]
+ },
+ "reviewer": {
+  "approved": true,
+  "findings": []
+ },
+ "art": {
+  "style": "warm, simple interior",
+  "lighting": {
+   "sun_azimuth": 160,
+   "sun_elevation": 55
+  }
+ },
+ "architect:table": {
+  "components": [
+   {
+    "name": "top",
+    "description": "plank top",
+    "size": [
+     1.5,
+     1.0,
+     0.06
+    ],
+    "position": [
+     0,
+     0,
+     0.7
+    ]
+   },
+   {
+    "name": "frame",
+    "description": "apron and four tapered legs",
+    "size": [
+     1.36,
+     0.86,
+     0.7
+    ],
+    "position": [
+     0,
+     0,
+     0
+    ]
+   }
+  ]
+ },
+ "geometry:table/top": {
+  "parts": [
+   {
+    "shape": "box",
+    "name": "boards",
+    "material": "oak",
+    "position": [
+     0,
+     0,
+     0.03
+    ],
+    "size": [
+     1.5,
+     0.245,
+     0.06
+    ],
+    "bevel": 0.008,
+    "repeat": {
+     "kind": "linear",
+     "count": 4,
+     "step": [
+      0,
+      0.252,
+      0
+     ]
+    }
+   }
+  ]
+ },
+ "geometry:table/frame": {
+  "parts": [
+   {
+    "shape": "cylinder",
+    "name": "legs",
+    "material": "oak",
+    "position": [
+     0.62,
+     0.38,
+     0.35
+    ],
+    "radius": 0.03,
+    "top_radius": 0.048,
+    "height": 0.7,
+    "repeat": {
+     "kind": "mirror",
+     "axes": "xy"
+    }
+   },
+   {
+    "shape": "box",
+    "name": "long_apron",
+    "material": "oak",
+    "position": [
+     0,
+     0.38,
+     0.65
+    ],
+    "size": [
+     1.24,
+     0.03,
+     0.09
+    ],
+    "repeat": {
+     "kind": "mirror",
+     "axes": "y"
+    }
+   },
+   {
+    "shape": "box",
+    "name": "short_apron",
+    "material": "oak",
+    "position": [
+     0.62,
+     0,
+     0.65
+    ],
+    "size": [
+     0.03,
+     0.76,
+     0.09
+    ],
+    "repeat": {
+     "kind": "mirror",
+     "axes": "x"
+    }
+   }
+  ]
+ },
+ "architect:chair": {
+  "components": [
+   {
+    "name": "seat",
+    "description": "seat board",
+    "size": [
+     0.46,
+     0.44,
+     0.05
+    ],
+    "position": [
+     0,
+     0,
+     0.43
+    ]
+   },
+   {
+    "name": "legs",
+    "description": "four legs with side stretchers",
+    "size": [
+     0.42,
+     0.4,
+     0.43
+    ],
+    "position": [
+     0,
+     0,
+     0
+    ]
+   },
+   {
+    "name": "back",
+    "description": "two posts with slats",
+    "size": [
+     0.44,
+     0.06,
+     0.5
+    ],
+    "position": [
+     0,
+     0.19,
+     0.46
+    ]
+   }
+  ]
+ },
+ "geometry:chair/seat": {
+  "parts": [
+   {
+    "shape": "box",
+    "name": "board",
+    "material": "oak",
+    "position": [
+     0,
+     0,
+     0.025
+    ],
+    "size": [
+     0.46,
+     0.44,
+     0.05
+    ],
+    "bevel": 0.012
+   }
+  ]
+ },
+ "geometry:chair/legs": {
+  "parts": [
+   {
+    "shape": "cylinder",
+    "name": "legs",
+    "material": "oak",
+    "position": [
+     0.18,
+     0.17,
+     0.215
+    ],
+    "radius": 0.022,
+    "height": 0.43,
+    "repeat": {
+     "kind": "mirror",
+     "axes": "xy"
+    }
+   },
+   {
+    "shape": "box",
+    "name": "stretchers",
+    "material": "oak",
+    "position": [
+     0.18,
+     0,
+     0.14
+    ],
+    "size": [
+     0.022,
+     0.34,
+     0.025
+    ],
+    "repeat": {
+     "kind": "mirror",
+     "axes": "x"
+    }
+   }
+  ]
+ },
+ "geometry:chair/back": {
+  "parts": [
+   {
+    "shape": "box",
+    "name": "posts",
+    "material": "oak",
+    "position": [
+     0.19,
+     0,
+     0.25
+    ],
+    "size": [
+     0.04,
+     0.035,
+     0.5
+    ],
+    "bevel": 0.008,
+    "repeat": {
+     "kind": "mirror",
+     "axes": "x"
+    }
+   },
+   {
+    "shape": "box",
+    "name": "slats",
+    "material": "oak",
+    "position": [
+     0,
+     0,
+     0.3
+    ],
+    "size": [
+     0.36,
+     0.022,
+     0.07
+    ],
+    "bevel": 0.006,
+    "repeat": {
+     "kind": "linear",
+     "count": 2,
+     "step": [
+      0,
+      0,
+      0.14
+     ]
+    }
+   }
+  ]
+ },
+ "architect:lamp": {
+  "components": [
+   {
+    "name": "body",
+    "description": "turned base, stem and shade",
+    "size": [
+     0.34,
+     0.34,
+     0.5
+    ],
+    "position": [
+     0,
+     0,
+     0
+    ]
+   }
+  ]
+ },
+ "geometry:lamp/body": {
+  "parts": [
+   {
+    "shape": "revolve",
+    "name": "base",
+    "material": "brass",
+    "position": [
+     0,
+     0,
+     0
+    ],
+    "profile": [
+     [
+      0.11,
+      0
+     ],
+     [
+      0.12,
+      0.02
+     ],
+     [
+      0.04,
+      0.06
+     ],
+     [
+      0.07,
+      0.13
+     ],
+     [
+      0.02,
+      0.19
+     ]
+    ]
+   },
+   {
+    "shape": "cylinder",
+    "name": "stem",
+    "material": "brass",
+    "position": [
+     0,
+     0,
+     0.27
+    ],
+    "radius": 0.012,
+    "height": 0.18
+   },
+   {
+    "shape": "revolve",
+    "name": "shade",
+    "material": "shade",
+    "position": [
+     0,
+     0,
+     0
+    ],
+    "profile": [
+     [
+      0.17,
+      0.3
+     ],
+     [
+      0.1,
+      0.5
+     ]
+    ]
+   },
+   {
+    "shape": "ellipsoid",
+    "name": "bulb",
+    "material": "glow",
+    "position": [
+     0,
+     0,
+     0.37
+    ],
+    "size": [
+     0.07,
+     0.07,
+     0.09
+    ]
+   }
+  ]
+ },
+ "architect:window": {
+  "components": [
+   {
+    "name": "window",
+    "description": "frame, mullions, glass and sill",
+    "size": [
+     1.2,
+     0.14,
+     1.1
+    ],
+    "position": [
+     0,
+     0,
+     0
+    ]
+   }
+  ]
+ },
+ "geometry:window/window": {
+  "parts": [
+   {
+    "shape": "panel",
+    "name": "frame",
+    "material": "white_paint",
+    "position": [
+     0,
+     0,
+     0.55
+    ],
+    "width": 1.2,
+    "height": 1.1,
+    "thickness": 0.1,
+    "openings": [
+     {
+      "x": 0,
+      "z": 0,
+      "width": 1.04,
+      "height": 0.94
+     }
+    ]
+   },
+   {
+    "shape": "box",
+    "name": "upright",
+    "material": "white_paint",
+    "position": [
+     0,
+     0,
+     0.55
+    ],
+    "size": [
+     0.045,
+     0.05,
+     0.96
+    ]
+   },
+   {
+    "shape": "box",
+    "name": "crossbar",
+    "material": "white_paint",
+    "position": [
+     0,
+     0,
+     0.55
+    ],
+    "size": [
+     1.06,
+     0.05,
+     0.045
+    ]
+   },
+   {
+    "shape": "box",
+    "name": "pane",
+    "material": "glass",
+    "position": [
+     0,
+     0.012,
+     0.55
+    ],
+    "size": [
+     1.04,
+     0.008,
+     0.94
+    ]
+   },
+   {
+    "shape": "box",
+    "name": "sill",
+    "material": "white_paint",
+    "position": [
+     0,
+     -0.06,
+     0.02
+    ],
+    "size": [
+     1.28,
+     0.14,
+     0.04
+    ],
+    "bevel": 0.008
+   }
+  ]
+ },
+ "critic": {
+  "approved": true,
+  "findings": []
+ },
+ "materials": {
+  "materials": [
+   {
+    "name": "floorboards",
+    "color": [
+     0.5,
+     0.36,
+     0.22
+    ],
+    "color2": [
+     0.36,
+     0.25,
+     0.15
+    ],
+    "pattern": "grain",
+    "scale": 0.5,
+    "roughness": 0.6
+   },
+   {
+    "name": "plaster",
+    "color": [
+     0.83,
+     0.79,
+     0.71
+    ],
+    "color2": [
+     0.78,
+     0.74,
+     0.66
+    ],
+    "pattern": "noise",
+    "scale": 0.5,
+    "roughness": 0.95
+   },
+   {
+    "name": "oak",
+    "color": [
+     0.62,
+     0.43,
+     0.24
+    ],
+    "color2": [
+     0.45,
+     0.29,
+     0.16
+    ],
+    "pattern": "grain",
+    "scale": 0.25,
+    "roughness": 0.5
+   },
+   {
+    "name": "brass",
+    "color": [
+     0.72,
+     0.56,
+     0.26
+    ],
+    "color2": [
+     0.6,
+     0.45,
+     0.2
+    ],
+    "pattern": "noise",
+    "scale": 0.2,
+    "roughness": 0.3,
+    "metallic": 0.9
+   },
+   {
+    "name": "shade",
+    "color": [
+     0.93,
+     0.82,
+     0.6
+    ],
+    "color2": [
+     0.86,
+     0.74,
+     0.52
+    ],
+    "pattern": "noise",
+    "scale": 0.05,
+    "roughness": 0.9,
+    "emission": 0.25
+   },
+   {
+    "name": "glow",
+    "color": [
+     1.0,
+     0.9,
+     0.65
+    ],
+    "color2": [
+     1.0,
+     0.9,
+     0.65
+    ],
+    "pattern": "solid",
+    "scale": 0.3,
+    "roughness": 0.8,
+    "emission": 1.2
+   },
+   {
+    "name": "white_paint",
+    "color": [
+     0.88,
+     0.87,
+     0.83
+    ],
+    "color2": [
+     0.8,
+     0.79,
+     0.76
+    ],
+    "pattern": "noise",
+    "scale": 0.3,
+    "roughness": 0.5
+   },
+   {
+    "name": "glass",
+    "color": [
+     0.62,
+     0.78,
+     0.9
+    ],
+    "color2": [
+     0.62,
+     0.78,
+     0.9
+    ],
+    "pattern": "solid",
+    "scale": 0.3,
+    "roughness": 0.05,
+    "opacity": 0.6
+   }
+  ]
+ }
+}

@@ -17,7 +17,7 @@ Pipeline (``Coder.solve``)
 The verdict comes from the executed tests of the best code, it is always checked after the last repair (the old
 script reported failure after its last patch without running it), and it is written to ``logs/result.json``.
 
-    python agent.py --req requirements.txt --workspace ws
+    python -m experiments.coder.agent --req requirements.txt --workspace ws
 """
 
 import argparse
@@ -29,7 +29,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from llm_programmer import (
+from experiments.coder.llm_programmer import (
     LlamaCppBackend,
     ModelConfig,
     defined_names,
@@ -40,8 +40,8 @@ from llm_programmer import (
     imported_names,
     salvage_python,
 )
-from sandbox import TestOutcome, run_pytest
-from spec import Example, examples_to_tests, extract_examples
+from experiments.coder.sandbox import TestOutcome, run_pytest
+from experiments.coder.spec import Example, examples_to_tests, extract_examples
 
 SPEC_WEIGHT = 3  # a test from the requirements is worth three model-written ones
 _CUT_OFF = ("length", "degenerate")

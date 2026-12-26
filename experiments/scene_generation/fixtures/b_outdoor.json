@@ -1,0 +1,1123 @@
+{
+ "planner": {
+  "summary": "A weathered cabin by a river with pines and a bridge in late-afternoon sun.",
+  "environment": {
+   "setting": "outdoor",
+   "size": [
+    26,
+    22,
+    3
+   ],
+   "ground": "grass",
+   "time_of_day": "late afternoon"
+  },
+  "objects": [
+   {
+    "id": "river",
+    "name": "river",
+    "description": "narrow flowing water",
+    "size": [
+     2.6,
+     22,
+     0.1
+    ],
+    "attributes": [],
+    "kind": "ground_strip",
+    "depth": 0.6
+   },
+   {
+    "id": "cabin",
+    "name": "cabin",
+    "description": "abandoned wooden cabin, broken windows, partly damaged roof",
+    "size": [
+     5.2,
+     4.2,
+     4.2
+    ],
+    "attributes": []
+   },
+   {
+    "id": "bridge",
+    "name": "bridge",
+    "description": "small wooden bridge",
+    "size": [
+     3.8,
+     1.5,
+     1.2
+    ],
+    "attributes": []
+   },
+   {
+    "id": "pine",
+    "name": "pine tree",
+    "description": "tall pine with dense needle branches",
+    "size": [
+     2.8,
+     2.8,
+     6.0
+    ],
+    "attributes": [],
+    "quantity": 7,
+    "vary": true
+   }
+  ],
+  "relations": [
+   {
+    "subject": "cabin",
+    "relation": "next_to",
+    "target": "river",
+    "hard": true
+   },
+   {
+    "subject": "bridge",
+    "relation": "across",
+    "target": "river",
+    "hard": true
+   },
+   {
+    "subject": "pine",
+    "relation": "around",
+    "target": "cabin",
+    "hard": true
+   }
+  ]
+ },
+ "reviewer": {
+  "approved": true,
+  "findings": []
+ },
+ "art": {
+  "style": "moderately realistic, weathered, warm late sun",
+  "lighting": {
+   "sun_azimuth": 245,
+   "sun_elevation": 24,
+   "sun_color": [
+    1.0,
+    0.82,
+    0.58
+   ],
+   "sun_strength": 1.15,
+   "ambient_color": [
+    0.42,
+    0.48,
+    0.62
+   ],
+   "sky_color": [
+    0.66,
+    0.75,
+    0.9
+   ]
+  }
+ },
+ "architect:cabin": {
+  "components": [
+   {
+    "name": "floor",
+    "description": "stone plinth",
+    "size": [
+     5.2,
+     4.2,
+     0.35
+    ],
+    "position": [
+     0,
+     0,
+     0
+    ]
+   },
+   {
+    "name": "walls",
+    "description": "plank walls with window and door openings",
+    "size": [
+     4.9,
+     3.9,
+     2.4
+    ],
+    "position": [
+     0,
+     0,
+     0.35
+    ]
+   },
+   {
+    "name": "windows",
+    "description": "broken window frames and a door hanging open",
+    "size": [
+     4.3,
+     0.6,
+     2.1
+    ],
+    "position": [
+     0,
+     -2.05,
+     0.35
+    ]
+   },
+   {
+    "name": "roof",
+    "description": "gable roof of boards, some missing",
+    "size": [
+     5.6,
+     4.8,
+     1.5
+    ],
+    "position": [
+     0,
+     0,
+     2.75
+    ]
+   },
+   {
+    "name": "chimney",
+    "description": "stone chimney",
+    "size": [
+     0.6,
+     0.6,
+     1.9
+    ],
+    "position": [
+     1.5,
+     0.9,
+     2.5
+    ]
+   }
+  ]
+ },
+ "geometry:cabin/floor": {
+  "parts": [
+   {
+    "shape": "box",
+    "name": "plinth",
+    "material": "stone",
+    "position": [
+     0,
+     0,
+     0.175
+    ],
+    "size": [
+     5.2,
+     4.2,
+     0.35
+    ],
+    "bevel": 0.04,
+    "roughen": 0.02
+   }
+  ]
+ },
+ "geometry:cabin/walls": {
+  "parts": [
+   {
+    "shape": "panel",
+    "name": "front",
+    "material": "old_wood",
+    "position": [
+     0,
+     -1.87,
+     1.2
+    ],
+    "width": 4.9,
+    "openings": [
+     {
+      "x": -1.45,
+      "z": 0.1,
+      "width": 0.95,
+      "height": 0.95
+     },
+     {
+      "x": 0.15,
+      "z": -0.2,
+      "width": 1.0,
+      "height": 2.0
+     },
+     {
+      "x": 1.6,
+      "z": 0.1,
+      "width": 0.95,
+      "height": 0.95
+     }
+    ],
+    "height": 2.4,
+    "thickness": 0.16
+   },
+   {
+    "shape": "panel",
+    "name": "back",
+    "material": "old_wood",
+    "position": [
+     0,
+     1.87,
+     1.2
+    ],
+    "width": 4.9,
+    "height": 2.4,
+    "thickness": 0.16
+   },
+   {
+    "shape": "panel",
+    "name": "sides",
+    "material": "old_wood",
+    "position": [
+     2.37,
+     0,
+     1.2
+    ],
+    "width": 3.7,
+    "facing": "x",
+    "repeat": {
+     "kind": "mirror",
+     "axes": "x"
+    },
+    "openings": [
+     {
+      "x": 0,
+      "z": 0.1,
+      "width": 0.9,
+      "height": 0.9
+     }
+    ],
+    "height": 2.4,
+    "thickness": 0.16
+   },
+   {
+    "shape": "box",
+    "name": "corner_posts",
+    "material": "dark_wood",
+    "position": [
+     2.45,
+     1.92,
+     1.2
+    ],
+    "size": [
+     0.2,
+     0.2,
+     2.4
+    ],
+    "bevel": 0.03,
+    "repeat": {
+     "kind": "mirror",
+     "axes": "xy"
+    }
+   },
+   {
+    "shape": "box",
+    "name": "plank_battens",
+    "material": "dark_wood",
+    "position": [
+     0,
+     1.96,
+     1.2
+    ],
+    "size": [
+     0.07,
+     0.04,
+     2.4
+    ],
+    "repeat": {
+     "kind": "linear",
+     "count": 11,
+     "step": [
+      0.42,
+      0,
+      0
+     ],
+     "jitter": 0.04
+    }
+   },
+   {
+    "shape": "prism",
+    "name": "gable",
+    "material": "old_wood",
+    "position": [
+     2.37,
+     0,
+     2.4
+    ],
+    "points": [
+     [
+      -1.95,
+      0
+     ],
+     [
+      1.95,
+      0
+     ],
+     [
+      0,
+      1.2
+     ]
+    ],
+    "depth": 0.14,
+    "axis": "x",
+    "repeat": {
+     "kind": "mirror",
+     "axes": "x"
+    }
+   }
+  ]
+ },
+ "geometry:cabin/windows": {
+  "parts": [
+   {
+    "shape": "box",
+    "name": "left_sill",
+    "material": "dark_wood",
+    "position": [
+     -1.45,
+     0.08,
+     0.79
+    ],
+    "size": [
+     1.15,
+     0.14,
+     0.09
+    ]
+   },
+   {
+    "shape": "box",
+    "name": "left_lintel",
+    "material": "dark_wood",
+    "position": [
+     -1.45,
+     0.08,
+     1.81
+    ],
+    "size": [
+     1.15,
+     0.12,
+     0.09
+    ]
+   },
+   {
+    "shape": "box",
+    "name": "left_jambs",
+    "material": "dark_wood",
+    "position": [
+     -1.45,
+     0.09,
+     1.3
+    ],
+    "size": [
+     0.08,
+     0.1,
+     1.0
+    ],
+    "repeat": {
+     "kind": "linear",
+     "count": 2,
+     "step": [
+      1.0,
+      0,
+      0
+     ]
+    }
+   },
+   {
+    "shape": "box",
+    "name": "left_broken_bar",
+    "material": "dark_wood",
+    "position": [
+     -1.5699999999999998,
+     0.12,
+     1.33
+    ],
+    "size": [
+     0.05,
+     0.04,
+     0.75
+    ],
+    "rotation": [
+     0,
+     24,
+     0
+    ]
+   },
+   {
+    "shape": "prism",
+    "name": "left_glass_shard",
+    "material": "glass",
+    "position": [
+     -1.9,
+     0.15,
+     0.83
+    ],
+    "points": [
+     [
+      0,
+      0
+     ],
+     [
+      0.42,
+      0
+     ],
+     [
+      0.05,
+      0.5
+     ]
+    ],
+    "depth": 0.015,
+    "detached": true
+   },
+   {
+    "shape": "box",
+    "name": "right_sill",
+    "material": "dark_wood",
+    "position": [
+     1.6,
+     0.08,
+     0.79
+    ],
+    "size": [
+     1.15,
+     0.14,
+     0.09
+    ]
+   },
+   {
+    "shape": "box",
+    "name": "right_lintel",
+    "material": "dark_wood",
+    "position": [
+     1.6,
+     0.08,
+     1.81
+    ],
+    "size": [
+     1.15,
+     0.12,
+     0.09
+    ]
+   },
+   {
+    "shape": "box",
+    "name": "right_jambs",
+    "material": "dark_wood",
+    "position": [
+     1.6,
+     0.09,
+     1.3
+    ],
+    "size": [
+     0.08,
+     0.1,
+     1.0
+    ],
+    "repeat": {
+     "kind": "linear",
+     "count": 2,
+     "step": [
+      1.0,
+      0,
+      0
+     ]
+    }
+   },
+   {
+    "shape": "box",
+    "name": "right_broken_bar",
+    "material": "dark_wood",
+    "position": [
+     1.48,
+     0.12,
+     1.33
+    ],
+    "size": [
+     0.05,
+     0.04,
+     0.75
+    ],
+    "rotation": [
+     0,
+     24,
+     0
+    ]
+   },
+   {
+    "shape": "prism",
+    "name": "right_glass_shard",
+    "material": "glass",
+    "position": [
+     1.1500000000000001,
+     0.15,
+     0.83
+    ],
+    "points": [
+     [
+      0,
+      0
+     ],
+     [
+      0.42,
+      0
+     ],
+     [
+      0.05,
+      0.5
+     ]
+    ],
+    "depth": 0.015,
+    "detached": true
+   },
+   {
+    "shape": "box",
+    "name": "door_frame",
+    "material": "dark_wood",
+    "position": [
+     0.15,
+     0.09,
+     1.0
+    ],
+    "size": [
+     0.09,
+     0.12,
+     2.0
+    ],
+    "repeat": {
+     "kind": "linear",
+     "count": 2,
+     "step": [
+      1.08,
+      0,
+      0
+     ]
+    }
+   },
+   {
+    "shape": "box",
+    "name": "door_head",
+    "material": "dark_wood",
+    "position": [
+     0.15,
+     0.09,
+     2.04
+    ],
+    "size": [
+     1.2,
+     0.13,
+     0.1
+    ]
+   },
+   {
+    "shape": "box",
+    "name": "door_leaf",
+    "material": "old_wood",
+    "position": [
+     -0.13,
+     -0.12,
+     0.98
+    ],
+    "size": [
+     0.9,
+     0.07,
+     1.92
+    ],
+    "rotation": [
+     0,
+     0,
+     38
+    ],
+    "bevel": 0.01
+   }
+  ]
+ },
+ "geometry:cabin/roof": {
+  "parts": [
+   {
+    "shape": "box",
+    "name": "rear_slope",
+    "material": "shingle",
+    "position": [
+     0,
+     1.18,
+     0.7
+    ],
+    "size": [
+     5.6,
+     2.75,
+     0.1
+    ],
+    "rotation": [
+     -30,
+     0,
+     0
+    ],
+    "roughen": 0.02
+   },
+   {
+    "shape": "box",
+    "name": "front_boards",
+    "material": "shingle",
+    "position": [
+     0,
+     -1.18,
+     0.7
+    ],
+    "size": [
+     0.36,
+     2.75,
+     0.09
+    ],
+    "rotation": [
+     30,
+     0,
+     0
+    ],
+    "repeat": {
+     "kind": "linear",
+     "count": 15,
+     "step": [
+      0.375,
+      0,
+      0
+     ],
+     "jitter": 0.025,
+     "turn_jitter": 2,
+     "missing": 0.22
+    }
+   },
+   {
+    "shape": "tube",
+    "name": "rafters",
+    "material": "dark_wood",
+    "position": [
+     0,
+     0,
+     0
+    ],
+    "path": [
+     [
+      0,
+      -2.3,
+      0.02
+     ],
+     [
+      0,
+      0,
+      1.36
+     ],
+     [
+      0,
+      2.3,
+      0.02
+     ]
+    ],
+    "radius": 0.06,
+    "smooth": false,
+    "repeat": {
+     "kind": "linear",
+     "count": 6,
+     "step": [
+      1.05,
+      0,
+      0
+     ]
+    }
+   },
+   {
+    "shape": "box",
+    "name": "ridge",
+    "material": "dark_wood",
+    "position": [
+     0,
+     0,
+     1.42
+    ],
+    "size": [
+     5.7,
+     0.18,
+     0.12
+    ]
+   }
+  ]
+ },
+ "geometry:cabin/chimney": {
+  "parts": [
+   {
+    "shape": "box",
+    "name": "shaft",
+    "material": "stone",
+    "position": [
+     0,
+     0,
+     0.85
+    ],
+    "size": [
+     0.55,
+     0.55,
+     1.7
+    ],
+    "bevel": 0.04,
+    "roughen": 0.015
+   },
+   {
+    "shape": "box",
+    "name": "cap",
+    "material": "stone",
+    "position": [
+     0,
+     0,
+     1.8
+    ],
+    "size": [
+     0.72,
+     0.72,
+     0.16
+    ],
+    "bevel": 0.03
+   }
+  ]
+ },
+ "architect:bridge": {
+  "components": [
+   {
+    "name": "deck",
+    "description": "cross planks on two beams",
+    "size": [
+     3.8,
+     1.4,
+     0.3
+    ],
+    "position": [
+     0,
+     0,
+     0.1
+    ]
+   },
+   {
+    "name": "railing",
+    "description": "posts and hand rails",
+    "size": [
+     3.7,
+     1.5,
+     0.95
+    ],
+    "position": [
+     0,
+     0,
+     0.3
+    ]
+   }
+  ]
+ },
+ "geometry:bridge/deck": {
+  "parts": [
+   {
+    "shape": "box",
+    "name": "beams",
+    "material": "dark_wood",
+    "position": [
+     0,
+     0.5,
+     0.08
+    ],
+    "size": [
+     3.8,
+     0.16,
+     0.16
+    ],
+    "repeat": {
+     "kind": "mirror",
+     "axes": "y"
+    }
+   },
+   {
+    "shape": "box",
+    "name": "planks",
+    "material": "old_wood",
+    "position": [
+     0,
+     0,
+     0.2
+    ],
+    "size": [
+     0.21,
+     1.4,
+     0.08
+    ],
+    "bevel": 0.012,
+    "repeat": {
+     "kind": "linear",
+     "count": 16,
+     "step": [
+      0.238,
+      0,
+      0
+     ],
+     "jitter": 0.012,
+     "turn_jitter": 3
+    }
+   }
+  ]
+ },
+ "geometry:bridge/railing": {
+  "parts": [
+   {
+    "shape": "box",
+    "name": "posts",
+    "material": "dark_wood",
+    "position": [
+     1.72,
+     0.68,
+     0.45
+    ],
+    "size": [
+     0.11,
+     0.11,
+     0.9
+    ],
+    "bevel": 0.02,
+    "repeat": {
+     "kind": "mirror",
+     "axes": "xy"
+    }
+   },
+   {
+    "shape": "box",
+    "name": "middle_posts",
+    "material": "dark_wood",
+    "position": [
+     0,
+     0.68,
+     0.45
+    ],
+    "size": [
+     0.09,
+     0.09,
+     0.9
+    ],
+    "repeat": {
+     "kind": "mirror",
+     "axes": "y"
+    }
+   },
+   {
+    "shape": "tube",
+    "name": "rails",
+    "material": "old_wood",
+    "position": [
+     0,
+     0.68,
+     0.9
+    ],
+    "path": [
+     [
+      -1.85,
+      0,
+      0
+     ],
+     [
+      0,
+      0,
+      0.02
+     ],
+     [
+      1.85,
+      0,
+      0
+     ]
+    ],
+    "radius": 0.05,
+    "repeat": {
+     "kind": "mirror",
+     "axes": "y"
+    }
+   }
+  ]
+ },
+ "architect:pine": {
+  "components": [
+   {
+    "name": "tree",
+    "description": "trunk with whorls of needle branches",
+    "size": [
+     2.8,
+     2.8,
+     6.0
+    ],
+    "position": [
+     0,
+     0,
+     0
+    ]
+   }
+  ]
+ },
+ "geometry:pine/tree": {
+  "parts": [
+   {
+    "shape": "branching",
+    "name": "trunk",
+    "material": "bark",
+    "position": [
+     0,
+     0,
+     0
+    ],
+    "height": 6.0,
+    "radius": 0.2,
+    "levels": 1,
+    "branches": 24,
+    "angle": 92,
+    "length_ratio": 0.33,
+    "start": 0.18,
+    "upward": 0.05,
+    "leaf_material": "needles",
+    "leaf_shape": "needle",
+    "leaf_size": 0.34,
+    "leaves_per_tip": 34
+   }
+  ]
+ },
+ "critic": {
+  "approved": true,
+  "findings": []
+ },
+ "materials": {
+  "materials": [
+   {
+    "name": "grass",
+    "color": [
+     0.28,
+     0.36,
+     0.14
+    ],
+    "color2": [
+     0.42,
+     0.45,
+     0.2
+    ],
+    "pattern": "noise",
+    "scale": 0.9,
+    "roughness": 0.95
+   },
+   {
+    "name": "stone",
+    "color": [
+     0.45,
+     0.43,
+     0.4
+    ],
+    "color2": [
+     0.3,
+     0.29,
+     0.28
+    ],
+    "pattern": "cells",
+    "scale": 0.28,
+    "roughness": 0.9
+   },
+   {
+    "name": "old_wood",
+    "color": [
+     0.44,
+     0.33,
+     0.23
+    ],
+    "color2": [
+     0.27,
+     0.2,
+     0.15
+    ],
+    "pattern": "grain",
+    "scale": 0.45,
+    "roughness": 0.85
+   },
+   {
+    "name": "dark_wood",
+    "color": [
+     0.25,
+     0.18,
+     0.12
+    ],
+    "color2": [
+     0.15,
+     0.11,
+     0.08
+    ],
+    "pattern": "grain",
+    "scale": 0.35,
+    "roughness": 0.85
+   },
+   {
+    "name": "shingle",
+    "color": [
+     0.33,
+     0.24,
+     0.2
+    ],
+    "color2": [
+     0.21,
+     0.17,
+     0.15
+    ],
+    "pattern": "noise",
+    "scale": 0.25,
+    "roughness": 0.9
+   },
+   {
+    "name": "glass",
+    "color": [
+     0.62,
+     0.74,
+     0.76
+    ],
+    "color2": [
+     0.55,
+     0.66,
+     0.7
+    ],
+    "pattern": "solid",
+    "scale": 0.3,
+    "roughness": 0.1,
+    "opacity": 0.55
+   },
+   {
+    "name": "bark",
+    "color": [
+     0.3,
+     0.2,
+     0.13
+    ],
+    "color2": [
+     0.17,
+     0.11,
+     0.08
+    ],
+    "pattern": "grain",
+    "scale": 0.2,
+    "roughness": 0.95
+   },
+   {
+    "name": "needles",
+    "color": [
+     0.09,
+     0.24,
+     0.14
+    ],
+    "color2": [
+     0.17,
+     0.34,
+     0.17
+    ],
+    "pattern": "noise",
+    "scale": 0.6,
+    "roughness": 0.9
+   },
+   {
+    "name": "river",
+    "color": [
+     0.12,
+     0.3,
+     0.38
+    ],
+    "color2": [
+     0.2,
+     0.42,
+     0.48
+    ],
+    "pattern": "noise",
+    "scale": 0.8,
+    "roughness": 0.1
+   }
+  ]
+ }
+}

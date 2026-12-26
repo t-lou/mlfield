@@ -54,6 +54,8 @@ from components.utils.run import setup_run
 from components.utils.train_utils import build_amp, seed_everything
 from components.vit.deit import deit_param_groups
 from components.vit.deit_recipe import ModelEMA
+from torch.utils.data import DataLoader, Dataset
+
 from experiments.supervised_baselines.classifier.classifier import evaluate
 from experiments.supervised_baselines.classifier.classifier_model import ClassifierConfig, build_classifier, preprocess
 from experiments.supervised_baselines.training_utils import (
@@ -61,7 +63,6 @@ from experiments.supervised_baselines.training_utils import (
     latest_epoch_checkpoint,
     refuse_to_overwrite,
 )
-from torch.utils.data import DataLoader, Dataset
 
 _LOG_INTERVAL_PARTS = 8  # progress lines per evaluation interval
 

@@ -1,18 +1,18 @@
 # coder
 
 Local coding agent for small models (llama.cpp / GGUF). Requirements go in; a module that passes verified tests comes
-out, and the verdict is taken from executed tests of the best code. Run from this folder.
+out, and the verdict is taken from executed tests of the best code. Run from the repository root.
 
 | File | Content |
 | --- | --- |
 | `agent.py` | the pipeline (`Coder.solve`) and CLI |
-| `llm_programmer.py` | llama.cpp backend, model catalog, hardware detection and model choice, download with mirrors |
+| `llm_programmer.py` | coder system prompt and checks on generated code; the backend, model catalog and hardware detection are in `components/llm/` |
 | `sandbox.py` | isolated execution of generated code and tests |
 | `spec.py` | tests from `a(1) -> 2` style examples in the requirements (no model needed) |
 
 ```bash
-python agent.py --req requirements.txt --workspace ws   # writes logs/result.json
-python agent.py --hardware [--n-ctx 8192]               # detected memory and the models that fit
+python -m experiments.coder.agent --req requirements.txt --workspace ws   # writes logs/result.json
+python -m experiments.coder.agent --hardware [--n-ctx 8192]               # detected memory and the models that fit
 ```
 
 Pipeline: an initial requirements review checks specificity, consistency, feasibility, and testability. An approved
@@ -31,4 +31,4 @@ on Apple Silicon (75 % from 48 GB; a raised `iogpu.wired_limit_mb` is respected)
 catalog covers 4 GB up to 48 GB machines (Qwen2.5-Coder 1.5B to 32B, Qwen3-Coder-30B-A3B); the Mac factors are
 approximations. Files already in the models folder are preferred over downloads.
 
-Tests: `python -m pytest -q` in this folder.
+Tests: `python -m pytest -q experiments/coder components/llm`.

@@ -13,6 +13,8 @@ import it (`from components.vit... import ...`), so run scripts from the reposit
 | `gaze/` | iTracker and GazeTR gaze-estimation models |
 | `generative/` | flow matching |
 | `colorization/` | Lab color-space preprocessing and color bins for colorization |
+| `llm/` | local models via llama.cpp: hardware detection, model catalogs, in-process and `llama-server` backends, code / JSON extraction |
+| `geometry/` | triangle meshes, parametric shapes, boolean cuts, checks, procedural materials, software renderer, PLY / OBJ, Blender export |
 | `augmentation/` | image, DINO, YOLO, DETR, luminance and FixMatch (RandAugment, CTAugment, Cutout) augmentation recipes (they keep experiment-specific interpolation, normalization and target handling) |
 | `dataset/` | loaders: A2D2 (labeled / unlabeled), COCO-style detection (optional masks and person keypoints), classification folders (CIFAR / ImageNet layouts) with the labeled / unlabeled views of FixMatch, image-only, point clouds, MPIIGaze, GazeCapture, cached image batches |
 | `definitions/` | config dataclasses (`TrainConfig`, BEV and mmperc parameters) |

@@ -45,10 +45,12 @@ mlfield/
 | | [`itracker`](experiments/itracker/README.md) | gaze estimation, iTracker baseline (MPIIGaze, GazeCapture), ONNX export and photo visualization |
 | Point clouds | [`ssl`](experiments/ssl/README.md) | Sonata and Point-JEPA self-supervised learning on Point Transformer V3, comparison, ONNX export, feature visualization |
 | Generative | [`grey2rgb`](experiments/grey2rgb/README.md) | grayscale-to-color reconstruction, versions v1 (CNN), v2 (hybrid), v3 (flow matching) |
+| Local LLM | [`scene_generation`](experiments/scene_generation/README.md) | text to editable 3D scene (PLY, OBJ, `.blend`) with a small llama.cpp model; not yet run with a real model |
+| | [`coder`](experiments/coder/README.md) | coding agent: requirements in, a module with verified tests out |
 | Learning projects | [`gpt`](experiments/gpt/README.md) | BERT from scratch in plain PyTorch |
 
 Shared components, tools and notes: [`components/`](components/README.md), [`tools/`](tools/README.md),
-[`notes/`](notes/README.md). Undecided code (a local coding agent, quantization notes):
+[`notes/`](notes/README.md). Undecided code (quantization notes and more):
 [`_to_clarify/`](_to_clarify/README.md).
 
 ---

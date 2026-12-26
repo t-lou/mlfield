@@ -1,0 +1,313 @@
+{
+ "planner": {
+  "summary": "A mechanical device: circular base, three curved supports and a suspended central sphere.",
+  "environment": {
+   "setting": "outdoor",
+   "size": [
+    8,
+    8,
+    3
+   ],
+   "ground": "concrete"
+  },
+  "objects": [
+   {
+    "id": "device",
+    "name": "strange mechanical device",
+    "description": "circular base, three curved supports, suspended central sphere",
+    "size": [
+     1.8,
+     1.8,
+     2.1
+    ],
+    "attributes": []
+   }
+  ]
+ },
+ "reviewer": {
+  "approved": true,
+  "findings": []
+ },
+ "art": {
+  "style": "machined metal",
+  "lighting": {
+   "sun_azimuth": 220,
+   "sun_elevation": 45
+  }
+ },
+ "architect:device": {
+  "components": [
+   {
+    "name": "base",
+    "description": "stepped circular base with bolts",
+    "size": [
+     1.8,
+     1.8,
+     0.24
+    ],
+    "position": [
+     0,
+     0,
+     0
+    ]
+   },
+   {
+    "name": "supports",
+    "description": "three curved arms meeting above",
+    "size": [
+     1.6,
+     1.6,
+     1.9
+    ],
+    "position": [
+     0,
+     0,
+     0.2
+    ]
+   },
+   {
+    "name": "sphere",
+    "description": "sphere hanging from the top on a thin rod, with rings",
+    "size": [
+     0.66,
+     0.66,
+     1.15
+    ],
+    "position": [
+     0,
+     0,
+     0.8
+    ]
+   }
+  ]
+ },
+ "geometry:device/base": {
+  "parts": [
+   {
+    "shape": "revolve",
+    "name": "plate",
+    "material": "iron",
+    "position": [
+     0,
+     0,
+     0
+    ],
+    "profile": [
+     [
+      0.9,
+      0
+     ],
+     [
+      0.9,
+      0.12
+     ],
+     [
+      0.78,
+      0.16
+     ],
+     [
+      0.7,
+      0.24
+     ],
+     [
+      0.2,
+      0.24
+     ]
+    ],
+    "segments": 40
+   },
+   {
+    "shape": "cylinder",
+    "name": "bolts",
+    "material": "brass",
+    "position": [
+     0,
+     0,
+     0.17
+    ],
+    "radius": 0.035,
+    "height": 0.06,
+    "repeat": {
+     "kind": "radial",
+     "count": 12,
+     "radius": 0.8
+    }
+   }
+  ]
+ },
+ "geometry:device/supports": {
+  "parts": [
+   {
+    "shape": "tube",
+    "name": "arms",
+    "material": "iron",
+    "position": [
+     0,
+     0,
+     0
+    ],
+    "path": [
+     [
+      0.06,
+      0,
+      0
+     ],
+     [
+      0.19,
+      0,
+      0.45
+     ],
+     [
+      0.14,
+      0,
+      1.15
+     ],
+     [
+      -0.14,
+      0,
+      1.64
+     ],
+     [
+      -0.68,
+      0,
+      1.86
+     ]
+    ],
+    "radius": 0.075,
+    "end_radius": 0.045,
+    "repeat": {
+     "kind": "radial",
+     "count": 3,
+     "radius": 0.6
+    }
+   },
+   {
+    "shape": "torus",
+    "name": "crown",
+    "material": "brass",
+    "position": [
+     0,
+     0,
+     1.86
+    ],
+    "radius": 0.1,
+    "tube_radius": 0.035
+   }
+  ]
+ },
+ "geometry:device/sphere": {
+  "parts": [
+   {
+    "shape": "ellipsoid",
+    "name": "orb",
+    "material": "brass",
+    "position": [
+     0,
+     0,
+     0.33
+    ],
+    "size": [
+     0.56,
+     0.56,
+     0.56
+    ],
+    "detached": true
+   },
+   {
+    "shape": "torus",
+    "name": "equator",
+    "material": "iron",
+    "position": [
+     0,
+     0,
+     0.33
+    ],
+    "radius": 0.3,
+    "tube_radius": 0.022
+   },
+   {
+    "shape": "torus",
+    "name": "meridian",
+    "material": "iron",
+    "position": [
+     0,
+     0,
+     0.33
+    ],
+    "radius": 0.3,
+    "tube_radius": 0.018,
+    "axis": "x"
+   },
+   {
+    "shape": "cylinder",
+    "name": "rod",
+    "material": "iron",
+    "position": [
+     0,
+     0,
+     0.87
+    ],
+    "radius": 0.012,
+    "height": 0.56
+   }
+  ]
+ },
+ "critic": {
+  "approved": true,
+  "findings": []
+ },
+ "materials": {
+  "materials": [
+   {
+    "name": "concrete",
+    "color": [
+     0.55,
+     0.54,
+     0.52
+    ],
+    "color2": [
+     0.45,
+     0.44,
+     0.43
+    ],
+    "pattern": "noise",
+    "scale": 0.6,
+    "roughness": 0.95
+   },
+   {
+    "name": "iron",
+    "color": [
+     0.26,
+     0.28,
+     0.31
+    ],
+    "color2": [
+     0.38,
+     0.26,
+     0.19
+    ],
+    "pattern": "noise",
+    "scale": 0.22,
+    "roughness": 0.45,
+    "metallic": 0.85
+   },
+   {
+    "name": "brass",
+    "color": [
+     0.78,
+     0.58,
+     0.24
+    ],
+    "color2": [
+     0.58,
+     0.44,
+     0.2
+    ],
+    "pattern": "noise",
+    "scale": 0.18,
+    "roughness": 0.3,
+    "metallic": 0.9
+   }
+  ]
+ }
+}

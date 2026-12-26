@@ -11,9 +11,10 @@ from components.cnn.baseline_train_config import FixMatchTrainConfig
 from components.cnn.wide_resnet import WIDE_RESNETS, WideResNet
 from components.dataset.classifier_dataset import ImageArrays, InfiniteSampler, find_images, labeled_split
 from components.utils.checkpoint_io import load_checkpoint
+from PIL import Image
+
 from experiments.fixmatch import fixmatch
 from experiments.supervised_baselines.classifier.classifier_model import load_classifier
-from PIL import Image
 
 
 def _image(seed=0, size=32):
