@@ -27,6 +27,19 @@ MODEL_TESTS = (
     "def test_slug_extra_spaces():\n    assert slugify('  A   b ') == 'a-b'\n\n\n"
     "def test_count_empty():\n    assert word_count('') == 0\n```"
 )
+DETAILED_REQ = (
+    "# Purpose and scope\n"
+    "Provide a Python module for converting text into a slug and counting words.\n\n"
+    "## Public API\n"
+    "- `slugify(text: str) -> str`\n"
+    "- `word_count(text: str) -> int`\n\n"
+    "## Acceptance criteria\n"
+    "- AC-1: Given `Hello World`, when slugified, then return `hello-world`.\n"
+    "- AC-2: Given `a b c`, when counted, then return `3`.\n\n"
+    "## Examples\n"
+    '- `slugify("Hello World") -> "hello-world"`\n'
+    '- `word_count("a b c") -> 3`\n'
+)
 REQUIREMENT_REVIEW = (
     "```python\n"
     + repr(
@@ -35,23 +48,26 @@ REQUIREMENT_REVIEW = (
             "analysis": "The requirement is feasible and its examples are testable.",
             "issues": [],
             "suggestions": [],
-            "detailed_requirement": REQ,
         }
     )
     + "\n```"
 )
+REQUIREMENT_REFINEMENT = "```markdown\n" + DETAILED_REQ + "\n```"
 
 
-def requirement_review(approved, analysis, issues, suggestions, detailed_requirement):
-    return "```python\n" + repr(
-        {
-            "approved": approved,
-            "analysis": analysis,
-            "issues": issues,
-            "suggestions": suggestions,
-            "detailed_requirement": detailed_requirement,
-        }
-    ) + "\n```"
+def requirement_review(approved, analysis, issues, suggestions):
+    return (
+        "```python\n"
+        + repr(
+            {
+                "approved": approved,
+                "analysis": analysis,
+                "issues": issues,
+                "suggestions": suggestions,
+            }
+        )
+        + "\n```"
+    )
 
 
 class Script:
@@ -60,6 +76,7 @@ class Script:
     def __init__(self, interface=INTERFACE, tests=MODEL_TESTS, codes=(GOOD_CODE,), repairs=()):
         self.queues = {
             "requirement_review": [REQUIREMENT_REVIEW],
+            "requirement_refinement": [REQUIREMENT_REFINEMENT],
             "API": [interface],
             "tests": [tests],
             "review": ["```python\n{'approved': True, 'issues': []}\n```"],
@@ -73,6 +90,8 @@ class Script:
         self.kw.append(kw)
         if "You are a senior requirements analyst" in prompt:
             kind = "requirement_review"
+        elif "Rewrite this approved requirement" in prompt:
+            kind = "requirement_refinement"
         elif "List the public API" in prompt:
             kind = "API"
         elif "Write a SHORT pytest" in prompt:
@@ -148,40 +167,43 @@ def test_good_candidate_passes_and_everything_is_written(tmp_path):
     backend = Script()
     result = solve(tmp_path, backend)
     assert result.status == "passed" and result.ok and result.passed == result.total == 4
-    assert result.rounds == 0 and result.llm_calls == 5  # requirement review, interface, tests, test review, candidate
+    assert result.rounds == 0 and result.llm_calls == 6  # review, refinement, interface, tests, review, candidate
     ws = tmp_path / "ws"
     assert "def slugify" in (ws / "src" / "module.py").read_text()
-    assert (ws / "detailed_req").read_text() == REQ
+    assert (ws / "detailed_req").read_text() == DETAILED_REQ
     assert json.loads((ws / "logs" / "requirement_review.json").read_text())["approved"] is True
     assert (ws / "tests" / "test_spec.py").exists() and (ws / "tests" / "test_model.py").exists()
     assert json.loads((ws / "logs" / "result.json").read_text())["status"] == "passed"
-    assert len((ws / "logs" / "llm_calls.jsonl").read_text().splitlines()) == 5
+    assert len((ws / "logs" / "llm_calls.jsonl").read_text().splitlines()) == 6
     assert json.loads((ws / "logs" / "test_review.json").read_text()) == [
         {"attempt": 1, "approved": True, "issues": []}
     ]
     assert MODEL_TESTS.removeprefix("```python\n").removesuffix("```") in backend.prompts_of("Accepted tests")[0]
     # the requirement text comes first in every prompt: the same prefix is reused from the model's cache
-    downstream = [p for p in backend.prompts if "You are a senior requirements analyst" not in p]
-    assert all(p.startswith("Requirements:\n" + REQ) for p in downstream)
+    downstream = [
+        p
+        for p in backend.prompts
+        if "You are a senior requirements analyst" not in p and "Rewrite this approved requirement" not in p
+    ]
+    assert all(p.startswith("Requirements:\n" + DETAILED_REQ) for p in downstream)
 
 
 def test_best_of_several_candidates_is_selected_without_repair(tmp_path):
     result = solve(tmp_path, Script(codes=(WRONG_CODE, GOOD_CODE)), n_candidates=2)
-    assert result.status == "passed" and result.rounds == 0 and result.llm_calls == 6
+    assert result.status == "passed" and result.rounds == 0 and result.llm_calls == 7
 
 
 def test_refined_requirement_is_saved_and_used_for_all_downstream_prompts(tmp_path):
     detailed = (
-        "Purpose: normalize whitespace-separated words into a lowercase hyphenated slug and count words.\n"
-        "Public API: `slugify(text: str)` and `word_count(text: str)`.\n"
-        "Acceptance criteria:\n"
-        "- AC-1: Given 'Hello World', when slugified, then return 'hello-world'.\n"
-        "- AC-2: Given 'a b c', when counted, then return 3.\n"
+        "# Purpose and scope\nNormalize text and count whitespace-separated words.\n\n"
+        "## Public API\n`slugify(text: str) -> str`; `word_count(text: str) -> int`.\n\n"
+        "## Acceptance criteria\n"
+        "- AC-1: Given `Hello World`, when slugified, then return `hello-world`.\n"
+        "- AC-2: Given `a b c`, when counted, then return `3`.\n"
     )
     backend = Script()
-    backend.queues["requirement_review"] = [
-        requirement_review(True, "The scope and outputs are testable.", [], [], detailed)
-    ]
+    backend.queues["requirement_review"] = [requirement_review(True, "The scope and outputs are testable.", [], [])]
+    backend.queues["requirement_refinement"] = ["```markdown\n" + detailed + "\n```"]
 
     result = Coder(tmp_path / "ws", backend, CoderConfig()).solve(REQ)
 
@@ -189,7 +211,11 @@ def test_refined_requirement_is_saved_and_used_for_all_downstream_prompts(tmp_pa
     assert (tmp_path / "ws" / "req" / "requirements.txt").read_text() == REQ
     assert (tmp_path / "ws" / "detailed_req").read_text() == detailed
     assert "slugify('Hello World') == 'hello-world'" in (tmp_path / "ws" / "tests" / "test_spec.py").read_text()
-    downstream = [p for p in backend.prompts if "You are a senior requirements analyst" not in p]
+    downstream = [
+        p
+        for p in backend.prompts
+        if "You are a senior requirements analyst" not in p and "Rewrite this approved requirement" not in p
+    ]
     assert downstream and all(p.startswith("Requirements:\n" + detailed) for p in downstream)
 
 
@@ -203,7 +229,6 @@ def test_unclear_requirement_is_rejected_with_analysis_and_suggestions(tmp_path)
             "The date and greeting behavior cannot be tested consistently as written.",
             ["The timezone and accepted date formats are unspecified."],
             ["Choose a timezone and define which date formats are permitted."],
-            invented_draft,
         )
     ]
 
@@ -227,9 +252,93 @@ def test_missing_public_api_is_rejected_even_if_model_approves(tmp_path):
     result = Coder(tmp_path / "ws", backend).solve("The function should greet the supplied name.")
 
     assert result.status == "failed"
-    assert "public function or class name is missing" in result.message
+    assert "public API name or signature is missing" in result.message
     assert "Provide the required function/class name" in result.message
     assert not backend.prompts_of("List the public API")
+
+
+def test_updated_specific_requirement_overrides_stale_reviewer_findings(tmp_path):
+    req = (
+        "Given a name, `say_hi(name: str) -> str` returns a casual greeting with the current date in CET. "
+        'For example, output may be like "Hi Max, today is 3rd of May, have a nice day" or '
+        '"Hello Max, today is 2026-05-03". Select a greeting randomly each time.'
+    )
+    refined = (
+        "# Purpose and scope\nReturn a casual greeting for the supplied name with the current CET date.\n\n"
+        "## Public API\n`say_hi(name: str) -> str`\n\n"
+        "## Behavioral rules\nSelect a greeting randomly; tests may control the random source.\n\n"
+        "## Illustrative examples\n"
+        '"Hi Max, today is 3rd of May, have a nice day" or "Hello Max, today is 2026-05-03".\n\n'
+        "## Acceptance criteria\n"
+        "- AC-1: Given a name, when `say_hi` is called, then include the name and current CET date.\n"
+        "- AC-2: Given controlled randomness, when `say_hi` is called, then use the selected greeting.\n"
+    )
+    backend = Script()
+    backend.queues["requirement_review"] = [
+        requirement_review(
+            False,
+            "The function signature, examples, timezone, date format, random behavior, and input handling "
+            "are missing or unclear.",
+            [
+                "Missing function signature",
+                "Ambiguous examples",
+                "Lack of clarity on how to handle timezones",
+                "The exact date format is not specified.",
+                "The random source is not specified or controlled.",
+                "The function does not specify how it handles an empty name.",
+                "The public API name is missing from the source or refinement.",
+            ],
+            [
+                "Provide a clear function signature",
+                "Clarify the examples with specific dates",
+                "Specify the timezone",
+                "Specify the exact date format",
+                "Specify and control the random source",
+                "Handle an empty name",
+                "Provide the function name",
+            ],
+        )
+    ]
+    backend.queues["requirement_refinement"] = ["```markdown\n" + refined + "\n```"]
+
+    coder = Coder(tmp_path / "ws", backend)
+    detailed = coder._review_requirement(req)
+
+    review = json.loads((tmp_path / "ws" / "logs" / "requirement_review.json").read_text())
+    assert detailed == refined.rstrip() + "\n"
+    assert review["approved"] is True and review["issues"] == [] and review["suggestions"] == []
+    assert "say_hi(name: str) -> str" in detailed and "CET" in detailed
+    assert len(backend.prompts_of("Rewrite this approved requirement")) == 1
+
+
+def test_refinement_restores_source_facts_and_acceptance_criteria_omitted_by_model(tmp_path):
+    req = (
+        "For a name, return a casual and friendly greeting with time in CET and vary it randomly. "
+        'An example is "Hello Max, 2026-05-03". Use `say_hi(name: str) -> str`.'
+    )
+    generated = "```markdown\n# Specification\n## Exact Public API\n\nProvide a greeting for the supplied name.\n```"
+    backend = Script()
+    backend.queues["requirement_refinement"] = [generated]
+
+    detailed = Coder(tmp_path / "ws", backend)._refine_requirement(req)
+
+    assert "`say_hi(name: str) -> str`" in detailed
+    assert "## Exact Public API\n`say_hi(name: str) -> str`" in detailed
+    assert "`CET`" in detailed
+    assert '"Hello Max, 2026-05-03"' in detailed
+    assert all(phrase in detailed.casefold() for phrase in ("given a name", "when `say_hi` is called", "then"))
+
+
+def test_refinement_gwt_fallback_does_not_invent_unspecified_behavior(tmp_path):
+    req = "For a name, return a greeting. Use `greet(name: str) -> str`."
+    backend = Script()
+    backend.queues["requirement_refinement"] = ["```markdown\n# Specification\nA greeting function.\n```"]
+
+    detailed = Coder(tmp_path / "ws", backend)._refine_requirement(req)
+
+    criterion = next(line for line in detailed.splitlines() if "AC-1" in line)
+    assert "includes the name" in criterion
+    assert not any(term in criterion for term in ("date", "CET", "casual", "friendly", "random"))
 
 
 def test_repair_gets_full_verified_suite_and_the_last_patch_is_verified(tmp_path):
@@ -311,8 +420,13 @@ def test_exact_dynamic_output_test_is_rejected_before_review(tmp_path):
     stable = "```python\nfrom module import greet\n\n\ndef test_greet_includes_name():\n    assert 'Max' in greet('Max')\n```"
     code = "```python\ndef greet(name):\n    return f'Hello {name}, today is 2026-12-26'\n```"
     backend = Script(interface=interface, tests=unstable, codes=(code,))
-    backend.queues["requirement_review"] = [
-        requirement_review(True, "The greeting requirement is testable.", [], [], req)
+    backend.queues["requirement_review"] = [requirement_review(True, "The greeting requirement is testable.", [], [])]
+    backend.queues["requirement_refinement"] = [
+        "```markdown\n# Specification\nAPI: `greet(name: str) -> str`.\n"
+        'Examples are like "Hi Max, today is 3rd of May" or '
+        '"Hello Max, today is 2026-05-03".\n'
+        "AC-1: Given a name, when greet is called, then include it and the current date.\n"
+        "AC-2: Given randomness, when greet is called, then vary the greeting randomly.\n```"
     ]
     backend.queues["tests"] = [unstable, stable]
 
@@ -394,7 +508,7 @@ def test_time_budget_returns_the_best_code_found_so_far(tmp_path, monkeypatch):
         return generate(prompt, **kw)
 
     backend.generate = slow_generate
-    result = solve(tmp_path, backend, n_candidates=1, max_rounds=5, patience=5, max_seconds=180)
+    result = solve(tmp_path, backend, n_candidates=1, max_rounds=5, patience=5, max_seconds=240)
     assert result.status == "partial" and "time budget" in result.message
     assert "return '_'.join" in (tmp_path / "ws" / "src" / "module.py").read_text()  # best so far is still delivered
 

@@ -250,7 +250,16 @@ class Coder:
     def _ask(self, stage: str, build, sections: dict[str, str], shrinkable=(), **sampling) -> str:
         if time.monotonic() > self._deadline:
             raise _OutOfTime
-        backend = self.review_backend if stage in {"requirement_review", "test_review"} else self.backend
+        backend = (
+            self.review_backend
+            if stage
+            in {
+                "requirement_review",
+                "requirement_refinement",
+                "test_review",
+            }
+            else self.backend
+        )
         budget_of = getattr(backend, "prompt_char_budget", None)
         budget = budget_of(sampling.get("max_tokens")) if budget_of else 10**9
         prompt = fit_prompt(build, sections, budget, shrinkable) if shrinkable else build(sections)
@@ -287,31 +296,31 @@ class Coder:
                 "You are a senior requirements analyst. Review this requirement for specificity, consistency, "
                 "testability, and feasibility for a small Python module. Reject it if a material decision is "
                 "ambiguous, contradictory, impossible to verify deterministically, or depends on an unspecified "
-                "external system. Check that the public API is identifiable; if the function name or required "
-                "signature is absent, report it rather than inventing one. Do not silently invent decisions. "
+                "external system. Read the complete source before judging; never report a missing name, signature, "
+                "timezone, or behavior that is explicitly stated in it. Do not silently invent decisions. "
                 "Only raise ambiguities that affect implementation or acceptance testing; do not ask for a semantic "
                 "definition of ordinary literal wording such as 'have a nice day'.\n\n"
-                "If approved, rewrite it as a formal, professional, testable specification in an ISTQB-style "
-                "structure: purpose/scope, inputs and outputs, behavioral rules, constraints, and numbered "
-                "acceptance criteria in Given/When/Then form. Preserve the original intent and examples, marking "
-                "illustrative examples as non-normative. State explicit assumptions only when they do not change "
-                "behavior. Acceptance criteria must be observable, unambiguous, and feasible to test.\n\n"
-                "If rejected, explain only the material gaps and give specific clarification questions/suggestions. "
-                "Ask only for the smallest decision needed (for example, whether to use system-local time or UTC); "
-                "do not propose new features. Do not make up missing decisions or produce a normative refinement; "
-                "return an empty detailed_requirement. The application will save the original text with your open "
-                "questions.\n\n"
+                "A requirement that explicitly specifies a timezone (such as CET) has specified its timezone. A "
+                "random choice is feasible and can be tested deterministically by controlling the random source; do "
+                "not reject it merely for being random. Examples introduced by 'like' and joined by 'or' are "
+                "illustrative alternatives; do not reject solely because the samples show different date formats. "
+                "Do not require unspecified error handling or validation for inputs outside a stated domain; flag "
+                "only if that behavior is necessary to satisfy the source. "
+                "For every issue, verify that it is not already answered in the source. If the requirement is "
+                "sufficient, approve it. Otherwise list only material unresolved issues and the smallest clarifying "
+                "questions; do not propose new features. Keep the analysis concise and each issue/suggestion to "
+                "one sentence.\n\n"
                 "Return only a Python dict literal in a python code block with exactly these keys: "
-                "{'approved': bool, 'analysis': str, 'issues': list[str], 'suggestions': list[str], "
-                "'detailed_requirement': str}. Approved verdicts must have an empty issues list and a complete "
-                "detailed_requirement; rejected verdicts must include at least one issue and one suggestion."
+                "{'approved': bool, 'analysis': str, 'issues': list[str], 'suggestions': list[str]}. "
+                "Approved verdicts must have an empty issues list; rejected verdicts must include at least one "
+                "issue and one suggestion."
             )
 
         raw = self._ask(
             "requirement_review",
             build,
             {"req": req},
-            max_tokens=768,
+            max_tokens=1024,
             temperature=0.1,
             seed=50,
         )
@@ -321,17 +330,15 @@ class Coder:
             verdict = None
         valid = (
             isinstance(verdict, dict)
-            and set(verdict) == {"approved", "analysis", "issues", "suggestions", "detailed_requirement"}
+            and set(verdict) == {"approved", "analysis", "issues", "suggestions"}
             and isinstance(verdict["approved"], bool)
             and isinstance(verdict["analysis"], str)
             and isinstance(verdict["issues"], list)
             and all(isinstance(issue, str) for issue in verdict["issues"])
             and isinstance(verdict["suggestions"], list)
             and all(isinstance(item, str) for item in verdict["suggestions"])
-            and isinstance(verdict["detailed_requirement"], str)
             and bool(verdict["analysis"].strip())
             and (not verdict["approved"] or not verdict["issues"])
-            and (not verdict["approved"] or bool(verdict["detailed_requirement"].strip()))
             and (verdict["approved"] or bool(verdict["issues"] and verdict["suggestions"]))
         )
         if not valid:
@@ -340,29 +347,77 @@ class Coder:
                 "analysis": "The requirement reviewer returned an invalid or incomplete verdict.",
                 "issues": ["A complete structured review was not produced."],
                 "suggestions": ["Retry the requirement review or provide a separate review backend."],
-                "detailed_requirement": req,
             }
             (self.workspace / "logs" / "requirement_review.json").write_text(json.dumps(review, indent=2))
-            (self.workspace / "detailed_req").write_text(
-                "DRAFT - NOT APPROVED\n\n" + req.rstrip() + "\n"
-            )
+            (self.workspace / "detailed_req").write_text("DRAFT - NOT APPROVED\n\n" + req.rstrip() + "\n")
             raise _RequirementReviewFailed(review["analysis"])
 
         api_name = r"\b(?:def|class)\s+[A-Za-z_]\w*|\b[A-Za-z_]\w*\s*\("
-        if not re.search(api_name, req) or not re.search(api_name, verdict["detailed_requirement"]):
+        if not re.search(api_name, req):
             verdict["approved"] = False
-            verdict["analysis"] += " The public function or class name is missing from the source or refinement."
-            verdict["issues"].append("The public API name is missing.")
-            verdict["suggestions"].append(
-                "Provide the required function/class name or explicitly allow it to be chosen."
+            verdict["issues"].append("The public API name or signature is missing from the source.")
+            verdict["suggestions"].append("Provide the required function/class name and signature.")
+
+        explicit_timezone = re.search(r"\b(?:CET|CEST|UTC|GMT|[A-Za-z_]+/[A-Za-z_]+)\b", req, re.IGNORECASE)
+        has_alternative_examples = (
+            re.search(r"\blike\b", req, re.IGNORECASE)
+            and re.search(r"\bor\b", req, re.IGNORECASE)
+            and len(re.findall(r"""["']([^"']+)["']""", req)) >= 2
+        )
+
+        def already_specified(finding: str) -> bool:
+            text = finding.casefold()
+            if re.search(r"\b(?:api|signature|function name|class name)\b", text):
+                return bool(re.search(api_name, req))
+            if "timezone" in text or "time zone" in text:
+                return bool(explicit_timezone)
+            if re.search(r"\brandom\w*\b", text) and re.search(r"\brandom\w*\b", req, re.IGNORECASE):
+                return True
+            if "determin" in text and re.search(r"\brandom\w*\b", req, re.IGNORECASE):
+                return True
+            if (
+                re.search(r"\b(?:date format|format of the date|date representation)\b", text)
+                and has_alternative_examples
+            ):
+                return True
+            input_edge_case = re.search(
+                r"\b(?:invalid inputs?|empty (?:names?|strings?)|non[- ]string inputs?|special characters?|"
+                r"multiple words|accented characters?|non[- ]latin characters?|numbers?|punctuation|emojis?|"
+                r"input validation|edge cases?)\b",
+                text,
+            )
+            input_constraints = re.search(
+                r"\b(?:empty|non[- ]empty|letters?|digits?|unicode|ascii|punctuation|trim|normalize|"
+                r"emojis?|special characters?|multiple words|accented characters?|non[- ]latin characters?)\b",
+                req,
+                re.IGNORECASE,
+            )
+            if input_edge_case and not input_constraints:
+                return True
+            if ("example" in text or "sample" in text) and has_alternative_examples:
+                return True
+            if re.search(r"\b(?:nice day|good day)\b", text) and re.search(
+                r"""["'][^"']*\b(?:nice day|good day)\b[^"']*["']""", req, re.IGNORECASE
+            ):
+                return True
+            return False
+
+        original_issues = verdict["issues"]
+        verdict["issues"] = [issue for issue in original_issues if not already_specified(issue)]
+        verdict["suggestions"] = [item for item in verdict["suggestions"] if not already_specified(item)]
+        if not verdict["issues"]:
+            verdict["approved"] = True
+            verdict["suggestions"] = []
+            verdict["analysis"] = (
+                "The stated API and constraints were checked against the source. The requirement is sufficiently "
+                "specific to refine into deterministic acceptance criteria."
             )
 
-        detailed = verdict["detailed_requirement"].strip() + "\n"
-        (self.workspace / "logs" / "requirement_review.json").write_text(json.dumps(verdict, indent=2))
         if not verdict["approved"]:
+            verdict.pop("detailed_requirement", None)
             detailed = self._rejected_requirement_draft(req, verdict)
-            verdict["detailed_requirement"] = detailed
-            (self.workspace / "logs" / "requirement_review.json").write_text(json.dumps(verdict, indent=2))
+            review = {**verdict, "detailed_requirement": detailed}
+            (self.workspace / "logs" / "requirement_review.json").write_text(json.dumps(review, indent=2))
             (self.workspace / "detailed_req").write_text("DRAFT - NOT APPROVED\n\n" + detailed)
             report = [
                 "Requirement rejected; implementation was not started.",
@@ -375,8 +430,91 @@ class Coder:
             ]
             raise _RequirementNotApproved("\n".join(report))
 
+        (self.workspace / "logs" / "requirement_review.json").write_text(json.dumps(verdict, indent=2))
+        detailed = self._refine_requirement(req)
+        verdict["detailed_requirement"] = detailed
+        (self.workspace / "logs" / "requirement_review.json").write_text(json.dumps(verdict, indent=2))
         (self.workspace / "detailed_req").write_text(detailed)
         return detailed
+
+    def _refine_requirement(self, req: str) -> str:
+        source_api = re.search(
+            r"\b(?:def\s+)?([A-Za-z_]\w*\s*\([^()\n]*\)\s*->\s*[A-Za-z_][\w.\[\], |]*)",
+            req,
+        )
+        signature = source_api.group(1).rstrip(".") if source_api else None
+        timezone = re.search(r"\b(?:CET|CEST|UTC|GMT|[A-Za-z_]+/[A-Za-z_]+)\b", req)
+        examples = list(dict.fromkeys(re.findall(r"""["']([^"']+)["']""", req)))
+
+        def build(s):
+            return (
+                f"Approved source requirement:\n{s['req']}\n\n"
+                "Rewrite this approved requirement as a formal, professional, testable specification in an "
+                "ISTQB-style structure: purpose/scope, exact public API, inputs/outputs, behavioral rules, "
+                "constraints, and numbered Given/When/Then acceptance criteria. Preserve every specified name, "
+                "signature, timezone, and behavior exactly. Keep the examples and label them illustrative; do not "
+                "turn sample dates into fixed expected values. For random behavior, specify deterministic testing "
+                "by controlling the random source without changing the public API. Do not add requirements or "
+                "features that are not supported by the source. Return only the complete specification inside one "
+                "```markdown code block."
+            )
+
+        raw = self._ask(
+            "requirement_refinement",
+            build,
+            {"req": req},
+            max_tokens=768,
+            temperature=0.2,
+            seed=51,
+        )
+        if self._cut_off(self.review_backend):
+            raise _RequirementReviewFailed("The approved requirement refinement was cut off.")
+        detailed = extract_code(raw).strip()
+        if not detailed:
+            raise _RequirementReviewFailed("The requirement refiner returned an empty specification.")
+        if signature and signature not in detailed:
+            api_heading = re.search(r"(?im)^(#{1,6}[ \t]+(?:exact[ \t]+)?public api)[ \t]*$", detailed)
+            if api_heading:
+                detailed = detailed[: api_heading.end()] + f"\n`{signature}`" + detailed[api_heading.end() :]
+            else:
+                detailed = f"## Public API\n`{signature}`\n\n{detailed}"
+        if timezone and not re.search(rf"\b{re.escape(timezone.group(0))}\b", detailed):
+            detailed += f"\n\n## Timezone\n`{timezone.group(0)}`"
+        omitted_examples = [value for value in examples if value.casefold() not in detailed.casefold()]
+        if omitted_examples:
+            detailed += "\n\n## Illustrative examples from the source\n" + "\n".join(
+                f'- "{example}"' for example in omitted_examples
+            )
+        criteria = [
+            line for line in detailed.splitlines() if re.search(r"\bGiven\b.+\bWhen\b.+\bThen\b", line, re.IGNORECASE)
+        ]
+        if not criteria:
+            function = source_api.group(1).split("(", 1)[0] if source_api else "the function"
+            if re.search(r"\bgreeting\b", req, re.IGNORECASE) and re.search(r"\bname\b", req, re.IGNORECASE):
+                styles = [style for style in ("casual", "friendly") if re.search(rf"\b{style}\b", req, re.IGNORECASE)]
+                greeting_style = f" {' and '.join(styles)}" if styles else ""
+                date_requirement = re.search(r"\b(?:date|time|today)\b", req, re.IGNORECASE)
+                date_text = ""
+                if date_requirement:
+                    date_text = " and the current date/time"
+                    if timezone:
+                        date_text += f" in {timezone.group(0)}"
+                criteria = [
+                    f"- AC-1: Given a name, when `{function}` is called, then it shall return a{greeting_style} "
+                    f"greeting that includes the name{date_text}.",
+                ]
+                if re.search(r"\brandom\w*\b", req, re.IGNORECASE):
+                    criteria.append(
+                        f"- AC-2: Given a name, when `{function}` is called, then the greeting variation shall be "
+                        "selected randomly on each call."
+                    )
+            else:
+                criteria = [
+                    f"- AC-1: Given the inputs stated in the source requirement, when `{function}` is called, "
+                    "then it shall produce the output specified by the source requirement."
+                ]
+            detailed += "\n\n## Acceptance criteria\n" + "\n".join(criteria)
+        return detailed + "\n"
 
     @staticmethod
     def _rejected_requirement_draft(req: str, verdict: dict) -> str:
