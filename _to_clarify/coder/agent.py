@@ -23,6 +23,7 @@ script reported failure after its last patch without running it), and it is writ
 import argparse
 import ast
 import json
+import re
 import sys
 import time
 from dataclasses import asdict, dataclass, field
@@ -122,6 +123,107 @@ def sources_of_tests(tests_src: str) -> dict[str, str]:
     return out
 
 
+def _dynamic_output_issues(req: str, tests_src: str) -> list[str]:
+    """Reject exact output checks when the requirement makes the result time- or random-dependent."""
+    if not re.search(
+        r"\b(?:random\w*|variations?|vary|varies|current\s+(?:date|time)|today|"
+        r"each\s+time|every\s+time|time[- ]dependent)\b",
+        req,
+        re.IGNORECASE,
+    ):
+        return []
+    try:
+        tree = ast.parse(tests_src)
+    except SyntaxError:
+        return []
+
+    api_names = {
+        alias.asname or alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module == "module"
+        for alias in node.names
+        if alias.name != "*"
+    }
+    illustrative = re.search(r"\b(?:like|such as)\b", req, re.IGNORECASE) and re.search(r"\bor\b", req, re.IGNORECASE)
+    example_strings = set(re.findall(r"""["']([^"']+)["']""", req)) if illustrative else set()
+    issues = []
+
+    def calls_api(value: ast.AST) -> bool:
+        return any(
+            isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in api_names
+            for call in ast.walk(value)
+        )
+
+    for test in ast.walk(tree):
+        if not isinstance(test, ast.FunctionDef | ast.AsyncFunctionDef) or not test.name.startswith("test"):
+            continue
+        copies_example = any(
+            isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in example_strings
+            for node in ast.walk(test)
+        )
+        controlled = any(
+            isinstance(node, ast.Name)
+            and node.id in {"monkeypatch", "mocker", "freezegun", "freeze_time"}
+            or isinstance(node, ast.Attribute)
+            and (
+                node.attr in {"patch", "freeze_time"}
+                or node.attr in {"now", "today", "utcnow", "random", "choice", "randint", "shuffle"}
+                and isinstance(node.ctx, ast.Store)
+            )
+            or isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "setattr"
+            and any(
+                isinstance(arg, ast.Constant)
+                and arg.value in {"now", "today", "utcnow", "random", "choice", "randint", "shuffle"}
+                for arg in node.args
+            )
+            for node in ast.walk(test)
+        )
+        test_nodes = list(ast.walk(test))
+        fixed_date = any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in {"date", "datetime"}
+            and node.args
+            and all(isinstance(arg, ast.Constant) for arg in node.args)
+            for node in test_nodes
+        )
+        if calls_api(test) and fixed_date and not controlled:
+            issues.append(f"{test.name} supplies a fixed date instead of deriving or controlling the current date")
+        for node in ast.walk(test):
+            if not isinstance(node, ast.Compare):
+                continue
+            exact_check = any(isinstance(op, ast.Eq) for op in node.ops) and any(
+                calls_api(value) for value in (node.left, *node.comparators)
+            )
+            fragments = any(
+                isinstance(op, ast.In)
+                and calls_api(node.left)
+                and isinstance(value, ast.List | ast.Tuple | ast.Set)
+                and all(isinstance(item, ast.Constant) and isinstance(item.value, str) for item in value.elts)
+                and re.search(r"\bname\b", req, re.IGNORECASE)
+                and re.search(r"\b(?:date|time)\b", req, re.IGNORECASE)
+                and not any(re.search(r"\d|today|date", item.value, re.IGNORECASE) for item in value.elts)
+                for op, value in zip(node.ops, node.comparators)
+            )
+            if exact_check and (not controlled or copies_example):
+                issues.append(
+                    f"{test.name} asserts an illustrative example as an exact output"
+                    if copies_example
+                    else f"{test.name} asserts an exact output for a dynamic requirement; assert stable "
+                    "properties (such as the name and an allowed greeting/date form), or control the "
+                    "time/random source"
+                )
+                break
+            if fragments:
+                issues.append(
+                    f"{test.name} compares the complete greeting to greeting fragments, omitting its required name/date"
+                )
+                break
+    return issues
+
+
 class Coder:
     def __init__(self, workspace: str | Path, backend, config: CoderConfig | None = None, review_backend=None):
         self.workspace = Path(workspace)
@@ -210,11 +312,17 @@ class Coder:
             return (
                 f"{self._head(s)}"
                 f"Write a SHORT pytest file for this.\n\nRules:\n"
-                f"- 3 to 12 test functions, each testing ONE behaviour with 1-4 asserts.\n"
-                f"- Take expected values ONLY from the requirements, in the exact wording and format given there. "
-                f"Do not invent behaviour. Do not repeat the examples above.\n"
+                f"- 3 to 5 short test functions, each testing ONE behaviour with 1-3 asserts.\n"
+                f"- Take expected values ONLY from the requirements. Examples introduced by 'like' or 'or' are "
+                f"illustrative, not exact expected output. Do not invent behaviour or repeat the examples above.\n"
                 f"- Fixed inputs, deterministic: no randomness, no clock, no network. No loops; use "
                 f"@pytest.mark.parametrize for several inputs.\n"
+                f"- If output depends on the current date/time, derive expected date from the clock at test runtime, "
+                f"never hard-code a date. For random output, test stable properties or control the random source.\n"
+                f"- For dynamic output, do not assert one full sample string or require successive random calls "
+                f"to differ; check stable properties and allowed formats instead.\n"
+                f"- `pytest.MonkeyPatch()` is not a context manager; use `pytest.MonkeyPatch.context()` or the "
+                f"`monkeypatch` fixture.\n"
                 f"- The implementation is the module `module`: `from module import ...` (import every name you test).\n"
                 f"{s['feedback']}Return ONLY the test file in one python code block."
             )
@@ -231,7 +339,7 @@ class Coder:
                 seed=100 + 10 * index + attempt,
             )
             code = self._code(raw)
-            issues = find_test_issues(code)
+            issues = find_test_issues(code) + _dynamic_output_issues(req, code)
             if api_names and (unknown := sorted(imported_names(code) - api_names)):
                 issues.append(f"imports names that are not in the public API: {', '.join(unknown)}")
             if self._cut_off():
@@ -267,8 +375,12 @@ class Coder:
                 "You are an independent test reviewer, not the test author. Check the tests against the requirement. "
                 "Reject if a stated behavior is not tested, if an expected value or behavior is "
                 "invented, or if the file is incomplete or internally inconsistent. Do not require tests for behavior "
-                "the requirement does not specify. Be conservative: ambiguous requirements must not be turned into "
-                "guessed assertions. Return only one Python dict literal in a python code block with exactly these "
+                "the requirement does not specify. Examples introduced by 'like', 'such as', or 'or' are illustrative, "
+                "not exact required outputs. For a current-date requirement, accept an expected date derived from the "
+                "test-time clock but reject a hard-coded date. For random behavior, require stable properties or "
+                "controlled randomness. "
+                "Be conservative: ambiguous requirements must not be turned into guessed assertions. Return only one "
+                "Python dict literal in a python code block with exactly these "
                 "keys: {'approved': bool, 'issues': list[str]}. If approved, issues must be empty."
             )
 
@@ -363,7 +475,10 @@ class Coder:
                 f"{self._head(s)}Current module.py:\n```python\n{s['code']}\n```\n\n"
                 f"Accepted tests (do not alter these):\n{s['tests']}\n\n"
                 f"These tests fail ({s['summary']}):\n{s['failures']}\n\n"
-                "Fix module.py so that they pass without breaking the requirements. Do not change the tests.\n"
+                "Diagnose each failure by comparing the actual and expected values with the requirement before editing. "
+                "Do not blindly fit an implementation to an over-specific or contradictory test: preserve the "
+                "required behavior, especially time-dependent or random behavior, rather than hard-coding outcomes. "
+                "Do not change the tests.\n"
                 "No top-level side effects. Return ONLY the full updated file in one python code block."
             )
 
@@ -434,7 +549,10 @@ class Coder:
     def solve(self, req_text: str) -> SolveResult:
         started = time.monotonic()
         self._deadline = started + self.config.max_seconds
+        self.llm_calls = 0
         (self.workspace / "req" / "requirements.txt").write_text(req_text)
+        (self.workspace / "src" / "module.py").unlink(missing_ok=True)
+        (self.workspace / "logs" / "llm_calls.jsonl").write_text("")
         for name in ("test_spec.py", "test_model.py"):
             (self.workspace / "tests" / name).unlink(missing_ok=True)
         examples = extract_examples(req_text)

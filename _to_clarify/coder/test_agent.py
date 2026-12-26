@@ -200,16 +200,65 @@ def test_reviewer_rejects_incomplete_suite_then_accepts_revised_suite(tmp_path):
     ]
 
 
+def test_exact_dynamic_output_test_is_rejected_before_review(tmp_path):
+    req = (
+        'greet(name) returns a greeting with the current date. An example is "like" '
+        '"Hi Max, today is 3rd of May", or "Hello Max, today is 2026-05-03". '
+        "Vary the greeting each time it is called."
+    )
+    interface = "```python\ndef greet(name: str) -> str: ...\n```"
+    unstable = (
+        "```python\nfrom module import greet\nimport pytest\n\n"
+        "@pytest.mark.parametrize('name, expected', [('Max', 'Hi Max, today is 3rd of May')])\n"
+        "def test_greet(name, expected, monkeypatch):\n"
+        "    with monkeypatch.context() as patch:\n"
+        "        patch.setattr(datetime, 'now', lambda: None)\n"
+        "        assert greet(name) == expected\n```"
+    )
+    stable = "```python\nfrom module import greet\n\n\ndef test_greet_includes_name():\n    assert 'Max' in greet('Max')\n```"
+    code = "```python\ndef greet(name):\n    return f'Hello {name}, today is 2026-12-26'\n```"
+    backend = Script(interface=interface, tests=unstable, codes=(code,))
+    backend.queues["tests"] = [unstable, stable]
+
+    result = Coder(tmp_path / "ws", backend, CoderConfig(n_candidates=1)).solve(req)
+
+    assert result.ok
+    prompts = backend.prompts_of("Write a SHORT pytest")
+    assert len(prompts) == 2
+    assert "asserts an illustrative example as an exact output" in prompts[1]
+    assert json.loads((tmp_path / "ws" / "logs" / "test_review.json").read_text())[0]["approved"] is False
+
+
+def test_dynamic_tests_reject_fixed_dates_and_incomplete_greeting_choices():
+    req = "greet(name) returns a greeting with the current date and varies randomly each time."
+    tests = (
+        "from datetime import datetime\nfrom module import greet\n\n"
+        "def test_fixed_date():\n"
+        "    date = datetime(2023, 5, 1)\n"
+        "    assert greet('Max').startswith(date.strftime('%dth of %B, %Y'))\n\n"
+        "def test_greeting_choices():\n"
+        "    assert greet('Max') in ['Hi', 'Hello']\n"
+    )
+    issues = agent._dynamic_output_issues(req, tests)
+
+    assert any("fixed date" in issue for issue in issues)
+    assert any("omitting its required name/date" in issue for issue in issues)
+
+
 def test_unverified_tests_block_implementation(tmp_path):
     backend = Script()
     backend.queues["review"] = ["```python\n{'approved': False, 'issues': ['does not test a required behavior']}\n```"]
     stale = tmp_path / "ws" / "tests" / "test_model.py"
     stale.parent.mkdir(parents=True)
     stale.write_text("def test_stale():\n    assert False\n")
+    stale_module = tmp_path / "ws" / "src" / "module.py"
+    stale_module.parent.mkdir(parents=True)
+    stale_module.write_text("def old_result():\n    return True\n")
     result = solve(tmp_path, backend, test_attempts=1)
     assert result.status == "failed" and "code generation was not started" in result.message
     assert not backend.prompts_of("Write the Python module")
-    assert not stale.exists()
+    assert not stale.exists() and not stale_module.exists()
+    assert len((tmp_path / "ws" / "logs" / "llm_calls.jsonl").read_text().splitlines()) == result.llm_calls
 
 
 def test_reviewer_can_use_a_distinct_backend(tmp_path):

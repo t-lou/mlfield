@@ -242,6 +242,22 @@ def test_find_test_issues():
     )
 
 
+def test_find_test_issues_rejects_invalid_monkeypatch_context_manager():
+    invalid = (
+        "import pytest\nfrom module import f\n\n\n"
+        "def test_f():\n"
+        "    with pytest.MonkeyPatch() as patch:\n"
+        "        patch.setattr(f, 'value', 1)\n"
+        "        assert f() == 1\n"
+    )
+    assert any("not a context manager" in issue for issue in lp.find_test_issues(invalid))
+
+
+def test_find_test_issues_accepts_calls_through_an_import_alias():
+    source = "from module import f as fn\n\n\ndef test_f():\n    assert fn() == 1\n"
+    assert not any("do not call an imported module API" in issue for issue in lp.find_test_issues(source))
+
+
 def test_salvage_python_drops_cut_off_tail():
     assert lp.salvage_python("a = 1\ndef f():\n    return 1\nb = 'unterminated") == "a = 1\ndef f():\n    return 1\n"
     assert lp.salvage_python("def (") == ""

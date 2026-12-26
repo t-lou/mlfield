@@ -248,6 +248,39 @@ def find_test_issues(code: str, max_tests: int = MAX_TESTS) -> list[str]:
     if not imported_names(code):
         issues.append("no `from module import ...` of the tested names")
 
+    bad_monkeypatch_context = any(
+        isinstance(node, ast.With | ast.AsyncWith)
+        and any(
+            isinstance(item.context_expr, ast.Call)
+            and isinstance(item.context_expr.func, ast.Attribute)
+            and item.context_expr.func.attr == "MonkeyPatch"
+            and isinstance(item.context_expr.func.value, ast.Name)
+            and item.context_expr.func.value.id == "pytest"
+            for item in node.items
+        )
+        for node in ast.walk(tree)
+    )
+    if bad_monkeypatch_context:
+        issues.append("pytest.MonkeyPatch() is not a context manager; use pytest.MonkeyPatch.context() or the fixture")
+
+    api_names = {
+        alias.asname or alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module == "module"
+        for alias in node.names
+        if alias.name != "*"
+    }
+    no_api_call = [
+        test.name
+        for test in tests
+        if not any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in api_names
+            for node in ast.walk(test)
+        )
+    ]
+    if no_api_call:
+        issues.append(f"tests that do not call an imported module API: {', '.join(no_api_call)}")
+
     def has_check(fn) -> bool:
         return any(
             isinstance(n, ast.Assert) or (isinstance(n, ast.Attribute) and n.attr in ("raises", "warns"))
