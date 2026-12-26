@@ -1,4 +1,5 @@
-"""Configs of the supervised baselines in ``experiments/supervised_baselines`` (``yolo``, ``fast_rcnn``, ``classifier``).
+"""Configs of the supervised baselines in ``experiments/supervised_baselines`` (``yolo``, ``fast_rcnn``, ``classifier``) and of
+``experiments/fixmatch``.
 
 Each field is a command line flag (``--field-name``; booleans also ``--no-field-name``) and a key of the YAML file
 named by ``--path-config``.
@@ -129,3 +130,46 @@ class ClassifierTrainConfig:
         _check("optimizer", self.optimizer, ("adamw", "sgd"))
         _check("amp_dtype", self.amp_dtype, ("bfloat16", "float16"))
         _check("cache", self.cache, ("auto", "on", "off"))
+
+
+@dataclass
+class FixMatchTrainConfig:
+    """``experiments/fixmatch/fixmatch.py``; the defaults are the CIFAR-10 setting of arXiv:2001.07685."""
+
+    data_root: str = "./data/cifar10"  # train/ and val/ (or test/) class folders, as for classifier.py
+    unlabeled_root: str = ""  # extra unlabeled images (any folder), e.g. STL-10 ``unlabeled``
+    output_dir: str = "runs/fixmatch"
+    arch: str = "wrn_28_2"  # CIFAR-100: wrn_28_8, STL-10: wrn_37_2; or any classifier.py arch
+    image_size: int = 32
+    num_labels: int = 250  # total labeled images, the same number per class
+    label_seed: int = 0  # which images are labeled (the paper reports 5 such folds)
+    batch_size: int = 64  # labeled images per step (B)
+    mu: int = 7  # unlabeled images per labeled one; 0 = supervised baseline on the labeled images
+    steps: int = 2**20  # training steps (K)
+    eval_interval: int = 1024  # steps between evaluations and checkpoints
+    learning_rate: float = 0.03  # decays as cos(7 pi k / 16 K)
+    weight_decay: float = 5e-4  # CIFAR-100: 1e-3
+    momentum: float = 0.9
+    nesterov: bool = True
+    threshold: float = 0.95  # confidence a pseudo label needs (tau)
+    lambda_u: float = 1.0  # weight of the unlabeled loss
+    ema_decay: float = 0.999
+    strong_augment: str = "ra"  # ra (RandAugment) / cta (CTAugment)
+    flip: bool = True  # --no-flip for digits (SVHN)
+    translate: float = 0.125  # largest shift of the weak augmentation
+    amp: bool = True
+    amp_dtype: str = "bfloat16"
+    num_workers: int | None = None
+    cache_max_mb: int = 4096  # decoded images of the native size kept in memory, 0 = off
+    keep_checkpoints: int = 1  # newest epoch_<n>.pth files to keep
+    seed: int = 42
+    resume: bool = False  # continue from the newest checkpoint in output_dir
+
+    def __post_init__(self):
+        _check("strong_augment", self.strong_augment, ("ra", "cta"))
+        _check("amp_dtype", self.amp_dtype, ("bfloat16", "float16"))
+        for name in ("num_labels", "batch_size", "steps", "eval_interval", "keep_checkpoints", "image_size"):
+            if getattr(self, name) < 1:
+                raise ValueError(f"{name} must be positive, got {getattr(self, name)}")
+        if self.mu < 0 or not 0 <= self.threshold <= 1 or not 0 <= self.ema_decay < 1 or not 0 <= self.translate < 1:
+            raise ValueError("need mu >= 0, threshold in [0, 1], ema_decay and translate in [0, 1)")

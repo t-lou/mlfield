@@ -1,7 +1,8 @@
 """General image classifier for the supervised baselines, and as teacher or student in distillation experiments.
 
 ``build_classifier`` returns any torchvision classification network (``resnet50``, ``convnext_tiny``,
-``efficientnet_b0``, ``mobilenet_v3_large``, ...) or an in-house non-distilled DeiT (``deit_tiny`` / ``deit_small`` /
+``efficientnet_b0``, ``mobilenet_v3_large``, ...), a small-image Wide ResNet (``wrn_28_2`` / ``wrn_28_8`` /
+``wrn_37_2``) or an in-house non-distilled DeiT (``deit_tiny`` / ``deit_small`` /
 ``deit_base`` from ``components.vit.deit``) with its last linear layer sized for ``num_classes``. All of them map a
 normalized ``(B, 3, H, W)`` batch to logits ``(B, num_classes)``.
 
@@ -26,6 +27,7 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 import torchvision
+from components.cnn.wide_resnet import WIDE_RESNETS, WideResNet
 from components.dataset.coco_like_detection_dataset import IMAGENET_MEAN, IMAGENET_STD
 from components.utils.checkpoint_io import load_checkpoint
 from components.vit.deit import deit_base, deit_small, deit_tiny
@@ -74,23 +76,18 @@ class ClassifierConfig:
     width_mult: float = 1.0  # channel multiplier of convnet_*
 
     def __post_init__(self):
-        own = self.arch in _DEIT or self.arch in _CONVNET
+        own = self.arch in _DEIT or self.arch in _CONVNET or self.arch in WIDE_RESNETS
         if self.patch_size < 0 or self.width_mult <= 0:
             raise ValueError("patch_size must be >= 0 and width_mult > 0")
-        if self.patch_size and not own:
+        if self.patch_size and (not own or self.arch in WIDE_RESNETS):
             raise ValueError(f"patch_size is only configurable for deit_* and convnet_*, not {self.arch}")
         if self.width_mult != 1.0 and self.arch not in _CONVNET:
             raise ValueError(f"width_mult is only configurable for convnet_*, not {self.arch}")
         if self.patch_size and self.image_size % self.patch_size:
             raise ValueError(f"image_size {self.image_size} is not divisible by patch_size {self.patch_size}")
-        if (
-            self.arch not in _DEIT
-            and self.arch not in _CONVNET
-            and self.arch not in torchvision.models.list_models(module=torchvision.models)
-        ):
-            raise ValueError(
-                f"unknown arch {self.arch!r}: a torchvision classification model or one of {[*_DEIT, *_CONVNET]}"
-            )
+        if not own and self.arch not in torchvision.models.list_models(module=torchvision.models):
+            names = [*_DEIT, *_CONVNET, *WIDE_RESNETS]
+            raise ValueError(f"unknown arch {self.arch!r}: a torchvision classification model or one of {names}")
         if self.pretrained and own:
             raise ValueError("pretrained weights are only available for torchvision architectures")
         if self.pretrained and _fixed_size_kwargs(self.arch, self.image_size) and self.image_size != 224:
@@ -131,6 +128,8 @@ def build_classifier(cfg: ClassifierConfig, load_pretrained: bool = True) -> nn.
         return _DEIT[cfg.arch](num_classes=cfg.num_classes, distilled=False, base_res=cfg.image_size, **patch)
     if cfg.arch in _CONVNET:
         return ConvNet(cfg.arch, cfg.num_classes, cfg.patch_size or 4, cfg.width_mult)
+    if cfg.arch in WIDE_RESNETS:
+        return WideResNet(cfg.num_classes, *WIDE_RESNETS[cfg.arch])
     auxiliary = {"aux_logits": False} if cfg.arch in ("inception_v3", "googlenet") else {}
     if cfg.pretrained and load_pretrained:
         model = torchvision.models.get_model(cfg.arch, weights="DEFAULT")

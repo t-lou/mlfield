@@ -23,8 +23,12 @@ from PIL import Image
 from torchvision.ops import roi_align
 
 
-def cache_uint8_images(samples: list[tuple[str, int]], max_bytes: int, threads: int | None = None):
+def cache_uint8_images(
+    samples: list[tuple[str, int]], max_bytes: int, threads: int | None = None, channels_last: bool = False
+):
     """Decode ``samples`` (path, label) into ``(N, 3, H, W)`` uint8 and ``(N,)`` int64 tensors.
+
+    ``channels_last`` returns ``(N, H, W, 3)``, the decoded layout, without the second copy of the pixels.
 
     Returns ``(None, reason)`` instead when the images differ in size or would take more than ``max_bytes``; the
     image sizes are read from the file headers first, so nothing is decoded in that case.
@@ -53,7 +57,9 @@ def cache_uint8_images(samples: list[tuple[str, int]], max_bytes: int, threads: 
                 pixels[index] = np.asarray(image.convert("RGB"))
 
         list(pool.map(decode, range(len(paths)), chunksize=256))
-    images = torch.from_numpy(pixels).permute(0, 3, 1, 2).contiguous()
+    images = torch.from_numpy(pixels)
+    if not channels_last:
+        images = images.permute(0, 3, 1, 2).contiguous()
     return (images, torch.tensor([label for _, label in samples], dtype=torch.long)), ""
 
 

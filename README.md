@@ -37,6 +37,7 @@ mlfield/
 | | [`image_jepa`](experiments/image_jepa/README.md) | I-JEPA pre-training |
 | | [`unlabeled_distillation`](experiments/unlabeled_distillation/README.md) | Proteus-style distillation of DINO / DINOv2 into ViT and YOLO students |
 | Supervised baselines | [`supervised_baselines`](experiments/supervised_baselines/README.md) | YOLO, DETR, Faster R-CNN and image classifiers (transformer and CNN at equal capacity) |
+| Semi-supervised classification | [`fixmatch`](experiments/fixmatch/README.md) | FixMatch with RandAugment or CTAugment, on the supervised classifier's data and checkpoints |
 | Semi-supervised detection | [`semi_detr`](experiments/semi_detr/README.md) | EMA teacher and pseudo labels for DETR, supervised 20 % baseline |
 | | [`mixed_pl`](experiments/mixed_pl/README.md) | mixed pseudo labels (MixPL) |
 | | [`efficient_teacher`](experiments/efficient_teacher/README.md) | Efficient Teacher with Faster R-CNN or YOLOv8 |
@@ -84,7 +85,7 @@ python -m experiments.image_dino.dino --path-config experiments/image_dino/dino_
 python -m experiments.ssl.sonata --path-config experiments/ssl/sonata_config.yml
 ```
 
-Some scripts (`semi_detr`, `mixed_pl`, `efficient_teacher`, `supervised_baselines/*`) are started as files, for example
+Some scripts (`fixmatch`, `semi_detr`, `mixed_pl`, `efficient_teacher`, `supervised_baselines/*`) are started as files, for example
 `python experiments/semi_detr/train.py ...`; each experiment README shows the exact command; the classifier, for example, is
 `python experiments/supervised_baselines/classifier/classifier.py --data-root data/cifar10 --arch deit_tiny`. Configurations are YAML
 files loaded into dataclasses; a missing file is written with the defaults on first use.

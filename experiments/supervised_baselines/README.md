@@ -13,7 +13,7 @@ written with the defaults). The configs live in `components/cnn/baseline_train_c
 | `yolo_multitask/` | YOLOv8 with optional instance segmentation and person pose heads | `train` |
 | `detr/` | DETR and frozen-DINO DETR (`components.vit.detr`) | `detr`, `detr_dino`, `detr_eval`, `detr_inference`, `benchmark_speed` |
 | `fast_rcnn/` | Faster R-CNN, ResNet-FPN (torchvision parts) | `fast_rcnn` (trainer), `fast_rcnn_model` (`build_fast_rcnn`, `predict`, `load_fast_rcnn`) |
-| `classifier/` | torchvision classifiers and DeiT | `classifier` (trainer), `classifier_model` (`build_classifier`, `preprocess`, `load_classifier`) |
+| `classifier/` | torchvision classifiers, DeiT and small-image Wide ResNets (`wrn_28_2`, `wrn_28_8`, `wrn_37_2`) | `classifier` (trainer), `classifier_model` (`build_classifier`, `preprocess`, `load_classifier`) |
 
 * Detectors report COCO-style AP / AP50 with `yolo.average_precision`, so `yolo`, `fast_rcnn` and the
   `efficient_teacher` runs compare with each other (not official COCO crowd/area evaluation).
@@ -70,5 +70,7 @@ pseudo_labels = predict(detector, images_in_0_1, score_threshold=0.7)  # [(boxes
 classifier, _ = load_classifier("runs/classifier/epoch_100.pth", "cuda")  # EMA weights if the run kept them
 logits = classifier(preprocess(images_uint8))
 ```
+
+Semi-supervised training of the same classifiers: [`../fixmatch/`](../fixmatch/README.md).
 
 Tests: `python -m pytest experiments/supervised_baselines`.
