@@ -21,10 +21,7 @@ class LLMConfig:
 class LimitConfig:
     max_objects: int = 10  # distinct object types
     max_instances: int = 30
-    max_variants: int = 3  # distinct geometry per object type
-    max_depth: int = 2  # levels of component decomposition
-    max_components: int = 16  # per object
-    max_faces_component: int = 40_000
+    max_faces_object: int = 120_000
     max_faces_scene: int = 600_000
     max_llm_calls: int = 120
     max_seconds: float = 3600.0
@@ -33,9 +30,7 @@ class LimitConfig:
 @dataclass
 class RoundConfig:
     retries: int = 2  # repeated calls after an invalid answer
-    plan_reviews: int = 1
-    repairs: int = 2  # per component
-    critiques: int = 1  # text review rounds per object
+    plan_reviews: int = 0  # a second model pass over the plan; small models often make it worse
     visual: int = 1  # visual review rounds (needs vision_url)
 
 
@@ -53,7 +48,8 @@ class RenderConfig:
 @dataclass
 class SceneConfig:
     seed: int = 0
-    quality: int = 3  # 1 structure, 2 + detail and review, 3 + bevels and visual refinement
+    quality: int = 3  # how many parts the model is asked for: 1 few, 2 more, 3 most
+    environment: str = "auto"  # "auto": only what the description names; "studio", "ground", "indoor"
     output_dir: str = "runs/scene_generation"
     log_level: str = "INFO"
     llm: LLMConfig = field(default_factory=LLMConfig)
@@ -64,6 +60,8 @@ class SceneConfig:
     def __post_init__(self):
         if self.quality not in (1, 2, 3):
             raise ValueError("quality must be 1, 2 or 3")
+        if self.environment not in ("auto", "studio", "ground", "indoor"):
+            raise ValueError("environment must be auto, studio, ground or indoor")
         if self.llm.backend not in ("llama_cpp", "server", "scripted"):
             raise ValueError(f"unknown llm.backend {self.llm.backend!r}")
         if self.render.blender is False:  # YAML reads a bare ``off`` as false

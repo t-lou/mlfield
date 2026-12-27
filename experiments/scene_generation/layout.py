@@ -73,6 +73,7 @@ class Solver:
         self.strips: dict[str, Strip] = {}
         self.fixed: list[Instance] = []
         indoor = plan.environment.setting == "indoor"
+        self.walls = plan.environment.wall_sides
         w, d, _ = plan.environment.size
         if indoor:
             self.extent = (float(np.clip(w, 3, 30)), float(np.clip(d, 3, 30)))
@@ -153,6 +154,7 @@ class Solver:
         relations = self._relations_of(obj.id)
         rel = relations[0] if relations else None
         jitter = lambda s: rng.uniform(-s, s)
+        turn = lambda s: jitter(s) if obj.vary else 0.0  # manufactured things stand straight
 
         if rel and rel.relation == "on_wall" or (self.indoor and rel and rel.target in ("left", "right", "back")):
             self._on_wall(inst, rel.target if rel.target in ("left", "right", "back") else "back", number, count)
@@ -179,7 +181,7 @@ class Solver:
             def beside(attempt):
                 yy = jitter(self.extent[1] * (0.1 + attempt / 200)) if attempt or count > 1 else 0.0
                 gap = strip.width / 2 + inst.size[0] / 2 + 0.6 + rng.uniform(0, 0.05 * attempt)
-                return np.array([strip.x_at(yy) + side * gap, yy, 0.0]), jitter(12)
+                return np.array([strip.x_at(yy) + side * gap, yy, 0.0]), turn(12)
 
             self._best(inst, beside)
             return
@@ -189,10 +191,10 @@ class Solver:
 
             def free(attempt):
                 if attempt == 0 and not self.fixed:
-                    return np.zeros(3), jitter(8)
+                    return np.zeros(3), turn(8)
                 reach = min(1.0, 0.25 + attempt / 50)
                 p = np.array([jitter(half[0] * reach), jitter(half[1] * reach), 0.0])
-                return p, float(rng.uniform(0, 360) if count > 2 else jitter(15))
+                return p, float(rng.uniform(0, 360)) if obj.vary and count > 2 else turn(15)
 
             self._best(inst, free)
             return
@@ -204,7 +206,7 @@ class Solver:
             def on_top(attempt):
                 room = np.clip(t_half - own, 0, None) * 0.8
                 offset = np.zeros(2) if attempt == 0 and count == 1 else rng.uniform(-1, 1, 2) * room
-                return np.array([*(target.position[:2] + offset), 0.0]), jitter(10)
+                return np.array([*(target.position[:2] + offset), 0.0]), turn(10)
 
             self._best(inst, on_top, ignore={o.object_id for o in self.fixed} - {obj.id}, avoid_strips=False)
             z = self.height_at(target, inst.position[:2]) if self.height_at else None
@@ -212,14 +214,20 @@ class Solver:
             inst.position[2] = z + (0.5 if rel.relation == "above" else 0.0)
         elif rel.relation in ("under", "inside"):
             inst.position = target.position + (jitter(t_half[0] * 0.3), jitter(t_half[1] * 0.3), 0)
-            inst.yaw = jitter(10)
+            inst.yaw = turn(10)
         elif rel.relation == "around":
             ring = float(np.linalg.norm(t_half)) + float(own.max())
-            tall = not self.indoor and inst.size[2] > 0.8 * target.size[2]  # could hide the target
+            tall = inst.size[2] > max(1.5, 0.8 * target.size[2])  # could hide the target
             # leave the camera side open for tall things, so they do not hide the object in the middle
             arc = (np.radians(-35), np.radians(215)) if tall else (0.0, 2 * np.pi)
             gap = 0.8 if tall else 0.05
             seats = count <= 6 and not tall  # a small set may tuck under the edge of its target
+
+            def facing_target(p):  # the front (-Y) towards what it surrounds
+                if obj.vary:
+                    return float(rng.uniform(0, 360))
+                d = target.position[:2] - p
+                return float(np.degrees(np.arctan2(d[0], -d[1])))
 
             def around(attempt):
                 if seats:
@@ -228,15 +236,16 @@ class Solver:
                         side = number
                         normal = np.array([(0, -1), (1, 0), (0, 1), (-1, 0)][side], float)
                         along = np.abs(normal[::-1])
-                        dist = abs(normal @ t_half) + abs(normal @ own) * 1.05 - min(0.12, own.min() * 0.5)
+                        # a seat turned towards the target shows it its depth
+                        dist = abs(normal @ t_half) + inst.size[1] / 2 * 1.05 - min(0.12, own.min() * 0.5)
                         p = target.position[:2] + normal * (dist + attempt * 0.02) + along * jitter(0.05)
-                        return np.array([*p, 0.0]), 0.0
+                        return np.array([*p, 0.0]), float(np.degrees(np.arctan2(-normal[0], normal[1])))
                 else:
                     span = arc[1] - arc[0]
                     angle = arc[0] + span * (number + 0.5) / count + jitter(span / count * 0.45)
                 radius = ring + gap + rng.uniform(0, 0.4 + attempt * 0.05) * (1 if tall else 0.2)
                 p = target.position[:2] + radius * np.array([np.cos(angle), np.sin(angle)])
-                return np.array([*p, 0.0]), float(rng.uniform(0, 360))
+                return np.array([*p, 0.0]), facing_target(p)
 
             self._best(inst, around, ignore={rel.target} if seats else set())
         else:
@@ -254,12 +263,14 @@ class Solver:
                 slide = (
                     across * jitter(0.2 + attempt * 0.03) + across * (number - (count - 1) / 2) * 1.2 * own.max() * 2
                 )
-                return np.array([*(target.position[:2] + d * dist + slide), 0.0]), jitter(10)
+                return np.array([*(target.position[:2] + d * dist + slide), 0.0]), turn(10)
 
             self._best(inst, beside)
 
     def _on_wall(self, inst: Instance, wall: str, number: int, count: int) -> None:
         w, d = self.extent
+        if wall not in self.walls and self.walls:
+            wall = self.walls[0]
         length = d if wall in ("left", "right") else w
         along = (number + 0.5) / count * length - length / 2
         height = inst.size[2]

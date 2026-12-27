@@ -1,30 +1,32 @@
 # Architecture
 
-The model never writes code. It answers in JSON that is constrained by a grammar made from the pydantic schemas
-(`schemas.py`), and a fixed numpy engine builds the geometry from it. This replaces "generate Blender Python": no
-untrusted code to sandbox, fewer syntax failures for a small model, and the result can be validated and patched part by
-part. The cost: it can only express what the part types and operations offer.
+The model never writes code and, for constructed objects, never writes coordinates. It answers in JSON constrained by a
+grammar made from the pydantic schemas (`schemas.py`); code computes all positions.
 
 ## Stages (`pipeline.py`)
 
-| Agent | Input → output | When |
+| Call | Input → output | When |
 | --- | --- | --- |
-| `planner` | description → objects, sizes, quantities, relations (hard or soft) | always |
-| `reviewer`, `revise` | plan → findings → corrected plan (named objects may not be dropped) | `rounds.plan_reviews` |
-| `art` | style, palette, lighting | always |
-| `architect` | object → components, recursively if quality ≥ 2 | per object |
-| `geometry` | component → recipe of parts | per component |
-| `repair` | measured problems → patch of single parts; stops when the same failure repeats | `rounds.repairs` |
-| `critic` | text summary of the recipes → findings (it sees no image) | quality ≥ 2 |
-| `materials` | material names → colors and patterns | always |
-| `vision` | preview image → findings | only with `vision_url` |
+| `planner` | description → objects, sizes, quantities, relations, `assembled` or `organic` | once |
+| `reviewer`, `revise` | plan → findings → corrected plan | only with `rounds.plan_reviews` > 0 (default 0) |
+| `art` | style, palette, lighting | once |
+| `blueprint` | assembled object → solids with sizes, what each is attached to, on which side, how copies sit | per object |
+| `figure` | organic object → joints, rounded limbs between them, blobs on joints, mirroring | per object |
+| `materials` | material names → colors and patterns | once |
+| `vision` | preview → findings; named objects are described again | only with `vision_url` |
 
-Deterministic, without the model: assembly of components, layout from relations (`layout.py`), ground, walls, camera
-and light (`world.py`), geometry checks (`checks.py`), rendering, export, quality report.
+One call describes a whole object, so its pieces are designed together. An invalid answer is returned to the model with
+the reason.
 
-Recipes offer box, cylinder, ellipsoid, torus, prism, revolve, tube, panel with openings, branching and foliage, plus
-attach, repeat (linear, radial, grid, mirror), boolean cuts, taper, twist, bend and surface noise (`recipe.py`).
-Prompts contain no knowledge about particular objects; a test checks this.
+## What the code decides (`blueprint.py`, `layout.py`, `environment.py`)
+
+- Part positions from attach / side / arrange; round shapes get their direction from their extents.
+- A figure's loose pieces are joined by a thin link (and noted).
+- Each object is put on the ground and brought to its planned size.
+- Placement of objects from relations; seats face what they surround; only objects marked `vary` are turned randomly.
+- Whether there is ground or a wall, from the words of the description.
+
+No object-specific knowledge is in code or prompts (a test checks the prompts).
 
 ## Shared code
 

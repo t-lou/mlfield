@@ -2,11 +2,11 @@
 
 - **Model quality is unmeasured.** A 3-4B model may give poor proportions, miss parts or place them badly. The checks
   catch size errors, floating parts, violated relations and placeholder-like objects, not "this does not look like a X".
-- **The critic sees no image.** It reads part names and numbers. Without a vision model, recognizability is reported as
-  "not evaluated".
-- **The visual review is coarse.** A finding on an object is applied to its largest component only.
-- **Fixed geometry vocabulary.** No sculpting, no free-form surfaces beyond revolve, tube and prism, no UVs or image
-  textures. Organic shapes and characters will be crude.
+- **No self-critique without a vision model.** A wrong but valid description is built as it is.
+- **The visual review is coarse.** A finding replaces the whole description of that object.
+- **Attach rules are simple.** Parts sit on a face, at its corners, edges, in a row or a ring. No free angles (a
+  leaning backrest, a slanted brace) and no holes; use `figure` objects for curves.
+- **Figures look like mannequins.** Capsules and blobs: no faces, hands with fingers, or smooth skin.
 - **Layout is rule based.** Relations outside the list are approximated; overlaps are reduced, not guaranteed absent.
   Indoor scenes are one room with a floor and three walls.
 - **Previews are simple** (software rasterizer). `scene.ply` / `.obj` carry approximated colors; the procedural

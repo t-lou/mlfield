@@ -59,11 +59,11 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--seed", type=int)
     run.add_argument("--quality", type=int, choices=(1, 2, 3))
     run.add_argument("--plan-reviews", type=int)
-    run.add_argument("--repairs", type=int)
+    run.add_argument("--environment", choices=("auto", "studio", "ground", "indoor"))
     run.add_argument("--width", type=int)
     run.add_argument("--height", type=int)
     run.add_argument("--log-level")
-    run.add_argument("--regenerate", action="append", default=[], metavar="OBJECT[/COMPONENT]")
+    run.add_argument("--regenerate", action="append", default=[], metavar="OBJECT")
     run.add_argument("--path-config", type=Path, default=DEFAULT_CONFIG)
     run.add_argument("--set", action="append", default=[], metavar="section.key=value", dest="overrides")
     export = sub.add_parser("blender", help="build .blend (and .glb) from a finished run")
@@ -85,7 +85,7 @@ def config_from(args) -> SceneConfig:
         ("llm", "vision_url"): args.vision_url,
         ("llm", "replies"): args.replies,
         ("rounds", "plan_reviews"): args.plan_reviews,
-        ("rounds", "repairs"): args.repairs,
+        ("", "environment"): args.environment,
         ("render", "width"): args.width,
         ("render", "height"): args.height,
         ("", "seed"): args.seed,

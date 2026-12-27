@@ -12,7 +12,7 @@ from pydantic import BaseModel, ValidationError
 SYSTEM_PROMPT = (
     "You design 3D scenes as data. Reply with exactly one JSON object and nothing else. "
     "Lengths are meters, angles degrees, Z is up. Object frame: origin at the centre of the base, front faces -Y, "
-    "the long axis is X."
+    "the long axis is X. Write compact JSON without indentation."
 )
 
 _GRAMMAR_SIZE_BOUNDS = {"minLength", "maxLength", "minItems", "maxItems"}

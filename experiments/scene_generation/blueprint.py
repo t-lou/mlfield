@@ -1,0 +1,253 @@
+"""Turns an object description from the model (data, never code) into meshes.
+
+The model is never asked for coordinates of constructed objects: it names each part's extents and what it is attached
+to, and the positions are computed here. This keeps parts connected and upright by construction. Bodies and other
+organic or curved things are described as a skeleton instead (joints, limbs between them, blobs on them).
+"""
+
+from dataclasses import dataclass
+
+import numpy as np
+from components.geometry import shapes
+from components.geometry.mesh import Mesh, axis_rotation, merge, rotation_matrix
+from experiments.scene_generation import schemas as S
+
+MAX_COPIES = 200
+EMBED = 0.002  # parts overlap by this much, so that touching is not a matter of rounding
+NORMALS = {
+    "top": (2, 1),
+    "bottom": (2, -1),
+    "right": (0, 1),
+    "left": (0, -1),
+    "back": (1, 1),
+    "front": (1, -1),
+}
+ALIGN = {"left": (0, -1), "right": (0, 1), "front": (1, -1), "back": (1, 1), "bottom": (2, -1), "top": (2, 1)}
+
+
+@dataclass
+class BuiltPart:
+    name: str
+    material: str
+    mesh: Mesh
+    component: str = ""
+
+
+def _fit(mesh: Mesh, size) -> Mesh:
+    """Centred at the origin with exactly these extents."""
+    low, high = mesh.bounds()
+    return mesh.transformed(translation=-(low + high) / 2).transformed(scale=np.asarray(size) / (high - low))
+
+
+def _odd_axis(size) -> int:
+    """The axis of a round shape: the one whose extent differs from the two that are most alike."""
+    difference = [abs(np.log(size[(i + 1) % 3] / size[(i + 2) % 3])) for i in range(3)]
+    best = int(np.argmin(difference))
+    return 2 if difference[2] <= difference[best] + 1e-6 else best
+
+
+def primitive(shape: str, size, rng: np.random.Generator) -> Mesh:
+    """One shape filling a box of ``size`` (x, y, z) centred at the origin; its orientation follows from the size."""
+    size = np.asarray(size, float)
+    if shape == "box":
+        return shapes.box(size, float(min(0.012, size.min() * 0.12)))
+    if shape == "sphere":
+        return shapes.ellipsoid(size)
+    if shape == "cylinder":
+        return _fit(shapes.cylinder(0.5, 1.0, segments=24).transformed(axis_rotation("xyz"[_odd_axis(size)])), size)
+    if shape == "cone":  # the tip points up
+        return _fit(shapes.cylinder(0.5, 1.0, 0.0, segments=24), size)
+    if shape == "ring":  # flat in its thinnest direction
+        axis = int(np.argmin(size))
+        return _fit(shapes.torus(0.42, 0.08).transformed(axis_rotation("xyz"[axis])), size)
+    if shape == "wedge":  # triangular cross-section, the ridge runs along the longer horizontal side
+        mesh = shapes.prism([(-0.5, -0.5), (0.5, -0.5), (0.0, 0.5)], 1.0)
+        upright = Mesh(mesh.vertices @ np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]]).T, mesh.faces)
+        if size[0] > size[1]:
+            upright = upright.transformed(rotation_matrix((0, 0, 90)))
+        return _fit(upright, size)
+    if shape == "foliage":
+        leaf = float(np.clip(size.max() / 12, 0.02, 0.3))
+        return _fit(shapes.foliage(size, 350, leaf, "blade", rng), size)
+    raise ValueError(f"unsupported shape {shape}")
+
+
+def _offsets(part: S.Part, parent: np.ndarray, child: np.ndarray, normal: int, round_face: bool) -> list[np.ndarray]:
+    """Positions of the copies within the face (the component along ``normal`` stays zero)."""
+    u, v = [i for i in range(3) if i != normal]
+    room = np.clip((parent - child) / 2, 0, None)
+    if round_face:  # the corners of the bounding box of a disc are outside the disc
+        room = room * 0.7
+
+    def at(**values):
+        out = np.zeros(3)
+        for axis, value in values.items():
+            out[{"u": u, "v": v}[axis]] = value
+        return out
+
+    if part.arrange == "corners":
+        return [at(u=a * room[u], v=b * room[v]) for a in (-1, 1) for b in (-1, 1)]
+    if part.arrange in ("left_right", "front_back"):
+        wanted = 0 if part.arrange == "left_right" else 1
+        key, axis = ("u", u) if u == wanted else ("v", v)
+        if axis != wanted:  # a pair along the face normal makes no sense: use the other direction of the face
+            key, axis = "u", u
+        return [at(**{key: sign * room[axis]}) for sign in (-1, 1)]
+    count = max(part.count, 1)
+    if part.arrange == "row":
+        key, axis = ("u", u) if parent[u] >= parent[v] else ("v", v)
+        spread = np.linspace(-room[axis], room[axis], count) if count > 1 else [0.0]
+        return [at(**{key: float(x)}) for x in spread]
+    if part.arrange == "ring":
+        radius = max(min(parent[u] - child[u], parent[v] - child[v]) / 2, 0)
+        angles = 2 * np.pi * np.arange(count) / count
+        return [at(u=radius * np.cos(a), v=radius * np.sin(a)) for a in angles]
+    offset = np.zeros(3)
+    if part.align != "center":
+        axis, sign = ALIGN[part.align]
+        if axis != normal:
+            offset[axis] = sign * room[axis]
+    return [offset]
+
+
+def build_blueprint(blueprint: S.Blueprint, seed: int = 0) -> tuple[list[BuiltPart], list[str]]:
+    """Parts in the object frame and notes about what had to be assumed."""
+    notes: list[str] = []
+    placed: dict[str, list[np.ndarray]] = {}  # part name -> centres of its copies
+    specs: dict[str, S.Part] = {}
+    built: list[BuiltPart] = []
+    total = 0
+    for index, part in enumerate(blueprint.parts):
+        if part.name in specs:
+            raise ValueError(f"part names must be unique: '{part.name}' is used twice")
+        size = np.array([part.width, part.depth, part.height], float)
+        if index == 0:
+            centres = [np.zeros(3)]
+        else:
+            parent_name = part.attach_to
+            if parent_name not in specs:
+                parent_name = blueprint.parts[0].name
+                notes.append(f"'{part.name}' was attached to '{part.attach_to}', which does not exist yet; using the "
+                             f"main part '{parent_name}'")  # fmt: skip
+            parent = specs[parent_name]
+            parent_size = np.array([parent.width, parent.depth, parent.height], float)
+            normal, sign = NORMALS.get(part.side, (2, 1))
+            round_face = parent.shape in ("cylinder", "sphere", "cone", "ring") and (
+                parent.shape == "sphere" or _odd_axis(parent_size) == normal
+            )
+            offsets = _offsets(part, parent_size, size, normal, round_face)
+            if part.side != "inside":
+                contact = sign * ((parent_size[normal] + size[normal]) / 2 - EMBED)
+                for o in offsets:
+                    o[normal] = contact
+            centres = [c + o for c in placed[parent_name] for o in offsets]
+        total += len(centres)
+        if total > MAX_COPIES:
+            raise ValueError(f"more than {MAX_COPIES} pieces: use fewer copies")
+        specs[part.name], placed[part.name] = part, centres
+        rng = np.random.default_rng([seed, index])
+        mesh = primitive(part.shape, size, rng)
+        built.append(BuiltPart(part.name, part.material, merge([mesh.transformed(translation=c) for c in centres])))
+    return built, notes
+
+
+def build_figure(figure: S.Figure, seed: int = 0) -> tuple[list[BuiltPart], list[str]]:
+    """A body from a skeleton. ``front`` is towards the viewer (-Y); mirrored entries are repeated on the -X side."""
+    notes: list[str] = []
+    joints: dict[str, np.ndarray] = {j.name: np.array([j.side, -j.front, j.up], float) for j in figure.joints}
+    flip = np.array([-1.0, 1.0, 1.0])
+
+    def joint(name: str) -> np.ndarray:
+        if name not in joints:
+            raise ValueError(f"joint '{name}' is used but not listed in joints")
+        return joints[name]
+
+    bones = []  # (name, material, start point, end point, start radius, end radius)
+    for index, limb in enumerate(figure.limbs):
+        a, b = joint(limb.start), joint(limb.end)
+        name = f"limb_{index + 1}_{limb.start}_{limb.end}"
+        bones.append((name, limb.material, a, b, limb.start_radius, limb.end_radius))
+        if limb.mirror and (abs(a[0]) > 1e-3 or abs(b[0]) > 1e-3):
+            bones.append((f"{name}_mirrored", limb.material, a * flip, b * flip, limb.start_radius, limb.end_radius))
+    blobs = []
+    for index, blob in enumerate(figure.blobs):
+        centre = joint(blob.at)
+        size = np.array([blob.width, blob.depth, blob.height], float)
+        name = f"blob_{index + 1}_{blob.at}"
+        blobs.append((name, blob, centre, size))
+        if blob.mirror and abs(centre[0]) > 1e-3:
+            blobs.append((f"{name}_mirrored", blob, centre * flip, size))
+
+    built = []
+    for name, material, a, b, ra, rb in bones:
+        pieces = [shapes.ellipsoid((2 * ra,) * 3).transformed(translation=a)]
+        if np.linalg.norm(b - a) > 1e-4:
+            pieces.append(shapes.tube([a, b], ra, rb, sides=12, smooth=False))
+            pieces.append(shapes.ellipsoid((2 * rb,) * 3).transformed(translation=b))
+        built.append(BuiltPart(name, material, merge(pieces)))
+    for index, (name, blob, centre, size) in enumerate(blobs):
+        mesh = primitive(blob.shape, size, np.random.default_rng([seed, index]))
+        built.append(BuiltPart(name, blob.material, mesh.transformed(translation=centre)))
+    bridged = _bridge(built)
+    if bridged:
+        notes.append(f"{bridged} disconnected piece(s) of the figure were joined by a thin link")
+    return built, notes
+
+
+def _bridge(built: list[BuiltPart]) -> int:
+    """Joins pieces that do not touch: a thin link between the closest vertices of the groups."""
+    boxes = [p.mesh.bounds() for p in built]
+    groups = list(range(len(built)))
+
+    def root(i):
+        while groups[i] != i:
+            i = groups[i]
+        return i
+
+    for i in range(len(built)):
+        for j in range(i):
+            if np.all(boxes[i][0] <= boxes[j][1] + 0.01) and np.all(boxes[j][0] <= boxes[i][1] + 0.01):
+                groups[root(i)] = root(j)
+    links = 0
+    pieces = list(built)
+    while len({root(i) for i in range(len(pieces))}) > 1:
+        main = np.concatenate([p.mesh.vertices for i, p in enumerate(pieces) if root(i) == root(0)])
+        best = None
+        for i, part in enumerate(pieces):
+            if root(i) == root(0):
+                continue
+            distance = np.linalg.norm(part.mesh.vertices[:, None] - main[None, ::4], axis=2)
+            a, b = np.unravel_index(int(distance.argmin()), distance.shape)
+            if best is None or distance[a, b] < best[0]:
+                best = (distance[a, b], i, part.mesh.vertices[a], main[::4][b])
+        _, i, start, end = best
+        radius = float(np.clip(pieces[i].mesh.size().min() * 0.15, 0.004, 0.03))
+        built.append(
+            BuiltPart(f"link_{links + 1}", pieces[i].material, shapes.tube([start, end], radius, smooth=False))
+        )
+        groups[root(i)] = root(0)
+        links += 1
+    return links
+
+
+def stand_and_scale(parts: list[BuiltPart], size, uniform: bool) -> tuple[list[BuiltPart], str | None]:
+    """Puts the lowest point on z=0, centres the footprint and brings the object to its planned size.
+
+    Constructed objects are stretched per axis while that stays mild (at most a factor of 2); bodies, and objects
+    whose proportions disagree more than that, are scaled uniformly to the planned height.
+    """
+    whole = merge([p.mesh for p in parts])
+    low, high = whole.bounds()
+    centre = (low + high) / 2
+    move = -np.array([centre[0], centre[1], low[2]])
+    actual, wanted = np.maximum(high - low, 1e-3), np.asarray(size, float)
+    factors = wanted / actual
+    note = None
+    if uniform or np.any((factors > 2) | (factors < 0.5)):
+        factors = np.full(3, factors[2])
+        if not uniform:
+            note = (f"proportions differ from the plan: built {np.round(actual * factors, 2).tolist()} m, "
+                    f"planned {np.round(wanted, 2).tolist()} m")  # fmt: skip
+    for p in parts:
+        p.mesh = p.mesh.transformed(translation=move).transformed(scale=factors)
+    return parts, note

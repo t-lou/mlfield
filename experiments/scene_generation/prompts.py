@@ -15,18 +15,21 @@ Description: {description}
 
 JSON fields:
 - summary: one sentence
-- environment: setting ("indoor"|"outdoor"), size [floor width, floor depth, wall height], ground (material name),
-  walls (material name), time_of_day
+- environment: size [floor width, floor depth, wall height], ground (material name), walls (material name),
+  time_of_day
 - objects (at most {max_objects}): id, name, description (shape and condition, from the text), quantity (vague words
   like "several" mean a concrete number), size [width x, depth y, height z] of ONE, kind ("solid", or "ground_strip"
   for a long flat feature lying in the ground; its size is [width, length, 0.1]), depth (ground_strip only: how far
-  its bed is sunk below the ground, 0 if it lies flat), attributes (each stated property),
+  its bed is sunk below the ground, 0 if it lies flat),
+  build ("organic" for living bodies, plants and curved or flowing forms; "assembled" for constructed things made of
+  solid pieces), attributes (each stated property),
   vary (true if copies naturally differ in size, false for a manufactured set), explicit (true if the text names it)
 - relations: subject, relation (on, under, inside, next_to, left_of, right_of, in_front_of, behind, around, across,
   along, on_wall, above, facing), target (an object id; for on_wall: "left", "right" or "back"), hard (true if stated)
 - soft_assumptions: what you assumed; free_parameters: what may vary
 
-Every object and property in the text must appear. Do not add the floor, ground, walls or sky as objects."""
+Every object and property in the text must appear. Do not add anything the text does not name or clearly need, and
+no floor, ground, walls or sky as objects."""
 
 
 def reviewer(description: str, plan: dict) -> str:
@@ -60,97 +63,65 @@ lighting {{sun_azimuth (180 = from the camera side, 90 = from the right, 270 = f
 (low for morning or evening), sun_color [r,g,b 0..1], sun_strength 0.5..1.5, ambient_color, sky_color}}"""
 
 
-def architect(obj: dict, style: str, box, path: str, can_decompose: bool) -> str:
-    nest = (
-        "Set decompose=true only for a component that is itself made of several different sub-assemblies."
-        if can_decompose
-        else "decompose must be false."
-    )
-    return f"""Break this into its main structural components.
+_PART_COUNT = {1: "3 to 6", 2: "5 to 10", 3: "7 to 16"}
+_DETAIL = {1: "Only the main silhouette.", 2: "Include supports, frames and openings.", 3: "Include small details."}
 
-Object: {obj["name"]}. {obj["description"]} Properties: {"; ".join(obj.get("attributes", [])) or "none stated"}
-Part to break down: {path}
-Its bounding box [x, y, z]: {[round(float(v), 2) for v in box]}
+
+def _object(obj: dict) -> str:
+    stated = "; ".join(obj.get("attributes", [])) or "none stated"
+    width, depth, height = (round(float(v), 2) for v in obj["size"])
+    return f"""Object: {obj["name"]}. {obj["description"]} Properties: {stated}
+Overall size: width {width}, depth {depth}, height {height} (meters)"""
+
+
+def blueprint(obj: dict, style: str, level: int, findings: list | None = None) -> str:
+    fix = f"\nCorrect these problems of the last attempt: {_j(findings)}" if findings else ""
+    return f"""Describe how one object is put together from solid parts. Give no coordinates: say how big each part is and
+which earlier part it is attached to.
+
+{_object(obj)}
 Style: {style}
 
-JSON field components (2 to 8 in most cases), each:
-- name, description (what it looks like, how it is built, its material)
-- size [x, y, z] of one copy
-- position [x, y, z] of the centre of its base inside the box (z=0 is the bottom)
-- attach {{to: earlier component name, side: top|bottom|left|right|front|back}} to rest it against another one
-  (then position is an offset from there, usually [0,0,0])
-- repeat for identical copies, instead of listing them:
-  {{kind:"linear",count,step[x,y,z]}} | {{kind:"radial",count,radius}} | {{kind:"grid",counts[nx,ny,nz],step}} |
-  {{kind:"mirror",axes:"x"|"y"|"xy"}} (position one, the others are reflections through the centre)
-- decompose, essential
-{nest} Cover the main body, what carries it, openings, and the secondary details that make it recognizable."""
+JSON field parts ({_PART_COUNT[level]} entries). The first is the central piece that the others hang on. Each has:
+- name (unique)
+- shape: box, cylinder, cone, sphere, ring, wedge (sloped top with a ridge), foliage (mass of leaves)
+- width (left to right), depth (front to back), height (bottom to top) of ONE copy, in meters. A round shape takes its
+  direction from these: an upright rod has a large height, a flat disc a small height, a lying rod a large width.
+- material (short surface name)
+- attach_to: name of an earlier part ("" for the first)
+- side: the face of that part it sits against: top, bottom, left, right, front, back, or inside
+- arrange: one; corners (4 copies at the corners of the face); left_right or front_back (2 copies); row or ring
+  (count copies). Copies are one entry: never list the same piece several times.
+- count: only for row and ring
+- align: for arrange one, move it to an edge of the face: center, left, right, front, back, top, bottom
+
+Parts that carry the central piece are attached to its bottom. {_DETAIL[level]}
+Format example with unrelated names: {{"parts":[{{"name":"block","shape":"box","width":1,"depth":0.5,"height":0.1,
+"material":"m1","attach_to":"","side":"top","arrange":"one"}},{{"name":"peg","shape":"cylinder","width":0.1,
+"depth":0.1,"height":0.4,"material":"m1","attach_to":"block","side":"bottom","arrange":"corners"}}]}}{fix}"""
 
 
-GEOMETRY_REFERENCE = """Each part has name, shape, material (a short surface name) and position [x,y,z].
-Shapes (position is the centre unless noted):
-- box: size[x,y,z], bevel, cuts[{shape:box|cylinder|ellipsoid, size, position (from the part centre)}] for holes
-- cylinder: radius, height, top_radius (0 = cone), axis x|y|z, segments, cuts
-- ellipsoid: size[x,y,z], cuts
-- torus: radius, tube_radius, axis
-- prism: points[[u,v],...] outline in order, depth, axis (y: points are x,z; x: y,z; z: x,y). Position = outline origin.
-- revolve: profile[[radius,z],...] from bottom to top, around Z. Position = base.
-- tube: path[[x,y,z],...], radius, end_radius. For curved or slanted members; path points are relative to position.
-- panel: upright slab; width, height, thickness, facing y|x, openings[{x,z,width,height}] (from the slab centre)
-- branching: recursive branches growing up from position; height, radius, levels 1-3, branches, angle from the parent,
-  length_ratio, start (bare fraction), upward -1..1, leaf_material, leaf_shape blade|needle|disc, leaf_size,
-  leaves_per_tip
-- foliage: cloud of small cards; size[x,y,z], count, leaf_size, leaf_shape
-Optional on every part: rotation[x,y,z]; attach{to: earlier part, side} (then position is an offset from the contact);
-repeat (linear|radial|grid|mirror as for components, plus jitter, turn_jitter, size_jitter, missing = fraction left
-out, for wear and irregularity); roughen (surface noise in m), taper (top scale), twist, bend (degrees);
-detached=true if it must not touch anything."""
+def figure(obj: dict, style: str, level: int, findings: list | None = None) -> str:
+    fix = f"\nCorrect these problems of the last attempt: {_j(findings)}" if findings else ""
+    return f"""Describe one body or curved form as a skeleton: named joints, rounded limbs between joints, and blobs on joints.
 
-
-def geometry(obj: dict, component: dict, style: str, level: int) -> str:
-    detail = {
-        1: "Only the main silhouette, a few parts.",
-        2: "Include secondary structure: frames, edges, supports, openings, natural variation. Typically 4-12 parts.",
-        3: "Include secondary structure and small details: frames, trim, joints, edges, wear. Typically 5-15 parts.",
-    }[level]
-    size = [round(float(v), 2) for v in component["size"]]
-    return f"""Construct one component from generic geometry.
-
-Object: {obj["name"]}. {obj["description"]}
-Component: {component["name"]}. {component["description"]}
-The component must fill a box of size {size}, x from {-size[0] / 2:.2f} to {size[0] / 2:.2f},
-y from {-size[1] / 2:.2f} to {size[1] / 2:.2f}, z from 0 to {size[2]:.2f}. Parts must touch each other.
+{_object(obj)}
 Style: {style}
-{detail}
 
-{GEOMETRY_REFERENCE}
-JSON field: parts"""
+JSON fields:
+- joints: name, side (meters to the right of the middle, 0 on the centre line), front (meters towards the viewer),
+  up (meters above the ground; the lowest joint is near 0, the highest near the overall height)
+- limbs: start, end (joint names), start_radius, end_radius (thickness at each end), material, mirror (true to repeat
+  it on the other side: give only the right-hand one, with positive side)
+- blobs: at (joint), shape (sphere, box, cylinder, cone, ring, foliage), width, depth, height, material, mirror
 
-
-def repair(obj: dict, component: dict, recipe: dict, findings: list, history: list) -> str:
-    size = [round(float(v), 2) for v in component["size"]]
-    return f"""Fix a component with as few changes as possible.
-
-Object: {obj["name"]}. {obj["description"]}
-Required properties: {"; ".join(obj.get("attributes", [])) or "none stated"}
-Component: {component["name"]}. {component["description"]} Required box size {size}, base at z=0.
-Current parts: {_j(recipe["parts"])}
-Problems: {_j([f["message"] for f in findings])}
-Earlier attempts that did not help: {_j(history) if history else "none"}
-
-{GEOMETRY_REFERENCE}
-JSON field edits: [{{action: "replace"|"add"|"remove", name (part name), part (complete part, not for remove)}}]
-Keep the parts that are fine."""
-
-
-def critique(obj: dict, summary: list) -> str:
-    return f"""Judge from this construction data whether the object will be recognizable and plausible. You cannot see
-it; only report problems that follow from the data.
-
-Object: {obj["name"]}. {obj["description"]}
-Required properties: {"; ".join(obj.get("attributes", [])) or "none stated"}
-Components and parts (sizes in m): {_j(summary)}
-
-JSON fields: approved, findings [{{target (component name), problem, correction}}]"""
+Every limb shares a joint with another one, so that the whole is connected. Build a curve from several short limbs.
+Use real proportions: thick in the middle, thinner towards the ends. {_DETAIL[level]}
+Format example with unrelated names: {{"joints":[{{"name":"a","side":0,"front":0,"up":0}},{{"name":"b","side":0,
+"front":0,"up":0.6}},{{"name":"c","side":0.3,"front":0,"up":0.9}}],"limbs":[{{"start":"a","end":"b",
+"start_radius":0.08,"end_radius":0.06,"material":"m1","mirror":false}},{{"start":"b","end":"c","start_radius":0.05,
+"end_radius":0.03,"material":"m1","mirror":true}}],"blobs":[{{"at":"b","shape":"sphere","width":0.2,"depth":0.2,
+"height":0.2,"material":"m2"}}]}}{fix}"""
 
 
 def visual(obj_names: list, description: str) -> str:

@@ -6,11 +6,18 @@ back is +Y. Object frame: origin at the centre of the base, the front faces -Y, 
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
 Vec3 = tuple[float, float, float]
-Name = Annotated[str, Field(min_length=1, max_length=40)]
-Text = Annotated[str, Field(max_length=300)]
+
+
+def _clip(length: int):
+    """Over-long strings are shortened, not rejected: the grammar cannot enforce lengths (see ``llm.py``)."""
+    return BeforeValidator(lambda v: v[:length] if isinstance(v, str) else v)
+
+
+Name = Annotated[str, _clip(40), Field(min_length=1, max_length=40)]
+Text = Annotated[str, _clip(300), Field(max_length=300)]
 Size = Annotated[float, Field(gt=0, le=200)]
 Color = tuple[float, float, float]
 
@@ -40,6 +47,8 @@ class ObjectPlan(Strict):
     size: Vec3  # width (x), depth (y), height (z) of one instance
     kind: Literal["solid", "ground_strip"] = "solid"  # ground_strip: flat long feature lying in the ground
     depth: float = Field(0, ge=0, le=5)  # ground_strip: how far it is sunk into the ground (0: flat on it)
+    # "organic": bodies, plants, curved or free forms, built from a skeleton; "assembled": constructed from solids
+    build: Literal["assembled", "organic"]
     attributes: list[Text] = Field(default_factory=list, max_length=10)
     vary: bool = False  # copies differ in size (natural things); false for manufactured sets
     explicit: bool = True  # named by the user (hard) or inferred (soft)
@@ -65,7 +74,9 @@ class Relation(Strict):
 
 
 class Environment(Strict):
-    setting: Literal["indoor", "outdoor"] = "outdoor"
+    # decided from the words of the description (``environment.py``), not by the model
+    setting: Literal["studio", "ground", "indoor"] = "studio"
+    wall_sides: list[Literal["back", "left", "right"]] = Field(default_factory=list)
     size: Vec3 = (20.0, 20.0, 3.0)  # floor width and depth; indoor: wall height
     ground: Name = "ground"  # material name of ground / floor
     walls: Name = "wall"  # material name of the walls (indoor)
@@ -110,195 +121,60 @@ class ArtDirection(Strict):
     lighting: Lighting = Field(default_factory=Lighting)
 
 
-# ------------------------------------------------------------------------------------------------ recipes
-class Attach(Strict):
-    """Place a part against a side of another one; ``position`` then is an offset from that contact point."""
-
-    to: Name
-    side: Literal["top", "bottom", "left", "right", "front", "back"] = "top"
+# ------------------------------------------------------------------------------------------------ objects
+Side = Literal["top", "bottom", "left", "right", "front", "back", "inside"]
 
 
-class Repeat(Strict):
-    kind: Literal["linear", "radial", "grid", "mirror"]
-    count: int = Field(2, ge=1, le=200)  # linear, radial
-    step: Vec3 = (0, 0, 0)  # linear: offset between copies; grid: spacing per axis
-    counts: tuple[int, int, int] = (1, 1, 1)  # grid
-    radius: float = Field(0, ge=0, le=100)  # radial
-    axes: Literal["x", "y", "xy"] = "x"  # mirror
-    jitter: float = Field(0, ge=0, le=5)  # random position offset (m)
-    turn_jitter: float = Field(0, ge=0, le=180)  # random rotation about Z (deg)
-    size_jitter: float = Field(0, ge=0, le=0.6)  # random relative scale
-    missing: float = Field(0, ge=0, le=0.8)  # fraction of copies left out (damage, irregularity)
+class Part(Strict):
+    """One solid. All fields that decide the shape are required, so the grammar makes the model state them."""
 
-    @field_validator("counts")
-    @classmethod
-    def _counts(cls, v):
-        if not all(1 <= c <= 50 for c in v) or v[0] * v[1] * v[2] > 400:
-            raise ValueError("grid counts must be 1..50 each and at most 400 copies")
-        return v
-
-
-class Cut(Strict):
-    """A hole subtracted from a solid; position relative to the part's centre."""
-
-    shape: Literal["box", "cylinder", "ellipsoid"] = "box"
-    size: Vec3
-    position: Vec3 = (0, 0, 0)
-    rotation: Vec3 = (0, 0, 0)
-
-
-class PartBase(Strict):
     name: Name
+    shape: Literal["box", "cylinder", "cone", "sphere", "ring", "wedge", "foliage"]
+    width: Size  # left to right (x)
+    depth: Size  # front to back (y)
+    height: Size  # bottom to top (z)
     material: Name
-    position: Vec3 = (0, 0, 0)
-    rotation: Vec3 = (0, 0, 0)
-    attach: Attach | None = None
-    repeat: Repeat | None = None
-    roughen: float = Field(0, ge=0, le=1)  # surface noise amplitude in meters
-    taper: float = Field(1, ge=0, le=3)  # XY scale at the top relative to the bottom
-    twist: float = Field(0, ge=-720, le=720)  # degrees from bottom to top
-    bend: float = Field(0, ge=-180, le=180)  # degrees, bends +Z towards +X
-    detached: bool = False  # true if it intentionally touches nothing
+    attach_to: str  # name of an earlier part, "" for the first
+    side: Side
+    arrange: Literal["one", "corners", "left_right", "front_back", "row", "ring"]
+    count: int = Field(1, ge=1, le=60)  # row, ring
+    align: Literal["center", "left", "right", "front", "back", "top", "bottom"] = "center"
 
 
-class Box(PartBase):
-    shape: Literal["box"]
-    size: Vec3
-    bevel: float = Field(0, ge=0, le=1)
-    cuts: list[Cut] = Field(default_factory=list, max_length=8)
+class Blueprint(Strict):
+    parts: list[Part] = Field(min_length=1, max_length=24)
 
 
-class Cylinder(PartBase):
-    shape: Literal["cylinder"]
-    radius: Size
-    height: Size
-    top_radius: float | None = Field(None, ge=0, le=100)
-    axis: Literal["x", "y", "z"] = "z"
-    segments: int = Field(16, ge=3, le=64)
-    cuts: list[Cut] = Field(default_factory=list, max_length=8)
-
-
-class Ellipsoid(PartBase):
-    shape: Literal["ellipsoid"]
-    size: Vec3
-    cuts: list[Cut] = Field(default_factory=list, max_length=8)
-
-
-class Torus(PartBase):
-    shape: Literal["torus"]
-    radius: Size
-    tube_radius: Size
-    axis: Literal["x", "y", "z"] = "z"
-
-
-class Prism(PartBase):
-    """Outline extruded by ``depth`` along ``axis``. axis y: points are (x, z); x: (y, z); z: (x, y)."""
-
-    shape: Literal["prism"]
-    points: list[tuple[float, float]] = Field(min_length=3, max_length=16)
-    depth: Size
-    axis: Literal["x", "y", "z"] = "y"
-    cuts: list[Cut] = Field(default_factory=list, max_length=8)
-
-
-class Revolve(PartBase):
-    shape: Literal["revolve"]
-    profile: list[tuple[float, float]] = Field(min_length=2, max_length=16)  # (radius, z) bottom to top
-    segments: int = Field(20, ge=6, le=48)
-
-
-class Tube(PartBase):
-    shape: Literal["tube"]
-    path: list[Vec3] = Field(min_length=2, max_length=12)
-    radius: Size
-    end_radius: float | None = Field(None, gt=0, le=20)
-    smooth: bool = True
-
-
-class Opening(Strict):
-    x: float  # hole centre relative to the panel centre
-    z: float
-    width: Size
-    height: Size
-
-
-class Panel(PartBase):
-    """Upright wall-like slab with rectangular openings. facing y: spans X; facing x: spans Y."""
-
-    shape: Literal["panel"]
-    width: Size
-    height: Size
-    thickness: Size
-    facing: Literal["x", "y"] = "y"
-    openings: list[Opening] = Field(default_factory=list, max_length=12)
-
-
-class Branching(PartBase):
-    """Recursive branches growing upwards from ``position``."""
-
-    shape: Literal["branching"]
-    height: Size
-    radius: Size
-    levels: int = Field(2, ge=1, le=3)
-    branches: int = Field(8, ge=2, le=24)
-    angle: float = Field(65, ge=5, le=130)
-    length_ratio: float = Field(0.45, ge=0.15, le=0.9)
-    start: float = Field(0.25, ge=0, le=0.9)
-    upward: float = Field(0.15, ge=-1, le=1)
-    leaf_material: str | None = None
-    leaf_shape: Literal["blade", "needle", "disc"] = "blade"
-    leaf_size: float = Field(0.15, gt=0, le=2)
-    leaves_per_tip: int = Field(12, ge=0, le=60)
-
-
-class Foliage(PartBase):
-    """Cloud of small cards in an ellipsoid volume (leaves, tufts, fuzz)."""
-
-    shape: Literal["foliage"]
-    size: Vec3
-    count: int = Field(200, ge=1, le=3000)
-    leaf_size: float = Field(0.15, gt=0, le=2)
-    leaf_shape: Literal["blade", "needle", "disc"] = "blade"
-
-
-Part = Annotated[
-    Box | Cylinder | Ellipsoid | Torus | Prism | Revolve | Tube | Panel | Branching | Foliage,
-    Field(discriminator="shape"),
-]
-
-
-class Recipe(Strict):
-    parts: list[Part] = Field(min_length=1, max_length=40)
-
-
-class Component(Strict):
+class Joint(Strict):
     name: Name
-    description: Text
-    size: Vec3
-    position: Vec3 = (0, 0, 0)  # centre of the component's base in the object frame
-    attach: Attach | None = None
-    repeat: Repeat | None = None
-    decompose: bool = False  # too complex to build directly: break it down further
-    essential: bool = True
-
-    @field_validator("name")
-    @classmethod
-    def _slug(cls, v):
-        return slug(v)
+    side: float = Field(ge=-20, le=20)  # to the right
+    front: float = Field(ge=-20, le=20)  # towards the viewer
+    up: float = Field(ge=-1, le=40)  # above the ground
 
 
-class Architecture(Strict):
-    components: list[Component] = Field(min_length=1, max_length=12)
+class Limb(Strict):
+    start: Name
+    end: Name
+    start_radius: float = Field(gt=0, le=5)
+    end_radius: float = Field(gt=0, le=5)
+    material: Name
+    mirror: bool  # repeat on the other side
 
 
-class Edit(Strict):
-    action: Literal["replace", "add", "remove"]
-    name: Name  # the part to replace or remove, or the name of the new part
-    part: Part | None = None
+class Blob(Strict):
+    at: Name  # joint
+    shape: Literal["sphere", "box", "cylinder", "cone", "ring", "foliage"]
+    width: Size
+    depth: Size
+    height: Size
+    material: Name
+    mirror: bool = False
 
 
-class Patch(Strict):
-    edits: list[Edit] = Field(min_length=1, max_length=8)
+class Figure(Strict):
+    joints: list[Joint] = Field(min_length=2, max_length=40)
+    limbs: list[Limb] = Field(min_length=1, max_length=30)
+    blobs: list[Blob] = Field(default_factory=list, max_length=20)
 
 
 class MaterialSpec(Strict):

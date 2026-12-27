@@ -12,8 +12,8 @@ from components.geometry.mesh import Mesh, merge, rotation_matrix, subdivide
 from components.geometry.noise import fbm
 from components.geometry.render import Camera, Light, render, save_png
 from experiments.scene_generation import schemas as S
+from experiments.scene_generation.blueprint import BuiltPart
 from experiments.scene_generation.layout import WALL_THICKNESS, Instance, Layout
-from experiments.scene_generation.recipe import BuiltPart
 
 DEFAULT_MATERIAL = Material("default", (0.6, 0.6, 0.6), (0.5, 0.5, 0.5))
 
@@ -72,7 +72,7 @@ def environment_nodes(plan: S.ScenePlan, layout: Layout, seed: int) -> list[Node
         nodes.append(Node("floor", "environment", "floor", [BuiltPart("floor", env.ground, floor)]))
         height = float(np.clip(env.size[2], 2.0, 8.0))
         walls = []
-        for wall, length in (("back", w), ("left", d), ("right", d)):
+        for wall, length in ((side, w if side == "back" else d) for side in env.wall_sides):
             holes = []
             for along, z, width, tall in layout.wall_openings.get(wall, []):
                 u = -along if wall == "right" else along  # the panel is turned to the wall it belongs to
@@ -86,7 +86,10 @@ def environment_nodes(plan: S.ScenePlan, layout: Layout, seed: int) -> list[Node
             walls.append(
                 BuiltPart(f"wall_{wall}", env.walls, mesh.transformed(rotation_matrix((0, 0, turn)), position))
             )
-        nodes.append(Node("walls", "environment", "walls", walls))
+        if walls:
+            nodes.append(Node("walls", "environment", "walls", walls))
+        return nodes
+    if env.setting == "studio":  # nothing that was not asked for
         return nodes
 
     strips = {o.id: o for o in plan.objects if o.kind == "ground_strip"}
@@ -147,7 +150,7 @@ def frame_camera(plan: S.ScenePlan, layout: Layout, nodes: list[Node], aspect: f
         corners += [(x * w / 2, y * d / 2, 0) for x in (-1, 1) for y in (-0.7, 1)]
     corners = np.array(corners)
     target = (corners.min(axis=0) + corners.max(axis=0)) / 2
-    azimuth, elevation = np.radians(-8 if indoor else -24), np.radians(33 if indoor else 22)
+    azimuth, elevation = np.radians(-8 if indoor else -24), np.radians(33 if indoor else 24)
     back = np.array([np.sin(azimuth) * np.cos(elevation), -np.cos(azimuth) * np.cos(elevation), np.sin(elevation)])
     forward = -back
     right = np.cross(forward, (0, 0, 1))

@@ -10,12 +10,12 @@ with the `bpy` wheel on Linux (Cycles, CPU), not with the Blender app on macOS. 
 ## Install
 
 ```bash
-pip install numpy pyyaml "pydantic>=2" llama-cpp-python huggingface-hub manifold3d   # Python 3.12+
+pip install numpy pyyaml "pydantic>=2" llama-cpp-python huggingface-hub   # Python 3.12+
 pip install pytest            # tests
 pip install bpy               # optional, only without a Blender installation; needs the matching Python version
 ```
 
-`manifold3d` is needed only for holes cut into shapes. Without Blender you still get PLY, OBJ, a preview PNG and the
+Without Blender you still get PLY, OBJ, a preview PNG and the
 bundle from which the `.blend` can be built later.
 
 ## Run (from the repository root)
@@ -32,16 +32,13 @@ python -m experiments.scene_generation.generate blender --run runs/room --glb   
 Model responses use a JSON-schema grammar, then are checked against the full Pydantic schema with retries. String and
 array length bounds are left to Pydantic because expanding them into llama.cpp's native grammar can crash its sampler.
 
-Without a model, to check the installation (replies are hand-written, the result says nothing about model quality):
+The scene contains only what the description names. Ground appears when the text mentions ground or landscape words,
+walls when it mentions a wall or a room (`environment.py`). Force it with `--environment studio|ground|indoor`.
 
-```bash
-python -m experiments.scene_generation.generate generate --backend scripted \
-    --replies experiments/scene_generation/fixtures/c_device.json \
-    --prompt-file experiments/scene_generation/fixtures/c_device.txt --output runs/demo
-```
+Run the same command again to resume (`--prompt` may be omitted). `--regenerate chair` discards the stored description
+of one object and asks for it again.
 
-Run the same command again to resume (`--prompt` may be omitted). `--regenerate chair` or `--regenerate chair/seat`
-discards stored results of one object or component and builds it again.
+Without a model, the tests use hand-written replies from `sample_replies.py`; they say nothing about model quality.
 
 Exit codes: 0 all measured checks passed, 3 partial or failed (see `quality_report.json`), 1 error, 2 no prompt.
 
