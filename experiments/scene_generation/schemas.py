@@ -138,6 +138,7 @@ class Part(Strict):
     side: Side
     arrange: Literal["one", "corners", "left_right", "front_back", "row", "ring"]
     count: int = Field(1, ge=1, le=60)  # row, ring
+    axis: Literal["x", "y", "z"] | None = None  # cylinder axis; inferred only when omitted
     align: Literal["center", "left", "right", "front", "back", "top", "bottom"] = "center"
 
 

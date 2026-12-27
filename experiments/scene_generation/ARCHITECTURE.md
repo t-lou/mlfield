@@ -20,10 +20,11 @@ the reason.
 
 ## What the code decides (`blueprint.py`, `layout.py`, `environment.py`)
 
-- Part positions from attach / side / arrange; round shapes get their direction from their extents.
+- Part positions from attach / side / arrange; cylinders use an explicit axis when their extents are ambiguous.
 - A figure's loose pieces are joined by a thin link (and noted).
-- Each object is put on the ground and brought to its planned size.
+- Each object is put on the ground and fitted per axis to its planned size; implausible blueprint proportions are retried.
 - Placement of objects from relations; seats face what they surround; only objects marked `vary` are turned randomly.
+- All but one scene anchor need a placement relation, preventing unconnected objects from being scattered across the scene.
 - Whether there is ground or a wall, from the words of the description.
 
 No object-specific knowledge is in code or prompts (a test checks the prompts).

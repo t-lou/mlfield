@@ -22,7 +22,9 @@ from experiments.scene_generation.environment import environment_from
 from experiments.scene_generation.layout import solve
 from experiments.scene_generation.llm import AgentError, AgentRunner, BudgetExceeded
 
-PLAN_FORMAT = 2  # stored plans of another format are planned again
+PLAN_FORMAT = 5  # stored plans of another format are planned again
+OBJECT_FORMAT = 2  # invalidate geometry built before size / placement validation
+ENVIRONMENT_TARGETS = {"ground", "floor", "walls", "environment"}
 
 
 class ArtifactStore:
@@ -106,11 +108,31 @@ class Pipeline:
                     if verdict.findings and not verdict.approved:
                         findings = [f.model_dump() for f in verdict.findings]
                         hard = {o["id"] for o in plan["objects"] if o["explicit"]}
+                        original_ids = {o["id"] for o in plan["objects"]}
+                        hard_relations = {
+                            (r["subject"], r["relation"], r["target"]) for r in plan["relations"] if r.get("hard", True)
+                        }
 
                         def keeps_requirements(new: S.ScenePlan):
                             self._check_plan(new)
                             if lost := hard - {o.id for o in new.objects}:
                                 raise ValueError(f"objects named by the user were removed: {', '.join(sorted(lost))}")
+                            if added := {o.id for o in new.objects} - original_ids:
+                                raise ValueError(
+                                    f"reviewer added unsupported objects: {', '.join(sorted(added))}; "
+                                    "revise only the existing objects"
+                                )
+                            revised_hard_relations = {
+                                (r.subject, r.relation, r.target) for r in new.relations if r.hard
+                            }
+                            if changed := hard_relations - revised_hard_relations:
+                                descriptions = [
+                                    f"{subject} {relation} {target}" for subject, relation, target in changed
+                                ]
+                                raise ValueError(
+                                    f"reviewer changed existing hard placement relations: {', '.join(descriptions)}; "
+                                    "preserve them in the revised plan"
+                                )
 
                         revised = self.agents.ask(
                             "revise",
@@ -124,7 +146,7 @@ class Pipeline:
                     self.note(f"plan review skipped: {e}")
                     return {"review": None, "plan": plan}
 
-            current = self.store.cached(f"02_review_{round_no}", [description, current], review)["plan"]
+            current = self.store.cached(f"02_review_{round_no}", [PLAN_FORMAT, description, current], review)["plan"]
         plan = S.ScenePlan.model_validate(current)
         has_strips = any(o.kind == "ground_strip" for o in plan.objects)
         env = plan.environment
@@ -145,10 +167,19 @@ class Pipeline:
             r.subject = S.slug(r.subject)
             if r.target not in ("left", "right", "back"):
                 r.target = S.slug(r.target)
+            if r.relation == "on_wall" and r.target not in ("left", "right", "back"):
+                raise ValueError("on_wall target must be left, right or back")
             if r.subject not in ids:
                 raise ValueError(f"relation subject '{r.subject}' is not an object id")
-            if r.target not in ids and r.target not in ("left", "right", "back"):
+            if r.target not in ids and r.target not in ({"left", "right", "back"} | ENVIRONMENT_TARGETS):
                 raise ValueError(f"relation target '{r.target}' is not an object id")
+        related = {r.subject for r in plan.relations if r.relation != "facing"}
+        if len(ids) > 1 and len(set(ids) - related) > 1:
+            unplaced = sorted(set(ids) - related)
+            raise ValueError(
+                f"objects need placement relations so they are not laid out as unrelated scene anchors: "
+                f"{', '.join(unplaced)}"
+            )
 
     def art(self, description: str, plan: S.ScenePlan) -> S.ArtDirection:
         def make():
@@ -177,11 +208,55 @@ class Pipeline:
                 triangles = sum(len(p.mesh.faces) for p in parts)
                 if triangles > self.cfg.limits.max_faces_object:
                     raise ValueError(f"{triangles} triangles are too many: use fewer copies")
+                whole = merge([p.mesh for p in parts])
+                actual = whole.size()
+                if np.any(actual < 1e-3):
+                    raise ValueError("the generated geometry is empty or degenerate")
+                factors = np.asarray(obj.size, float) / actual
+                if organic:
+                    ratios = factors / factors[2]
+                    if np.any(ratios < 0.5) or np.any(ratios > 2):
+                        raise ValueError(
+                            f"generated proportions {np.round(actual, 2).tolist()} m do not match the planned "
+                            f"size {list(obj.size)} m; use coordinates and dimensions that match the planned object"
+                        )
+                elif np.any(factors < 0.5) or np.any(factors > 2) or factors.max() / factors.min() > 2:
+                    axes = ("width (x)", "depth (y)", "height (z)")
+                    corrections = []
+                    low, high = whole.bounds()
+                    centre = (low + high) / 2
+                    half_wanted = np.asarray(obj.size, float) / 2
+                    for index, (axis, built_extent, wanted_extent, factor) in enumerate(
+                        zip(axes, actual, obj.size, factors)
+                    ):
+                        if factor > 2:
+                            corrections.append(
+                                f"add or extend parts along {axis} from {built_extent:.2f} m toward "
+                                f"{wanted_extent:.2f} m"
+                            )
+                        elif factor < 0.5:
+                            outside = []
+                            for part in parts:
+                                part_low, part_high = part.mesh.bounds()
+                                if (
+                                    part_low[index] - centre[index] < -half_wanted[index] - 1e-3
+                                    or part_high[index] - centre[index] > half_wanted[index] + 1e-3
+                                ):
+                                    outside.append(part.name)
+                            detail = f" (parts outside the envelope: {', '.join(outside[:6])})" if outside else ""
+                            corrections.append(
+                                f"reduce {axis} from {built_extent:.2f} m toward {wanted_extent:.2f} m{detail}"
+                            )
+                    raise ValueError(
+                        f"generated dimensions {np.round(actual, 2).tolist()} m differ too much from planned "
+                        f"{list(obj.size)} m; {'; '.join(corrections) or 'match the planned proportions'}; "
+                        "change the relevant parts or their arrangement, not the final object scale"
+                    )
 
             text = prompt(obj.model_dump(), art.style, self.cfg.quality, findings)
             return self.agents.ask(agent, text, schema, target=obj.id, check=buildable).model_dump()
 
-        inputs = [obj.model_dump(), art.style, self.cfg.quality, self.cfg.seed]
+        inputs = [OBJECT_FORMAT, obj.model_dump(), art.style, self.cfg.quality, self.cfg.seed]
         if findings:  # a requested correction replaces the stored answer, under the same inputs
             data = make()
             self.store.save(name, self.store.digest(*inputs), data)

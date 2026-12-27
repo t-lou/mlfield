@@ -42,11 +42,12 @@ def _fit(mesh: Mesh, size) -> Mesh:
 def _odd_axis(size) -> int:
     """The axis of a round shape: the one whose extent differs from the two that are most alike."""
     difference = [abs(np.log(size[(i + 1) % 3] / size[(i + 2) % 3])) for i in range(3)]
-    best = int(np.argmin(difference))
-    return 2 if difference[2] <= difference[best] + 1e-6 else best
+    if max(difference) < 1e-6:
+        return 2
+    return int(np.argmin(difference))
 
 
-def primitive(shape: str, size, rng: np.random.Generator) -> Mesh:
+def primitive(shape: str, size, rng: np.random.Generator, axis: str | None = None) -> Mesh:
     """One shape filling a box of ``size`` (x, y, z) centred at the origin; its orientation follows from the size."""
     size = np.asarray(size, float)
     if shape == "box":
@@ -54,7 +55,8 @@ def primitive(shape: str, size, rng: np.random.Generator) -> Mesh:
     if shape == "sphere":
         return shapes.ellipsoid(size)
     if shape == "cylinder":
-        return _fit(shapes.cylinder(0.5, 1.0, segments=24).transformed(axis_rotation("xyz"[_odd_axis(size)])), size)
+        direction = axis or "xyz"[_odd_axis(size)]
+        return _fit(shapes.cylinder(0.5, 1.0, segments=24).transformed(axis_rotation(direction)), size)
     if shape == "cone":  # the tip points up
         return _fit(shapes.cylinder(0.5, 1.0, 0.0, segments=24), size)
     if shape == "ring":  # flat in its thinnest direction
@@ -146,7 +148,7 @@ def build_blueprint(blueprint: S.Blueprint, seed: int = 0) -> tuple[list[BuiltPa
             raise ValueError(f"more than {MAX_COPIES} pieces: use fewer copies")
         specs[part.name], placed[part.name] = part, centres
         rng = np.random.default_rng([seed, index])
-        mesh = primitive(part.shape, size, rng)
+        mesh = primitive(part.shape, size, rng, part.axis)
         built.append(BuiltPart(part.name, part.material, merge([mesh.transformed(translation=c) for c in centres])))
     return built, notes
 
@@ -243,9 +245,9 @@ def stand_and_scale(parts: list[BuiltPart], size, uniform: bool) -> tuple[list[B
     actual, wanted = np.maximum(high - low, 1e-3), np.asarray(size, float)
     factors = wanted / actual
     note = None
-    if uniform or np.any((factors > 2) | (factors < 0.5)):
+    if uniform:
         factors = np.full(3, factors[2])
-        if not uniform:
+        if np.max(wanted / actual) / np.min(wanted / actual) > 1.5:
             note = (f"proportions differ from the plan: built {np.round(actual * factors, 2).tolist()} m, "
                     f"planned {np.round(wanted, 2).tolist()} m")  # fmt: skip
     for p in parts:

@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 from components.geometry.blender import export_bundle, find_blender
 from components.geometry.export import read_ply
+from components.geometry.mesh import merge
 from experiments.scene_generation import checks, generate, prompts
 from experiments.scene_generation import schemas as S
 from experiments.scene_generation.blueprint import build_blueprint, build_figure, stand_and_scale
@@ -108,6 +109,32 @@ def test_a_round_part_gets_its_direction_from_its_extents(size):
     assert len(end) > 20  # a flat cap at the end of the axis
 
 
+def test_cylinder_axis_can_be_stated_when_dimensions_are_ambiguous():
+    parts, _ = build_blueprint(blueprint(part("wheel", "cylinder", (0.65, 0.65, 0.45), "rubber", axis="x")))
+    mesh = parts[0].mesh
+    cap = mesh.vertices[np.isclose(mesh.vertices[:, 0], mesh.vertices[:, 0].min())]
+    assert len(cap) > 20
+
+
+def test_bad_blueprint_proportions_are_retried_before_scaling(tmp_path):
+    backend = ScriptedBackend(
+        {
+            "blueprint:item": [
+                {"parts": [part("body", "box", (1, 1, 4), "m")]},
+                {"parts": [part("body", "box", (1, 1, 1), "m")]},
+            ]
+        }
+    )
+    pipeline = Pipeline(config(), tmp_path, backend)
+    obj = S.ObjectPlan(id="item", name="item", description="item", size=(1, 1, 1), build="assembled")
+    built = pipeline.build_object(obj, S.ArtDirection(style="plain"))
+
+    assert backend.calls == ["blueprint:item", "blueprint:item"]
+    assert np.allclose(merge([p.mesh for p in built]).size(), (1, 1, 1))
+    records = [json.loads(line) for line in (tmp_path / "logs" / "llm_calls.jsonl").read_text().splitlines()]
+    assert "reduce height (z)" in records[0]["error"]
+
+
 def test_backrest_sits_on_the_back_edge_and_unknown_parents_are_reported():
     seat = part("seat", "box", (0.5, 0.5, 0.05), "m")
     parts, notes = build_blueprint(blueprint(seat, part("back", "box", (0.5, 0.04, 0.5), "m", "sofa", align="back")))
@@ -194,6 +221,59 @@ def test_seats_face_the_table_and_manufactured_things_stand_straight():
         assert front @ -seat.position[:2] > 0.9 * np.linalg.norm(seat.position[:2])
 
 
+@pytest.mark.parametrize("relation", ["inside", "under"])
+def test_containment_and_under_relations_place_and_validate_in_three_dimensions(relation):
+    p = plan(
+        [{"id": "container", "size": (2, 2, 2)}, {"id": "item", "size": (0.5, 0.5, 0.5)}],
+        [("item", relation, "container")],
+    )
+    layout = solve(p)
+    assert layout.relations[0]["satisfied"] is True
+    item = next(instance for instance in layout.instances if instance.object_id == "item")
+    container = next(instance for instance in layout.instances if instance.object_id == "container")
+    if relation == "inside":
+        assert item.position[2] > container.position[2]
+    else:
+        assert item.position[2] <= container.position[2]
+
+
+def test_plan_rejects_unplaced_scene_objects():
+    pipeline = Pipeline(config(), Path("."), ScriptedBackend({}))
+    unplaced = S.ScenePlan.model_validate(
+        {
+            "summary": "scene",
+            "environment": {},
+            "objects": [
+                {"id": "table", "name": "table", "description": "", "size": (1, 1, 1), "build": "assembled"},
+                {"id": "lamp", "name": "lamp", "description": "", "size": (1, 1, 1), "build": "assembled"},
+            ],
+        }
+    )
+    with pytest.raises(ValueError, match="placement relations"):
+        pipeline._check_plan(unplaced)
+    unplaced.relations = [S.Relation(subject="lamp", relation="next_to", target="table")]
+    pipeline._check_plan(unplaced)
+    unplaced.relations = [S.Relation(subject="LAMP", relation="next_to", target="TABLE")]
+    pipeline._check_plan(unplaced)
+
+    unplaced.relations = [S.Relation(subject="lamp", relation="on_wall", target="table")]
+    with pytest.raises(ValueError, match="on_wall target"):
+        pipeline._check_plan(unplaced)
+
+
+def test_ground_relation_is_a_valid_scene_anchor():
+    plan = S.ScenePlan.model_validate(
+        {
+            "summary": "scene",
+            "environment": {},
+            "objects": [{"id": "lamp", "name": "lamp", "description": "", "size": (1, 1, 1), "build": "assembled"}],
+            "relations": [{"subject": "lamp", "relation": "on", "target": "ground"}],
+        }
+    )
+    Pipeline(config(), Path("."), ScriptedBackend({}))._check_plan(plan)
+    assert solve(plan).relations[0]["satisfied"]
+
+
 def test_unsatisfiable_relation_is_reported_not_hidden():
     p = plan(
         [{"id": "a", "size": (1, 1, 1)}, {"id": "b", "size": (1, 1, 1)}],
@@ -270,6 +350,34 @@ def test_plan_revision_must_keep_what_the_user_named(tmp_path):
     data["revise"] = dropped
     result = Pipeline(config(), tmp_path, ScriptedBackend(data)).plan("a room")
     assert "lamp" in [o.id for o in result.objects]
+
+    data = replies("room")
+    data["reviewer"] = {"approved": False, "findings": [{"target": "scene", "problem": "p", "correction": "c"}]}
+    added = json.loads(json.dumps(data["planner"]))
+    added["objects"].append(
+        {"id": "unrequested", "name": "unrequested", "description": "", "size": [1, 1, 1], "build": "assembled"}
+    )
+    added["relations"].append({"subject": "unrequested", "relation": "next_to", "target": "table"})
+    data["revise"] = added
+    result = Pipeline(config(), tmp_path / "addition", ScriptedBackend(data)).plan("a room")
+    assert "unrequested" not in [o.id for o in result.objects]
+
+
+def test_plan_revision_cannot_replace_a_hard_relation_with_a_different_placement(tmp_path):
+    data = replies("room")
+    original = next(relation for relation in data["planner"]["relations"] if relation.get("hard", True))
+    data["reviewer"] = {"approved": False, "findings": [{"target": "scene", "problem": "p", "correction": "c"}]}
+    revised = json.loads(json.dumps(data["planner"]))
+    replaced = next(relation for relation in revised["relations"] if relation == original)
+    replaced["relation"] = "inside" if original["relation"] != "inside" else "next_to"
+    data["revise"] = revised
+
+    result = Pipeline(config(), tmp_path, ScriptedBackend(data)).plan("a room")
+
+    assert any(
+        (r.subject, r.relation, r.target) == (original["subject"], original["relation"], original["target"])
+        for r in result.relations
+    )
 
 
 def test_call_limit_stops_the_run_and_says_so(tmp_path):

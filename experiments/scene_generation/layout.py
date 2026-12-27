@@ -212,8 +212,12 @@ class Solver:
             z = self.height_at(target, inst.position[:2]) if self.height_at else None
             z = target.position[2] + target.size[2] if z is None else z
             inst.position[2] = z + (0.5 if rel.relation == "above" else 0.0)
-        elif rel.relation in ("under", "inside"):
-            inst.position = target.position + (jitter(t_half[0] * 0.3), jitter(t_half[1] * 0.3), 0)
+        elif rel.relation == "inside":
+            inst.position = target.position.copy()
+            inst.position[2] += max((target.size[2] - inst.size[2]) / 2, 0)
+            inst.yaw = turn(10)
+        elif rel.relation == "under":
+            inst.position = np.array([target.position[0], target.position[1], 0.0])
             inst.yaw = turn(10)
         elif rel.relation == "around":
             ring = float(np.linalg.norm(t_half)) + float(own.max())
@@ -330,6 +334,8 @@ class Solver:
                 )
             else:
                 satisfied = all(strip.distance(s.position) >= strip.width / 2 for s in subjects)
+        elif r.target in ("ground", "floor") and subjects and r.relation == "on":
+            satisfied = all(abs(s.position[2]) <= 1e-6 for s in subjects)
         elif subjects and self.placed.get(r.target):
             targets = self.placed[r.target]
 
@@ -340,8 +346,14 @@ class Solver:
                     return bool(np.all(np.abs(d[:2]) <= t.half_extent() + 1e-6) and d[2] > 0)
                 if r.relation == "above":
                     return d[2] > 0
-                if r.relation in ("inside", "under"):
-                    return bool(np.all(np.abs(d[:2]) <= t.half_extent()))
+                if r.relation == "inside":
+                    return bool(
+                        np.all(np.abs(d[:2]) + s.half_extent() <= t.half_extent() + 1e-6)
+                        and s.position[2] >= t.position[2] - 1e-6
+                        and s.position[2] + s.size[2] <= t.position[2] + t.size[2] + 1e-6
+                    )
+                if r.relation == "under":
+                    return bool(d[2] <= 1e-6 and np.all(np.abs(d[:2]) <= s.half_extent() + t.half_extent() + 1e-6))
                 if r.relation == "left_of":
                     return d[0] < 0
                 if r.relation == "right_of":

@@ -13,6 +13,9 @@ def planner(description: str, max_objects: int) -> str:
 
 Description: {description}
 
+Sizes describe the complete object, not one component. Estimate a realistic scale and aspect ratio in meters; use the
+long dimension for objects that are visibly elongated.
+
 JSON fields:
 - summary: one sentence
 - environment: size [floor width, floor depth, wall height], ground (material name), walls (material name),
@@ -21,11 +24,13 @@ JSON fields:
   like "several" mean a concrete number), size [width x, depth y, height z] of ONE, kind ("solid", or "ground_strip"
   for a long flat feature lying in the ground; its size is [width, length, 0.1]), depth (ground_strip only: how far
   its bed is sunk below the ground, 0 if it lies flat),
-  build ("organic" for living bodies, plants and curved or flowing forms; "assembled" for constructed things made of
-  solid pieces), attributes (each stated property),
+  build ("organic" only for living bodies or plants; "assembled" for every manufactured or nonliving object, including
+  curved objects and thin mats), attributes (each stated property),
   vary (true if copies naturally differ in size, false for a manufactured set), explicit (true if the text names it)
 - relations: subject, relation (on, under, inside, next_to, left_of, right_of, in_front_of, behind, around, across,
-  along, on_wall, above, facing), target (an object id; for on_wall: "left", "right" or "back"), hard (true if stated)
+  along, on_wall, above, facing), target (an object id; for on_wall: "left", "right" or "back"), hard (true if stated).
+  Give every object except one scene anchor a placement relation. Include containment and support relations for
+  components; use next_to only when the prompt gives no more precise placement.
 - soft_assumptions: what you assumed; free_parameters: what may vary
 
 Every object and property in the text must appear. Do not add anything the text does not name or clearly need, and
@@ -39,8 +44,11 @@ Description: {description}
 Plan: {_j(plan)}
 
 Look for: missing objects or properties, wrong quantities, contradictory relations, unsupported assumptions,
-implausible sizes, unclear placement, missing environment. Each finding needs a concrete correction (which field to
-change and to what). If the plan is right, approved=true and findings=[].
+implausible sizes, missing placement relations, unclear placement, missing environment. Treat valid hard relations as
+constraints; do not replace one with a different relation to express a similar placement. Do not invent relation names.
+Do not suggest additional objects unless the description explicitly names them or they are essential to represent a
+named object. Each finding needs a concrete correction (which field to change and to what). If the plan is right,
+approved=true and findings=[].
 JSON fields: approved, findings [{{target, problem, correction}}]"""
 
 
@@ -48,7 +56,9 @@ def revise(description: str, plan: dict, findings: list, max_objects: int) -> st
     return f"""{planner(description, max_objects)}
 
 Current plan: {_j(plan)}
-Apply these corrections and keep everything else unchanged: {_j(findings)}"""
+Apply these corrections only to existing fields and relations: {_j(findings)}
+Do not add or remove objects or change existing hard relations. Use only the relation names in the schema. Keep every
+existing object id and every other valid field unchanged."""
 
 
 def art(description: str, plan: dict) -> str:
@@ -70,8 +80,9 @@ _DETAIL = {1: "Only the main silhouette.", 2: "Include supports, frames and open
 def _object(obj: dict) -> str:
     stated = "; ".join(obj.get("attributes", [])) or "none stated"
     width, depth, height = (round(float(v), 2) for v in obj["size"])
-    return f"""Object: {obj["name"]}. {obj["description"]} Properties: {stated}
-Overall size: width {width}, depth {depth}, height {height} (meters)"""
+    return f"""    Object: {obj["name"]}. {obj["description"]} Properties: {stated}
+    Overall size of the complete object: width {width}, depth {depth}, height {height} (meters). The union of all parts
+    must fill this envelope; include missing structure rather than making one part oversized."""
 
 
 def blueprint(obj: dict, style: str, level: int, findings: list | None = None) -> str:
@@ -87,15 +98,22 @@ JSON field parts ({_PART_COUNT[level]} entries). The first is the central piece 
 - shape: box, cylinder, cone, sphere, ring, wedge (sloped top with a ridge), foliage (mass of leaves)
 - width (left to right), depth (front to back), height (bottom to top) of ONE copy, in meters. A round shape takes its
   direction from these: an upright rod has a large height, a flat disc a small height, a lying rod a large width.
+- for cylinders, axis (x, y or z) is the cylinder's long axis. State it explicitly whenever the dimensions do not
+  uniquely identify it, especially for wheels and axles.
 - material (short surface name)
 - attach_to: name of an earlier part ("" for the first)
 - side: the face of that part it sits against: top, bottom, left, right, front, back, or inside
+  (front/back use depth as the face-normal axis; left/right use width; top/bottom use height). The face-normal
+  dimension of an attached part is its thickness through that joint.
 - arrange: one; corners (4 copies at the corners of the face); left_right or front_back (2 copies); row or ring
   (count copies). Copies are one entry: never list the same piece several times.
+- use arrange=one for a separately named piece; use corners/row/ring only when one entry represents identical copies.
 - count: only for row and ring
 - align: for arrange one, move it to an edge of the face: center, left, right, front, back, top, bottom
 
 Parts that carry the central piece are attached to its bottom. {_DETAIL[level]}
+Keep every part within the complete object's stated overall size. Do not extend a part away from its parent face
+unless that extension is required by the overall shape.
 Format example with unrelated names: {{"parts":[{{"name":"block","shape":"box","width":1,"depth":0.5,"height":0.1,
 "material":"m1","attach_to":"","side":"top","arrange":"one"}},{{"name":"peg","shape":"cylinder","width":0.1,
 "depth":0.1,"height":0.4,"material":"m1","attach_to":"block","side":"bottom","arrange":"corners"}}]}}{fix}"""
