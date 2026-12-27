@@ -8,9 +8,10 @@ is checked on its own, and the accepted ones are put together into one file.
 import ast
 import re
 
+from experiments.coder.analysis import is_script, reads_files
 from experiments.coder.sandbox import run_pytest
 
-MAX_CHECKS = 5
+MAX_CHECKS = 6
 HELPERS_FILE = "helpers.py"
 
 # A date can be written in many ways, and small models test for exactly one of them. This accepts the usual forms.
@@ -43,7 +44,7 @@ def date_zone(req: str) -> tuple[bool, str | None]:
     return True, "CET" if name == "CEST" else name
 
 
-def guidance(req: str) -> str:
+def guidance(req: str, source: str) -> str:
     """Concrete recipes for the properties that small models get wrong."""
     hints = []
     dated, zone = date_zone(req)
@@ -54,6 +55,17 @@ def guidance(req: str) -> str:
         hints.append(
             "To test variation call the function 30 times with the same input and collect the results in a set: "
             "`assert len(results) > 1`."
+        )
+    if reads_files(source):
+        hints.append(
+            "Add `tmp_path` as a test argument and write the input file there with `path.write_text(...)`, starting "
+            "from the example input of the requirements. For the failure cases use a missing path or a damaged copy."
+        )
+    if is_script(source):
+        hints.append(
+            "Call `code = main([str(path)])` directly (no subprocess) and read the printed text with the `capsys` "
+            "argument: `out = capsys.readouterr()`; warnings may be in out.out or out.err. Expect `code == 0` for success "
+            "and `code == 1` for a failure."
         )
     hints.append(
         "Assert properties of the result (what it contains, its type, how calls differ), not one complete sentence, "
@@ -79,6 +91,7 @@ def header(req: str, api_names: set[str]) -> str:
         "import random",
         "import re",
         "from datetime import date, datetime, timedelta",
+        "from pathlib import Path",
         "from zoneinfo import ZoneInfo",
         "",
         "import pytest",

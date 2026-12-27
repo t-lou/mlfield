@@ -29,6 +29,16 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from experiments.coder.analysis import PROMPT as ANALYSIS_PROMPT
+from experiments.coder.analysis import (
+    assumptions_of,
+    has_task,
+    is_script,
+    reads_files,
+    script_contract,
+    specification,
+    strip_fence,
+)
 from experiments.coder.llm_programmer import (
     LlamaCppBackend,
     ModelConfig,
@@ -84,6 +94,7 @@ class SolveResult:
     llm_calls: int = 0
     seconds: float = 0.0
     message: str = ""
+    assumptions: list[str] = field(default_factory=list)  # choices made for open points
 
     @property
     def ok(self) -> bool:
@@ -102,11 +113,7 @@ class _TestsNotVerified(Exception):
     pass
 
 
-class _RequirementNotApproved(Exception):
-    pass
-
-
-class _RequirementReviewFailed(Exception):
+class _NothingToBuild(Exception):
     pass
 
 
@@ -165,8 +172,19 @@ def smoke_tests(req: str, interface: str) -> str:
     sample = next((q for q in quoted if len(q.split()) == 1), None)
     echoed = sample and any(sample in other and other != sample for other in quoted)
     names, tests = [], []
+    script = is_script(req)
+    if script and reads_files(req):
+        return (
+            "from module import main\n\n\n"
+            "def test_smoke_missing_input_file(tmp_path):\n"
+            "    assert main([str(tmp_path / 'does_not_exist')]) != 0\n"
+        )
     for node in tree.body:
-        if not isinstance(node, ast.FunctionDef) or node.name.startswith("_"):
+        if not isinstance(node, ast.FunctionDef) or node.name.startswith("_") or (script and node.name == "main"):
+            continue
+        if reads_files(req):  # a made-up path would make correct code raise: only check that the function exists
+            names.append(node.name)
+            tests.append(f"def test_smoke_{node.name}():\n    assert callable({node.name})\n")
             continue
         required = node.args.args[: len(node.args.args) - len(node.args.defaults)]
         kinds = [a.annotation.id if isinstance(a.annotation, ast.Name) else None for a in required]
@@ -312,8 +330,7 @@ class Coder:
             self.review_backend
             if stage
             in {
-                "requirement_review",
-                "requirement_refinement",
+                "requirement_analysis",
                 "test_review",
             }
             else self.backend
@@ -349,248 +366,51 @@ class Coder:
         code = extract_code(raw)
         return salvage_python(code) if self._cut_off(backend) else code
 
-    def _review_requirement(self, req: str) -> str:
-        def build(s):
-            return (
-                f"Original requirement:\n{s['req']}\n\n"
-                "You are a senior requirements analyst. Review this requirement for specificity, consistency, "
-                "testability, and feasibility for a small Python module. Reject it if a material decision is "
-                "ambiguous, contradictory, impossible to verify deterministically, or depends on an unspecified "
-                "external system. Read the complete source before judging; never report a missing name, signature, "
-                "timezone, or behavior that is explicitly stated in it. Do not silently invent decisions. "
-                "Only raise ambiguities that affect implementation or acceptance testing; do not ask for a semantic "
-                "definition of ordinary literal wording such as 'have a nice day'.\n\n"
-                "A requirement that explicitly specifies a timezone (such as CET) has specified its timezone. A "
-                "random choice is feasible and can be tested deterministically by controlling the random source; do "
-                "not reject it merely for being random. Examples introduced by 'like' and joined by 'or' are "
-                "illustrative alternatives; do not reject solely because the samples show different date formats. "
-                "Do not require unspecified error handling or validation for inputs outside a stated domain; flag "
-                "only if that behavior is necessary to satisfy the source. "
-                "For every issue, verify that it is not already answered in the source. If the requirement is "
-                "sufficient, approve it. Otherwise list only material unresolved issues and the smallest clarifying "
-                "questions; do not propose new features. Keep the analysis concise and each issue/suggestion to "
-                "one sentence.\n\n"
-                "Return only a Python dict literal in a python code block with exactly these keys: "
-                "{'approved': bool, 'analysis': str, 'issues': list[str], 'suggestions': list[str]}. "
-                "Approved verdicts must have an empty issues list; rejected verdicts must include at least one "
-                "issue and one suggestion."
+    def _analyze(self, req: str) -> str:
+        """Specification of the requirement; see ``analysis.py``. Only an empty requirement is refused."""
+        if not has_task(req):
+            raise _NothingToBuild("the requirement is empty or too short to say what to build")
+
+        spec = ""
+        for attempt in range(2):
+            raw = self._ask(
+                "requirement_analysis",
+                lambda s: ANALYSIS_PROMPT.format(req=s["req"]),
+                {"req": req},
+                max_tokens=1200,
+                temperature=0.1 + 0.2 * attempt,
+                repeat_penalty=1.05 + 0.05 * attempt,
+                seed=50 + attempt,
             )
+            answer = strip_fence(raw)
+            if answer and not self._cut_off(self.review_backend):
+                spec = answer
+                break
+            spec = spec or answer  # a cut-off specification is still better than none
 
-        raw = self._ask(
-            "requirement_review",
-            build,
-            {"req": req},
-            max_tokens=1024,
-            temperature=0.1,
-            seed=50,
-        )
-        try:
-            verdict = ast.literal_eval(self._code(raw, self.review_backend))
-        except (SyntaxError, ValueError):
-            verdict = None
-        valid = (
-            isinstance(verdict, dict)
-            and set(verdict) == {"approved", "analysis", "issues", "suggestions"}
-            and isinstance(verdict["approved"], bool)
-            and isinstance(verdict["analysis"], str)
-            and isinstance(verdict["issues"], list)
-            and all(isinstance(issue, str) for issue in verdict["issues"])
-            and isinstance(verdict["suggestions"], list)
-            and all(isinstance(item, str) for item in verdict["suggestions"])
-            and bool(verdict["analysis"].strip())
-            and (not verdict["approved"] or not verdict["issues"])
-            and (verdict["approved"] or bool(verdict["issues"] and verdict["suggestions"]))
-        )
-        if not valid:
-            review = {
-                "approved": False,
-                "analysis": "The requirement reviewer returned an invalid or incomplete verdict.",
-                "issues": ["A complete structured review was not produced."],
-                "suggestions": ["Retry the requirement review or provide a separate review backend."],
-            }
-            (self.workspace / "logs" / "requirement_review.json").write_text(json.dumps(review, indent=2))
-            (self.workspace / "detailed_req").write_text("DRAFT - NOT APPROVED\n\n" + req.rstrip() + "\n")
-            raise _RequirementReviewFailed(review["analysis"])
-
-        api_name = r"\b(?:def|class)\s+[A-Za-z_]\w*|\b[A-Za-z_]\w*\s*\("
-        if not re.search(api_name, req):
-            verdict["approved"] = False
-            verdict["issues"].append("The public API name or signature is missing from the source.")
-            verdict["suggestions"].append("Provide the required function/class name and signature.")
-
-        explicit_timezone = re.search(r"\b(?:CET|CEST|UTC|GMT|[A-Za-z_]+/[A-Za-z_]+)\b", req, re.IGNORECASE)
-        has_alternative_examples = (
-            re.search(r"\blike\b", req, re.IGNORECASE)
-            and re.search(r"\bor\b", req, re.IGNORECASE)
-            and len(re.findall(r"""["']([^"']+)["']""", req)) >= 2
-        )
-
-        def already_specified(finding: str) -> bool:
-            text = finding.casefold()
-            if re.search(r"\b(?:api|signature|function name|class name)\b", text):
-                return bool(re.search(api_name, req))
-            if "timezone" in text or "time zone" in text:
-                return bool(explicit_timezone)
-            if re.search(r"\brandom\w*\b", text) and re.search(r"\brandom\w*\b", req, re.IGNORECASE):
-                return True
-            if "determin" in text and re.search(r"\brandom\w*\b", req, re.IGNORECASE):
-                return True
-            if (
-                re.search(r"\b(?:date format|format of the date|date representation)\b", text)
-                and has_alternative_examples
-            ):
-                return True
-            input_edge_case = re.search(
-                r"\b(?:invalid inputs?|empty (?:names?|strings?)|non[- ]string inputs?|special characters?|"
-                r"multiple words|accented characters?|non[- ]latin characters?|numbers?|punctuation|emojis?|"
-                r"input validation|edge cases?)\b",
-                text,
-            )
-            input_constraints = re.search(
-                r"\b(?:empty|non[- ]empty|letters?|digits?|unicode|ascii|punctuation|trim|normalize|"
-                r"emojis?|special characters?|multiple words|accented characters?|non[- ]latin characters?)\b",
-                req,
-                re.IGNORECASE,
-            )
-            if input_edge_case and not input_constraints:
-                return True
-            if ("example" in text or "sample" in text) and has_alternative_examples:
-                return True
-            if re.search(r"\b(?:nice day|good day)\b", text) and re.search(
-                r"""["'][^"']*\b(?:nice day|good day)\b[^"']*["']""", req, re.IGNORECASE
-            ):
-                return True
-            return False
-
-        original_issues = verdict["issues"]
-        verdict["issues"] = [issue for issue in original_issues if not already_specified(issue)]
-        verdict["suggestions"] = [item for item in verdict["suggestions"] if not already_specified(item)]
-        if not verdict["issues"]:
-            verdict["approved"] = True
-            verdict["suggestions"] = []
-            verdict["analysis"] = (
-                "The stated API and constraints were checked against the source. The requirement is sufficiently "
-                "specific to refine into deterministic acceptance criteria."
-            )
-
-        if not verdict["approved"]:
-            verdict.pop("detailed_requirement", None)
-            detailed = self._rejected_requirement_draft(req, verdict)
-            review = {**verdict, "detailed_requirement": detailed}
-            (self.workspace / "logs" / "requirement_review.json").write_text(json.dumps(review, indent=2))
-            (self.workspace / "detailed_req").write_text("DRAFT - NOT APPROVED\n\n" + detailed)
-            report = [
-                "Requirement rejected; implementation was not started.",
-                f"Analysis: {verdict['analysis']}",
-                "Issues:",
-                *(f"- {item}" for item in verdict["issues"]),
-                "Suggestions:",
-                *(f"- {item}" for item in verdict["suggestions"]),
-                f"Draft saved to {self.workspace / 'detailed_req'}",
-            ]
-            raise _RequirementNotApproved("\n".join(report))
-
-        (self.workspace / "logs" / "requirement_review.json").write_text(json.dumps(verdict, indent=2))
-        detailed = self._refine_requirement(req)
-        verdict["detailed_requirement"] = detailed
-        (self.workspace / "logs" / "requirement_review.json").write_text(json.dumps(verdict, indent=2))
+        example = self._example_input(req, spec) if reads_files(req) else ""
+        detailed = specification(req, spec, example)
+        self.assumptions = assumptions_of(spec) + script_contract(req)
+        record = {"assumptions": self.assumptions, "example_input": example, "specification": detailed}
+        (self.workspace / "logs" / "requirement_analysis.json").write_text(json.dumps(record, indent=2))
         (self.workspace / "detailed_req").write_text(detailed)
         return detailed
 
-    def _refine_requirement(self, req: str) -> str:
-        source_api = re.search(
-            r"\b(?:def\s+)?([A-Za-z_]\w*\s*\([^()\n]*\)\s*->\s*[A-Za-z_][\w.\[\], |]*)",
-            req,
-        )
-        signature = source_api.group(1).rstrip(".") if source_api else None
-        timezone = re.search(r"\b(?:CET|CEST|UTC|GMT|[A-Za-z_]+/[A-Za-z_]+)\b", req)
-        examples = list(dict.fromkeys(re.findall(r"""["']([^"']+)["']""", req)))
+    def _example_input(self, req: str, spec: str) -> str:
+        """Small models guess a file format differently in every test; one shared example keeps them consistent."""
 
         def build(s):
             return (
-                f"Approved source requirement:\n{s['req']}\n\n"
-                "Rewrite this approved requirement as a formal, professional, testable specification in an "
-                "ISTQB-style structure: purpose/scope, exact public API, inputs/outputs, behavioral rules, "
-                "constraints, and numbered Given/When/Then acceptance criteria. Preserve every specified name, "
-                "signature, timezone, and behavior exactly. Keep the examples and label them illustrative; do not "
-                "turn sample dates into fixed expected values. For random behavior, specify deterministic testing "
-                "by controlling the random source without changing the public API. Do not add requirements or "
-                "features that are not supported by the source. Return only the complete specification inside one "
-                "```markdown code block."
+                f"Requirements:\n{s['req']}\n\n{s['spec']}\n\n"
+                "Write the smallest complete, valid input file for this program (a few lines of data). Return only the "
+                "file content in one code block, without comments or explanations."
             )
 
         raw = self._ask(
-            "requirement_refinement",
-            build,
-            {"req": req},
-            max_tokens=768,
-            temperature=0.2,
-            seed=51,
+            "example_input", build, {"req": req, "spec": spec}, ("spec",), max_tokens=384, temperature=0.1, seed=60
         )
-        if self._cut_off(self.review_backend):
-            raise _RequirementReviewFailed("The approved requirement refinement was cut off.")
-        detailed = extract_code(raw).strip()
-        if not detailed:
-            raise _RequirementReviewFailed("The requirement refiner returned an empty specification.")
-        if signature and signature not in detailed:
-            api_heading = re.search(r"(?im)^(#{1,6}[ \t]+(?:exact[ \t]+)?public api)[ \t]*$", detailed)
-            if api_heading:
-                detailed = detailed[: api_heading.end()] + f"\n`{signature}`" + detailed[api_heading.end() :]
-            else:
-                detailed = f"## Public API\n`{signature}`\n\n{detailed}"
-        if timezone and not re.search(rf"\b{re.escape(timezone.group(0))}\b", detailed):
-            detailed += f"\n\n## Timezone\n`{timezone.group(0)}`"
-        omitted_examples = [value for value in examples if value.casefold() not in detailed.casefold()]
-        if omitted_examples:
-            detailed += "\n\n## Illustrative examples from the source\n" + "\n".join(
-                f'- "{example}"' for example in omitted_examples
-            )
-        criteria = [
-            line for line in detailed.splitlines() if re.search(r"\bGiven\b.+\bWhen\b.+\bThen\b", line, re.IGNORECASE)
-        ]
-        if not criteria:
-            function = source_api.group(1).split("(", 1)[0] if source_api else "the function"
-            if re.search(r"\bgreeting\b", req, re.IGNORECASE) and re.search(r"\bname\b", req, re.IGNORECASE):
-                styles = [style for style in ("casual", "friendly") if re.search(rf"\b{style}\b", req, re.IGNORECASE)]
-                greeting_style = f" {' and '.join(styles)}" if styles else ""
-                date_requirement = re.search(r"\b(?:date|time|today)\b", req, re.IGNORECASE)
-                date_text = ""
-                if date_requirement:
-                    date_text = " and the current date/time"
-                    if timezone:
-                        date_text += f" in {timezone.group(0)}"
-                criteria = [
-                    f"- AC-1: Given a name, when `{function}` is called, then it shall return a{greeting_style} "
-                    f"greeting that includes the name{date_text}.",
-                ]
-                if re.search(r"\brandom\w*\b", req, re.IGNORECASE):
-                    criteria.append(
-                        f"- AC-2: Given a name, when `{function}` is called, then the greeting variation shall be "
-                        "selected randomly on each call."
-                    )
-            else:
-                criteria = [
-                    f"- AC-1: Given the inputs stated in the source requirement, when `{function}` is called, "
-                    "then it shall produce the output specified by the source requirement."
-                ]
-            detailed += "\n\n## Acceptance criteria\n" + "\n".join(criteria)
-        return detailed + "\n"
-
-    @staticmethod
-    def _rejected_requirement_draft(req: str, verdict: dict) -> str:
-        return (
-            "# Detailed Requirement Draft - NOT APPROVED\n\n"
-            "## Original requirement\n"
-            f"{req.strip()}\n\n"
-            "## Review analysis\n"
-            f"{verdict['analysis'].strip()}\n\n"
-            "## Clarifications required\n"
-            + "\n".join(f"{i}. {issue}" for i, issue in enumerate(verdict["issues"], 1))
-            + "\n\n## Suggested clarifications\n"
-            + "\n".join(f"{i}. {suggestion}" for i, suggestion in enumerate(verdict["suggestions"], 1))
-            + "\n\n## Acceptance criteria\n"
-            "Pending clarification. Do not implement or generate tests from this draft.\n"
-        )
+        block = re.search(r"```[\w-]*[ \t]*\n(.*?)```", raw, re.DOTALL)
+        return block.group(1).strip()[:800] if block else ""
 
     # ------------------------------------------------------------------ stages
     def _interface(self, req: str, examples: list[Example]) -> str:
@@ -606,9 +426,12 @@ class Coder:
             "interface",
             build,
             {"req": req, "examples": self._examples_block(examples)},
-            max_tokens=512,
+            max_tokens=768,
         )
-        return stubs_only(self._code(raw))
+        stubs = stubs_only(self._code(raw))
+        if is_script(req) and "main" not in public_names(stubs):
+            stubs += "def main(argv: list[str] | None = None) -> int:\n    ...\n"
+        return stubs
 
     @staticmethod
     def _examples_block(examples: list[Example]) -> str:
@@ -628,7 +451,7 @@ class Coder:
             return (
                 f"{self._head(s)}"
                 "List the behaviours to test, one observable behaviour per entry, taken only from the requirements "
-                "(2 to 5 entries, each a short sentence). Do not add error handling or features that are not asked "
+                "(2 to 6 entries, each a short sentence: the normal case and each failure case). Do not add error handling or features that are not asked "
                 "for. Return only a Python list of strings in a python code block."
             )
 
@@ -646,7 +469,7 @@ class Coder:
             return (
                 f"{self._head(s)}"
                 f"Write a SHORT pytest test for exactly this behaviour and nothing else:\n{s['check']}\n\n"
-                f"Rules:\n- One test function with 1-3 asserts.\n{guidance(req)}"
+                f"Rules:\n- One test function with 1-3 asserts.\n{guidance(req, self._source_req)}"
                 f"- These lines are already at the top of the file, do not repeat them:\n{head}\n"
                 f"{s['feedback']}Return ONLY the test function in one python code block."
             )
@@ -711,11 +534,9 @@ class Coder:
                 "You are an independent test reviewer, not the test author. Judge only this test and only this "
                 "behaviour; other behaviours have their own tests. Approve it if it checks the behaviour and every "
                 "correct implementation of the requirements passes it. Reject it only if it expects something the "
-                "requirements do not say, or does not check the behaviour. Examples introduced by 'like' or 'or' are "
-                "illustrative, not required output. `mentions_today(text, zone)` is a correct, already tested helper "
-                "that accepts today's date in any usual format. Return only one Python dict literal in a python code "
-                "block with exactly these keys: {'approved': bool, 'issues': list[str]}. If approved, issues must be "
-                "empty."
+                f"requirements do not say, or does not check the behaviour. {self._review_notes(req)}"
+                "Return only one Python dict literal in a python code block with exactly these keys: "
+                "{'approved': bool, 'issues': list[str]}. If approved, issues must be empty."
             )
 
         raw = self._ask(
@@ -744,6 +565,12 @@ class Coder:
         return verdict
 
     @staticmethod
+    def _review_notes(req: str) -> str:
+        if not date_zone(req)[0]:
+            return ""
+        return "`mentions_today(text, zone)` is a correct helper that accepts today's date in any usual format. "
+
+    @staticmethod
     def _helpers(req: str) -> dict[str, str]:
         return {HELPERS_FILE: DATE_HELPER} if date_zone(req)[0] else {}
 
@@ -762,6 +589,14 @@ class Coder:
         missing = sorted(wanted - names)
         return f"it does not define: {', '.join(missing)}" if missing else None
 
+    def _script_rules(self) -> str:
+        if not is_script(self._source_req):
+            return ""
+        return (
+            "This is a command line script: main() reads sys.argv[1:] when argv is None, and the file ends with "
+            '`if __name__ == "__main__":\\n    sys.exit(main())`.\n'
+        )
+
     def _candidate(self, sections: dict, wanted: set[str], index: int) -> str:
         def build(s):
             return (
@@ -769,6 +604,7 @@ class Coder:
                 f"{s['tests']}\n\nWrite the Python module that implements this. Do NOT write or change tests.\n"
                 "Define the functions/classes with exactly the names and signatures above. For a named time zone use zoneinfo.ZoneInfo, never a fixed hour offset. No top-level side effects: "
                 'no print/input/demo calls at import time (a demo belongs under `if __name__ == "__main__":`).\n'
+                f"{self._script_rules()}"
                 "Return ONLY the content of the file in one python code block."
             )
 
@@ -778,7 +614,7 @@ class Coder:
             "seed": 1000 + index,
         }
         full_sections = {**sections, "tests": self._tests_block()}
-        code = self._code(self._ask("code", build, full_sections, **sampling))
+        code = self._code(self._ask("code", build, full_sections, ("tests",), **sampling))
         if problem := self._check_module(code, wanted):  # one cheap repair before anything is executed
             retry = (
                 f"{build(full_sections)}\n\nYour previous answer was rejected because {problem}.\n"
@@ -817,7 +653,7 @@ class Coder:
                 "Do not blindly fit an implementation to an over-specific or contradictory test: preserve the "
                 "required behavior, especially time-dependent or random behavior, rather than hard-coding outcomes. "
                 "Do not change the tests.\n"
-                "No top-level side effects. Return ONLY the full updated file in one python code block."
+                f"{self._script_rules()}No top-level side effects. Return ONLY the full updated file in one python code block."
             )
 
         full = {**sections, "code": code, "failures": self._failure_report(outcome), "summary": outcome.summary}
@@ -922,18 +758,18 @@ class Coder:
         (self.workspace / "src" / "module.py").unlink(missing_ok=True)
         (self.workspace / "logs" / "llm_calls.jsonl").write_text("")
         (self.workspace / "detailed_req").unlink(missing_ok=True)
-        (self.workspace / "logs" / "requirement_review.json").unlink(missing_ok=True)
+        (self.workspace / "logs" / "requirement_analysis.json").unlink(missing_ok=True)
         for name in ("test_spec.py", "test_model.py", "test_smoke.py", HELPERS_FILE):
             (self.workspace / "tests" / name).unlink(missing_ok=True)
         self.tests, self.weights = {}, {}
-        self.test_reviews = []
+        self.test_reviews, self.assumptions = [], []
         self._source_req, self._unverified = req_text, ""
         best: tuple[float, str, TestOutcome] | None = None
         ever_passed: set[str] = set()
         rounds = 0
         message = ""
         try:
-            detailed_req = self._review_requirement(req_text)
+            detailed_req = self._analyze(req_text)
             # only the user's own text: an example that the model adds while rewriting the requirement may be
             # wrong, and a test made from it would fail correct code
             examples = extract_examples(req_text)
@@ -943,7 +779,7 @@ class Coder:
             best, ever_passed, rounds, message = self._search(sections, wanted)
         except _OutOfTime:
             message = f"time budget of {self.config.max_seconds:.0f}s used up"
-        except (_PromptTooLarge, _TestsNotVerified, _RequirementNotApproved, _RequirementReviewFailed) as e:
+        except (_PromptTooLarge, _TestsNotVerified, _NothingToBuild) as e:
             message = str(e)
         return self._finish(best, ever_passed, rounds, time.monotonic() - started, message)
 
@@ -977,6 +813,7 @@ class Coder:
                 seconds,
                 "; ".join(filter(None, [self._unverified, message])),
             )
+        result.assumptions = self.assumptions
         (self.workspace / "logs" / "result.json").write_text(json.dumps(asdict(result), indent=2))
         return result
 
@@ -991,7 +828,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rounds", type=int, default=CoderConfig.max_rounds)
     parser.add_argument("--test-attempts", type=int, default=CoderConfig.test_attempts, help="tries per test")
     parser.add_argument("--max-seconds", type=float, default=CoderConfig.max_seconds)
-    parser.add_argument("--n-ctx", type=int, default=ModelConfig.n_ctx)
+    parser.add_argument("--n-ctx", type=int, default=max(ModelConfig.n_ctx, 8192))  # specification + tests + code
     args = parser.parse_args(argv)
     if args.hardware:
         print(hardware_report(detect_hardware(), args.n_ctx))
@@ -1016,6 +853,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  failing: {item}")
     for item in result.contested:
         print(f"  contested (no implementation passed it, the test may be wrong): {item}")
+    if result.assumptions:
+        print(f"  assumptions (if one is wrong, say so in {args.req} and rerun):")
+        for item in result.assumptions:
+            print(f"    - {item}")
     return 0 if result.ok else 1
 
 

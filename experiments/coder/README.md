@@ -16,12 +16,8 @@ python -m pytest ws/tests                                                  # rer
 python -m experiments.coder.agent --hardware [--n-ctx 8192]               # detected memory and the models that fit
 ```
 
-Pipeline: an initial requirements review checks specificity, consistency, feasibility, and testability. An approved
-formal refinement is saved to `ws/detailed_req` and is the only requirement used by later stages. A rejected
-requirement stops before interface or code generation; the analysis, clarification suggestions, and an explicitly
-unapproved draft are saved in `logs/requirement_review.json` and `detailed_req`. The remaining pipeline generates
-spec-example tests, interface stubs and model tests, then
-several candidate implementations, and repairs of failing tests starting from the best code.
+Pipeline: requirement analysis (saved to `ws/detailed_req`, used by all later stages), spec-example tests, interface
+stubs, model tests, several candidate implementations, and repairs of failing tests starting from the best code.
 The exact accepted tests are saved in the workspace and included in every implementation and repair prompt. A
 separate reviewer backend can be supplied with `Coder(..., review_backend=...)`; by default the same local backend
 performs both review roles to avoid loading another model. A prompt that cannot fit the complete requirement and
@@ -33,6 +29,12 @@ Model choice: the budget is the usable GPU memory (all CUDA GPUs, free memory mi
 on Apple Silicon (75 % from 48 GB; a raised `iogpu.wired_limit_mb` is respected) or 60 % of the free RAM on CPU. The
 catalog covers 4 GB up to 48 GB machines (Qwen2.5-Coder 1.5B to 32B, Qwen3-Coder-30B-A3B); the Mac factors are
 approximations. Files already in the models folder are preferred over downloads.
+
+The analysis (`analysis.py`). This step does not reject: open points are
+filled with assumptions, which are printed at the end; correct the requirement and rerun if one is wrong. The
+original text stays in the specification and has the last word. A requirement that says "script" or "command line"
+gets a `main(argv) -> int` entry point (0 on success, 1 with a warning on failure); the result is run as
+`python <workspace>/src/module.py <arguments>`.
 
 Model tests are built one behaviour at a time (`testgen.py`): the model lists the behaviours, writes one test for each,
 and every test is checked on its own (static rules, a run against the empty interface, the reviewer) with up to
