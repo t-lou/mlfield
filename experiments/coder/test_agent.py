@@ -1,10 +1,14 @@
 """Pipeline tests with a scripted fake model: no llama_cpp, no network."""
 
 import json
+import subprocess
+import sys
 import tempfile
+from datetime import datetime, timedelta
 
-from experiments.coder import agent, sandbox, spec
+from experiments.coder import agent, sandbox, spec, testgen
 from experiments.coder.agent import Coder, CoderConfig, fit_prompt, sources_of_tests
+from experiments.coder.llm_programmer import add_missing_import, find_test_issues
 
 REQ = """Write slugify(text) and word_count(text).
 - slugify("Hello World") -> "hello-world"
@@ -76,6 +80,7 @@ class Script:
             "requirement_review": [REQUIREMENT_REVIEW],
             "requirement_refinement": [REQUIREMENT_REFINEMENT],
             "API": [interface],
+            "plan": ["```python\n['the functions behave as specified']\n```"],
             "tests": [tests],
             "review": ["```python\n{'approved': True, 'issues': []}\n```"],
             "code": list(codes),
@@ -92,6 +97,8 @@ class Script:
             kind = "requirement_refinement"
         elif "List the public API" in prompt:
             kind = "API"
+        elif "List the behaviours to test" in prompt:
+            kind = "plan"
         elif "Write a SHORT pytest" in prompt:
             kind = "tests"
         elif "You are an independent test reviewer" in prompt:
@@ -115,6 +122,17 @@ def solve(tmp_path, backend, **config):
 
 
 # ---------------- spec examples ----------------
+def test_an_example_invented_by_the_rewrite_does_not_become_a_test(tmp_path):
+    backend = Script()
+    invented = DETAILED_REQ + '- `slugify("A b") -> "wrong"`\n'
+    backend.queues["requirement_refinement"] = ["```markdown\n" + invented + "\n```"]
+    result = Coder(tmp_path / "ws", backend).solve(REQ)
+    assert result.status == "passed", result.failing
+    assert "wrong" not in (tmp_path / "ws" / "tests" / "test_spec.py").read_text()
+    log = (tmp_path / "ws" / "logs" / "llm_calls.jsonl").read_text().splitlines()
+    assert all({"prompt", "answer"} <= set(json.loads(line)) for line in log)
+
+
 def test_examples_become_tests_that_run_without_any_model():
     examples = spec.extract_examples(REQ)
     assert [(e.call, e.expected) for e in examples] == [
@@ -165,18 +183,20 @@ def test_good_candidate_passes_and_everything_is_written(tmp_path):
     backend = Script()
     result = solve(tmp_path, backend)
     assert result.status == "passed" and result.ok and result.passed == result.total == 4
-    assert result.rounds == 0 and result.llm_calls == 6  # review, refinement, interface, tests, review, candidate
+    assert result.rounds == 0 and result.llm_calls == 7  # review, refinement, interface, plan, test, review, candidate
     ws = tmp_path / "ws"
     assert "def slugify" in (ws / "src" / "module.py").read_text()
     assert (ws / "detailed_req").read_text() == DETAILED_REQ
     assert json.loads((ws / "logs" / "requirement_review.json").read_text())["approved"] is True
     assert (ws / "tests" / "test_spec.py").exists() and (ws / "tests" / "test_model.py").exists()
     assert json.loads((ws / "logs" / "result.json").read_text())["status"] == "passed"
-    assert len((ws / "logs" / "llm_calls.jsonl").read_text().splitlines()) == 6
+    assert len((ws / "logs" / "llm_calls.jsonl").read_text().splitlines()) == 7
     assert json.loads((ws / "logs" / "test_review.json").read_text()) == [
-        {"attempt": 1, "approved": True, "issues": []}
+        {"check": "the functions behave as specified", "attempt": 1, "approved": True, "issues": []}
     ]
-    assert MODEL_TESTS.removeprefix("```python\n").removesuffix("```") in backend.prompts_of("Accepted tests")[0]
+    suite = (ws / "tests" / "test_model.py").read_text()
+    assert "def test_slug_extra_spaces" in suite and "def test_count_empty" in suite
+    assert suite in backend.prompts_of("Accepted tests")[0]
     # the requirement text comes first in every prompt: the same prefix is reused from the model's cache
     downstream = [
         p
@@ -188,7 +208,7 @@ def test_good_candidate_passes_and_everything_is_written(tmp_path):
 
 def test_best_of_several_candidates_is_selected_without_repair(tmp_path):
     result = solve(tmp_path, Script(codes=(WRONG_CODE, GOOD_CODE)), n_candidates=2)
-    assert result.status == "passed" and result.rounds == 0 and result.llm_calls == 7
+    assert result.status == "passed" and result.rounds == 0 and result.llm_calls == 8
 
 
 def test_refined_requirement_is_saved_and_used_for_all_downstream_prompts(tmp_path):
@@ -394,7 +414,8 @@ def test_reviewer_rejects_incomplete_suite_then_accepts_revised_suite(tmp_path):
     test_prompts = backend.prompts_of("Write a SHORT pytest")
     assert "missing a required word_count case" in test_prompts[1]
     assert "test_count_empty" not in (tmp_path / "ws" / "tests" / "test_model.py").read_text()
-    assert json.loads((tmp_path / "ws" / "logs" / "test_review.json").read_text()) == [
+    reviews = json.loads((tmp_path / "ws" / "logs" / "test_review.json").read_text())
+    assert [{k: v for k, v in review.items() if k != "check"} for review in reviews] == [
         {"attempt": 1, "approved": False, "issues": ["missing a required word_count case"]},
         {"attempt": 2, "approved": True, "issues": []},
     ]
@@ -453,7 +474,25 @@ def test_dynamic_tests_reject_fixed_dates_and_incomplete_greeting_choices():
     assert any("omitting its required name/date" in issue for issue in issues)
 
 
-def test_unverified_tests_block_implementation(tmp_path):
+def test_tests_that_share_their_first_line_are_not_degenerate():
+    body = '    result = say_hi("Max")\n    assert "Max" in result\n'
+    tests = "from module import say_hi\n" + "".join(f"\ndef test_{i}():\n{body}" for i in range(5))
+    assert find_test_issues(tests) == []
+    looping = "from module import say_hi\n\ndef test_a():\n" + '    assert "Max" in say_hi("Max")\n' * 4
+    assert any("is repeated" in issue for issue in find_test_issues(looping))
+
+
+def test_a_sample_name_is_not_treated_as_a_sample_output():
+    req = 'Greet like "Hi Max, have a nice day" or "Hello Max". Vary each time. The name may be "Max".'
+    tests = (
+        "from module import say_hi\n\ndef test_a(monkeypatch):\n"
+        "    monkeypatch.setattr('random.choice', lambda items: items[0])\n"
+        '    assert say_hi("Max").count("Max") == 1\n'
+    )
+    assert agent._dynamic_output_issues(req, tests) == []
+
+
+def test_rejected_tests_give_unverified_code_not_a_pass(tmp_path):
     backend = Script()
     backend.queues["review"] = ["```python\n{'approved': False, 'issues': ['does not test a required behavior']}\n```"]
     stale = tmp_path / "ws" / "tests" / "test_model.py"
@@ -463,10 +502,102 @@ def test_unverified_tests_block_implementation(tmp_path):
     stale_module.parent.mkdir(parents=True)
     stale_module.write_text("def old_result():\n    return True\n")
     result = solve(tmp_path, backend, test_attempts=1)
-    assert result.status == "failed" and "code generation was not started" in result.message
-    assert not backend.prompts_of("Write the Python module")
-    assert not stale.exists() and not stale_module.exists()
+    assert result.status == "unverified" and not result.ok, result.message
+    assert "0/1 behaviours have an approved test" in result.message
+    assert "does not test a required behavior" in (tmp_path / "ws" / "logs" / "test_review.json").read_text()
+    assert stale_module.read_text() != "def old_result():\n    return True\n"
+    # the reviewer alone does not throw a runnable test away
+    assert "def test_slug_extra_spaces" in stale.read_text() and "test_stale" not in stale.read_text()
     assert len((tmp_path / "ws" / "logs" / "llm_calls.jsonl").read_text().splitlines()) == result.llm_calls
+
+
+def test_an_implementation_given_as_interface_is_cut_down_to_stubs(tmp_path):
+    implemented = (
+        "```python\nimport re\ndef slugify(text: str) -> str:\n    return 'SECRET'\n\n"
+        "def word_count(text: str) -> int:\n    return 42\n```"
+    )
+    backend = Script(interface=implemented)
+    assert solve(tmp_path, backend).ok
+    assert not any("SECRET" in prompt for prompt in backend.prompts)
+
+
+def test_the_workspace_tests_run_with_plain_pytest(tmp_path):
+    assert solve(tmp_path, Script()).ok
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(tmp_path / "ws" / "tests")],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run.returncode == 0, run.stdout
+
+
+def test_a_missing_import_is_added_and_a_pasted_copy_removed():
+    pasted = "def f(x):\n    return 1\n\n\ndef test_a():\n    assert f(2) == 2\n"
+    fixed = add_missing_import(pasted, {"f"})
+    assert fixed.startswith("from module import f\n") and "def f(" not in fixed
+    assert find_test_issues(fixed) == []
+    assert add_missing_import(fixed, {"f"}) == fixed
+
+
+def test_one_bad_test_does_not_sink_the_others(tmp_path):
+    mixed = (
+        "```python\ndef test_slug():\n    assert slugify('  A b ') == 'a-b'\n\n\n"
+        "def test_broken():\n    assert slugify(missing) == 'x'\n```"
+    )
+    result = solve(tmp_path, Script(tests=mixed))
+    suite = (tmp_path / "ws" / "tests" / "test_model.py").read_text()
+    assert result.ok, result.message
+    assert "def test_slug" in suite and "test_broken" not in suite
+
+
+def test_each_behaviour_gets_its_own_test_and_a_missing_one_is_named(tmp_path):
+    backend = Script()
+    backend.queues["plan"] = ["```python\n['slugs are lowercase', 'words are counted']\n```"]
+    backend.queues["tests"] = [
+        "```python\ndef test_slug():\n    assert slugify('  A b ') == 'a-b'\n```",
+        "```python\ndef test_nothing():\n    assert True\n```",  # never calls the module
+    ]
+    result = solve(tmp_path, backend)
+    assert result.status == "unverified"
+    assert "1/2 behaviours" in result.message and "words are counted" in result.message
+    assert "slugs are lowercase" not in result.message
+
+
+def test_the_date_helper_accepts_usual_formats_only_for_today():
+    scope = {}
+    exec(testgen.DATE_HELPER, scope)  # noqa: S102
+    today = datetime.now()
+    mentions = scope["mentions_today"]
+    assert mentions(f"today is {today:%Y-%m-%d}")
+    assert mentions(f"today is {today.day} {today:%B}") and mentions(f"it is {today:%b} {today.day}!")
+    other = today + timedelta(days=1)
+    assert not mentions(f"today is {other:%Y-%m-%d}") and not mentions("have a nice day")
+
+
+def test_a_date_format_used_as_expected_text_is_rejected():
+    wrong = "from module import f\n\ndef test_a():\n    assert '%d of %B' in f()\n"
+    right = "from module import f\n\ndef test_a():\n    assert date.today().strftime('%d') in f()\n"
+    assert any("strftime" in issue for issue in find_test_issues(wrong))
+    assert find_test_issues(right) == []
+
+
+def test_patching_the_builtin_clock_is_rejected():
+    tests = (
+        "from datetime import datetime\nfrom module import f\n\n"
+        "def test_a(monkeypatch):\n    monkeypatch.setattr(datetime, 'now', lambda: None)\n    assert f()\n"
+    )
+    assert any("cannot be patched" in issue for issue in find_test_issues(tests))
+    as_string = tests.replace("datetime, 'now'", "'datetime.datetime.now'")
+    assert any("cannot be patched" in issue for issue in find_test_issues(as_string))
+
+
+def test_smoke_tests_accept_correct_code_and_reject_code_that_ignores_the_input():
+    req = 'Greet the name "Max", like "Hi Max, have a nice day". `say_hi(name: str) -> str`'
+    tests = {"test_smoke.py": agent.smoke_tests(req, "def say_hi(name: str) -> str: ...\n")}
+    assert sandbox.run_pytest("def say_hi(name):\n    return f'Hey {name}'\n", tests).all_passed
+    assert not sandbox.run_pytest("def say_hi(name):\n    return 'Hey'\n", tests).all_passed
 
 
 def test_reviewer_can_use_a_distinct_backend(tmp_path):

@@ -39,9 +39,22 @@ from experiments.coder.llm_programmer import (
     hardware_report,
     imported_names,
     salvage_python,
+    stubs_only,
 )
 from experiments.coder.sandbox import TestOutcome, run_pytest
 from experiments.coder.spec import Example, examples_to_tests, extract_examples
+from experiments.coder.testgen import (
+    DATE_HELPER,
+    HELPERS_FILE,
+    assemble,
+    date_zone,
+    execution_issues,
+    guidance,
+    header,
+    parse_checks,
+    public_names,
+    split_tests,
+)
 
 SPEC_WEIGHT = 3  # a test from the requirements is worth three model-written ones
 _CUT_OFF = ("length", "degenerate")
@@ -55,14 +68,14 @@ class CoderConfig:
     max_seconds: float = 900.0  # wall-clock budget of one solve()
     test_timeout: float = 30.0  # per pytest run
     use_interface: bool = True
-    test_attempts: int = 3  # rewrites of a rejected test file
+    test_attempts: int = 3  # tries per behaviour to test
     code_tokens: int = 1536
-    test_tokens: int = 1024
+    test_tokens: int = 768
 
 
 @dataclass
 class SolveResult:
-    status: str  # passed | passed_grounded | partial | failed
+    status: str  # passed | passed_grounded | unverified | partial | failed
     passed: int = 0
     total: int = 0
     failing: list[str] = field(default_factory=list)
@@ -131,6 +144,49 @@ def sources_of_tests(tests_src: str) -> dict[str, str]:
     return out
 
 
+# lets `pytest <workspace>/tests` find the generated module; the coder's own runs use a separate directory
+_CONFTEST = """import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+"""
+
+_PLACEHOLDERS = {"str": "'text'", "int": "1", "float": "1.0", "bool": "True", "list": "[]", "dict": "{}"}
+
+
+def smoke_tests(req: str, interface: str) -> str:
+    """Tests that need no model, for when no model-written suite was accepted: every function of the interface
+    can be called and returns its annotated type. Deliberately weak, so that they cannot reject correct code."""
+    try:
+        tree = ast.parse(interface)
+    except SyntaxError:
+        return ""
+    quoted = re.findall(r'"([^"\n]+)"', req)
+    sample = next((q for q in quoted if len(q.split()) == 1), None)
+    echoed = sample and any(sample in other and other != sample for other in quoted)
+    names, tests = [], []
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef) or node.name.startswith("_"):
+            continue
+        required = node.args.args[: len(node.args.args) - len(node.args.defaults)]
+        kinds = [a.annotation.id if isinstance(a.annotation, ast.Name) else None for a in required]
+        if node.args.posonlyargs or node.args.kwonlyargs or any(k not in _PLACEHOLDERS for k in kinds):
+            continue
+        values = [repr(sample) if k == "str" and sample else _PLACEHOLDERS[k] for k in kinds]
+        returns = node.returns.id if isinstance(node.returns, ast.Name) else None
+        body = [f"    result = {node.name}({', '.join(values)})"]
+        if returns in _PLACEHOLDERS:
+            body.append(f"    assert isinstance(result, {'(int, float)' if returns == 'float' else returns})")
+        # the requirement's sample outputs repeat the sample input, e.g. "Max" in "Hi Max, ..."
+        if returns == "str" and echoed and "str" in kinds:
+            body.append(f"    assert {sample!r} in result")
+        names.append(node.name)
+        tests.append(f"def test_smoke_{node.name}():\n" + "\n".join(body) + "\n")
+    if not tests:
+        return ""
+    return f"from module import {', '.join(names)}\n\n\n" + "\n\n".join(tests)
+
+
 def _dynamic_output_issues(req: str, tests_src: str) -> list[str]:
     """Reject exact output checks when the requirement makes the result time- or random-dependent."""
     if not re.search(
@@ -154,6 +210,8 @@ def _dynamic_output_issues(req: str, tests_src: str) -> list[str]:
     }
     illustrative = re.search(r"\b(?:like|such as)\b", req, re.IGNORECASE) and re.search(r"\bor\b", req, re.IGNORECASE)
     example_strings = set(re.findall(r"""["']([^"']+)["']""", req)) if illustrative else set()
+    # a sample output is a phrase; a quoted single word such as the sample name "Max" is an input
+    example_strings = {text for text in example_strings if len(text.split()) > 1}
     issues = []
 
     def calls_api(value: ast.AST) -> bool:
@@ -277,6 +335,8 @@ class Coder:
             "answer_chars": len(answer),
             "seconds": round(time.monotonic() - started, 2),
             "finish": getattr(backend, "last_finish_reason", None),
+            "prompt": prompt,
+            "answer": answer,
         }
         with (self.workspace / "logs" / "llm_calls.jsonl").open("a") as log:
             log.write(json.dumps(record) + "\n")
@@ -548,9 +608,7 @@ class Coder:
             {"req": req, "examples": self._examples_block(examples)},
             max_tokens=512,
         )
-        code = self._code(raw)
-        names = defined_names(code)
-        return code if names else ""
+        return stubs_only(self._code(raw))
 
     @staticmethod
     def _examples_block(examples: list[Example]) -> str:
@@ -565,94 +623,105 @@ class Coder:
         api = f"Public API (use exactly these names and signatures):\n```python\n{s['interface']}```\n\n"
         return f"Requirements:\n{s['req']}\n\n{api if s['interface'] else ''}{s['examples']}"
 
-    def _test_draft(self, req: str, interface: str, examples: list[Example], index: int) -> str:
-        api_names = defined_names(interface) or set()
+    def _plan_tests(self, req: str, interface: str, examples: list[Example]) -> list[str]:
+        def build(s):
+            return (
+                f"{self._head(s)}"
+                "List the behaviours to test, one observable behaviour per entry, taken only from the requirements "
+                "(2 to 5 entries, each a short sentence). Do not add error handling or features that are not asked "
+                "for. Return only a Python list of strings in a python code block."
+            )
+
+        sections = {"req": req, "interface": interface, "examples": self._examples_block(examples)}
+        raw = self._ask("test_plan", build, sections, max_tokens=384, temperature=0.1, seed=90)
+        return parse_checks(self._code(raw), req)
+
+    def _write_test(self, req: str, interface: str, examples: list[Example], check: str, index: int):
+        """One test for one behaviour. Returns (imports, support, tests, approved by the reviewer) or None."""
+        api_names = public_names(interface)
+        head = header(req, api_names)
+        helpers = self._helpers(req)
 
         def build(s):
             return (
                 f"{self._head(s)}"
-                f"Write a SHORT pytest file for this.\n\nRules:\n"
-                f"- 3 to 5 short test functions, each testing ONE behaviour with 1-3 asserts.\n"
-                f"- Take expected values ONLY from the requirements. Examples introduced by 'like' or 'or' are "
-                f"illustrative, not exact expected output. Do not invent behaviour or repeat the examples above.\n"
-                f"- Fixed inputs, deterministic: no randomness, no clock, no network. No loops; use "
-                f"@pytest.mark.parametrize for several inputs.\n"
-                f"- If output depends on the current date/time, derive expected date from the clock at test runtime, "
-                f"never hard-code a date. For random output, test stable properties or control the random source.\n"
-                f"- For dynamic output, do not assert one full sample string or require successive random calls "
-                f"to differ; check stable properties and allowed formats instead.\n"
-                f"- `pytest.MonkeyPatch()` is not a context manager; use `pytest.MonkeyPatch.context()` or the "
-                f"`monkeypatch` fixture.\n"
-                f"- The implementation is the module `module`: `from module import ...` (import every name you test).\n"
-                f"{s['feedback']}Return ONLY the test file in one python code block."
+                f"Write a SHORT pytest test for exactly this behaviour and nothing else:\n{s['check']}\n\n"
+                f"Rules:\n- One test function with 1-3 asserts.\n{guidance(req)}"
+                f"- These lines are already at the top of the file, do not repeat them:\n{head}\n"
+                f"{s['feedback']}Return ONLY the test function in one python code block."
             )
 
-        sections = {"req": req, "interface": interface, "examples": self._examples_block(examples), "feedback": ""}
+        sections = {
+            "req": req,
+            "interface": interface,
+            "examples": self._examples_block(examples),
+            "check": check,
+            "feedback": "",
+        }
+        unapproved = None  # runs and is well-formed, but the reviewer did not like it
         for attempt in range(self.config.test_attempts):
             raw = self._ask(
                 "tests",
                 build,
                 sections,
                 max_tokens=self.config.test_tokens,
-                temperature=0.2 + 0.2 * index,
+                temperature=min(0.2 + 0.25 * attempt, 0.8),
                 repeat_penalty=1.05 + 0.05 * attempt,
                 seed=100 + 10 * index + attempt,
             )
             code = self._code(raw)
-            issues = find_test_issues(code) + _dynamic_output_issues(req, code)
+            imports, support, tests = split_tests(code, api_names)
+            issues = [] if tests else find_test_issues(code) or ["no test function"]
             if api_names and (unknown := sorted(imported_names(code) - api_names)):
                 issues.append(f"imports names that are not in the public API: {', '.join(unknown)}")
-            if self._cut_off():
-                issues.append("the answer was cut off, it is too long")
-            if issues:
-                self.test_reviews.append({"attempt": attempt + 1, "approved": False, "issues": issues})
-                sections["feedback"] = (
-                    "Your previous test file was rejected by the deterministic check:\n- "
-                    + "\n- ".join(issues)
-                    + "\nWrite a corrected complete test file.\n"
-                )
-                continue
-
-            verdict = self._review_tests(req, interface, examples, code, attempt)
-            if verdict["approved"]:
-                self.test_reviews.append({"attempt": attempt + 1, **verdict})
-                return code
-            self.test_reviews.append({"attempt": attempt + 1, **verdict})
+                tests = {}
+            good = {}
+            for name, source in list(tests.items())[:2]:
+                one = assemble(head, imports, support, {name: source})
+                found = find_test_issues(one) + _dynamic_output_issues(req, one)
+                found = found or execution_issues(interface, one, helpers, self.config.test_timeout)
+                if found:
+                    issues += found
+                else:
+                    good[name] = source
+            review = {"check": check, "attempt": attempt + 1}
+            if good:
+                verdict = self._review_tests(req, interface, check, assemble(head, imports, support, good), attempt)
+                self.test_reviews.append({**review, **verdict})
+                if verdict["approved"]:
+                    return imports, support, good, True
+                unapproved = imports, support, good, False
+                issues = verdict["issues"]
+            else:
+                self.test_reviews.append({**review, "approved": False, "issues": issues})
             sections["feedback"] = (
-                "An independent reviewer rejected your test file:\n- "
-                + "\n- ".join(verdict["issues"])
-                + "\nRevise the complete test file to cover only behavior required by the specification.\n"
+                f"Your previous attempt:\n```python\n{_trim_middle(code, 900)}\n```\nIt was rejected:\n- "
+                + "\n- ".join(dict.fromkeys(issues))
+                + "\nWrite a different, corrected test.\n"
             )
-        return ""
+        return unapproved
 
-    def _review_tests(self, req: str, interface: str, examples: list[Example], tests: str, attempt: int) -> dict:
+    def _review_tests(self, req: str, interface: str, check: str, tests: str, attempt: int) -> dict:
         def build(s):
             return (
                 f"Requirements:\n{s['req']}\n\n"
                 f"Required public API:\n```python\n{s['interface']}\n```\n\n"
-                f"Explicit examples (already covered by deterministic tests; do not require duplication):\n{s['examples']}\n"
-                f"Complete proposed test file:\n```python\n{s['tests']}\n```\n"
-                "You are an independent test reviewer, not the test author. Check the tests against the requirement. "
-                "Reject if a stated behavior is not tested, if an expected value or behavior is "
-                "invented, or if the file is incomplete or internally inconsistent. Do not require tests for behavior "
-                "the requirement does not specify. Examples introduced by 'like', 'such as', or 'or' are illustrative, "
-                "not exact required outputs. For a current-date requirement, accept an expected date derived from the "
-                "test-time clock but reject a hard-coded date. For random behavior, require stable properties or "
-                "controlled randomness. "
-                "Be conservative: ambiguous requirements must not be turned into guessed assertions. Return only one "
-                "Python dict literal in a python code block with exactly these "
-                "keys: {'approved': bool, 'issues': list[str]}. If approved, issues must be empty."
+                f"Behaviour under test:\n{s['check']}\n\n"
+                f"Proposed test:\n```python\n{s['tests']}\n```\n"
+                "You are an independent test reviewer, not the test author. Judge only this test and only this "
+                "behaviour; other behaviours have their own tests. Approve it if it checks the behaviour and every "
+                "correct implementation of the requirements passes it. Reject it only if it expects something the "
+                "requirements do not say, or does not check the behaviour. Examples introduced by 'like' or 'or' are "
+                "illustrative, not required output. `mentions_today(text, zone)` is a correct, already tested helper "
+                "that accepts today's date in any usual format. Return only one Python dict literal in a python code "
+                "block with exactly these keys: {'approved': bool, 'issues': list[str]}. If approved, issues must be "
+                "empty."
             )
 
         raw = self._ask(
             "test_review",
             build,
-            {
-                "req": req,
-                "interface": interface,
-                "examples": self._examples_block(examples),
-                "tests": tests,
-            },
+            {"req": req, "interface": interface, "check": check, "tests": tests},
             max_tokens=384,
             temperature=0.1,
             seed=2000 + attempt,
@@ -674,8 +743,17 @@ class Coder:
             verdict["issues"] = ["reviewer rejected the tests without explaining why"]
         return verdict
 
+    @staticmethod
+    def _helpers(req: str) -> dict[str, str]:
+        return {HELPERS_FILE: DATE_HELPER} if date_zone(req)[0] else {}
+
     def _tests_block(self) -> str:
-        return "\n".join(f"### {name}\n```python\n{source}```" for name, source in self.tests.items())
+        block = "\n".join(
+            f"### {name}\n```python\n{source}```" for name, source in self.tests.items() if name != HELPERS_FILE
+        )
+        if HELPERS_FILE in self.tests:
+            block += "\n`mentions_today(text, zone)` is true if the text contains today's date, correctly written."
+        return block
 
     def _check_module(self, code: str, wanted: set[str]) -> str | None:
         names = defined_names(code)
@@ -689,7 +767,7 @@ class Coder:
             return (
                 f"{self._head(s)}Accepted tests (complete; make the implementation pass these exact tests):\n"
                 f"{s['tests']}\n\nWrite the Python module that implements this. Do NOT write or change tests.\n"
-                "Define the functions/classes with exactly the names and signatures above. No top-level side effects: "
+                "Define the functions/classes with exactly the names and signatures above. For a named time zone use zoneinfo.ZoneInfo, never a fixed hour offset. No top-level side effects: "
                 'no print/input/demo calls at import time (a demo belongs under `if __name__ == "__main__":`).\n'
                 "Return ONLY the content of the file in one python code block."
             )
@@ -754,6 +832,42 @@ class Coder:
         )
         return self._code(raw)
 
+    def _model_tests(self, req: str, interface: str, examples: list[Example]) -> None:
+        checks = self._plan_tests(req, interface, examples)
+        imports, support, tests, weak = [], {}, {}, []
+        for index, check in enumerate(checks):
+            written = self._write_test(req, interface, examples, check, index)
+            if written is None or not written[3]:
+                weak.append(check)
+            if written is None:
+                continue
+            imports += written[0]
+            support.update({k: v for k, v in written[1].items() if k not in support})
+            for name, source in written[2].items():
+                new = name
+                while new in tests:
+                    new += "_too"
+                tests[new] = source.replace(f"def {name}(", f"def {new}(", 1)
+
+        name = "test_model.py"
+        if tests:
+            suite = assemble(header(req, public_names(interface)), imports, support, tests)
+            self.tests.update(self._helpers(req))
+            if weak:
+                self._unverified = (
+                    f"{len(checks) - len(weak)}/{len(checks)} behaviours have an approved test "
+                    "(reasons: logs/test_review.json); not verified: " + " | ".join(weak)
+                )
+        else:
+            name, suite = "test_smoke.py", smoke_tests(self._source_req, interface)
+            rejected = "no usable model-written test (reasons: logs/test_review.json)"
+            if not suite:
+                raise _TestsNotVerified(f"{rejected}; code generation was not started")
+            self._unverified = f"{rejected}; the code is only smoke-tested, check it yourself"
+        self.tests[name], self.weights[name] = suite, 1
+        for file_name, source in self.tests.items():
+            (self.workspace / "tests" / file_name).write_text(source)
+
     def _prepare(self, req_text: str, examples: list[Example]) -> tuple[set[str], dict[str, str]]:
         interface = self._interface(req_text, examples) if self.config.use_interface else ""
         wanted = (defined_names(interface) or set()) | {e.function for e in examples}
@@ -763,13 +877,7 @@ class Coder:
             "examples": self._examples_block(examples),
             "tests": self._tests_block(),
         }
-        draft = self._test_draft(req_text, interface, examples, 0)
-        if not draft.strip():
-            raise _TestsNotVerified(
-                "no complete test suite passed independent requirement review; code generation was not started"
-            )
-        self.tests["test_model.py"], self.weights["test_model.py"] = draft, 1
-        (self.workspace / "tests" / "test_model.py").write_text(draft)
+        self._model_tests(req_text, interface, examples)
         sections["tests"] = self._tests_block()
         return wanted, sections
 
@@ -815,23 +923,20 @@ class Coder:
         (self.workspace / "logs" / "llm_calls.jsonl").write_text("")
         (self.workspace / "detailed_req").unlink(missing_ok=True)
         (self.workspace / "logs" / "requirement_review.json").unlink(missing_ok=True)
-        for name in ("test_spec.py", "test_model.py"):
+        for name in ("test_spec.py", "test_model.py", "test_smoke.py", HELPERS_FILE):
             (self.workspace / "tests" / name).unlink(missing_ok=True)
         self.tests, self.weights = {}, {}
         self.test_reviews = []
+        self._source_req, self._unverified = req_text, ""
         best: tuple[float, str, TestOutcome] | None = None
         ever_passed: set[str] = set()
         rounds = 0
         message = ""
         try:
             detailed_req = self._review_requirement(req_text)
+            # only the user's own text: an example that the model adds while rewriting the requirement may be
+            # wrong, and a test made from it would fail correct code
             examples = extract_examples(req_text)
-            seen_examples = {(example.call, example.expected, example.raises) for example in examples}
-            for example in extract_examples(detailed_req):
-                key = (example.call, example.expected, example.raises)
-                if key not in seen_examples:
-                    examples.append(example)
-                    seen_examples.add(key)
             if spec_tests := examples_to_tests(examples):
                 self.tests["test_spec.py"], self.weights["test_spec.py"] = spec_tests, SPEC_WEIGHT
             wanted, sections = self._prepare(detailed_req, examples)
@@ -845,6 +950,7 @@ class Coder:
     def _finish(self, best, ever_passed: set[str], rounds: int, seconds: float, message: str) -> SolveResult:
         for name, source in self.tests.items():
             (self.workspace / "tests" / name).write_text(source)
+        (self.workspace / "tests" / "conftest.py").write_text(_CONFTEST)
         (self.workspace / "logs" / "test_review.json").write_text(json.dumps(self.test_reviews, indent=2))
         if best is None:
             result = SolveResult("failed", rounds=rounds, llm_calls=self.llm_calls, seconds=seconds, message=message)
@@ -855,8 +961,8 @@ class Coder:
             contested = sorted(t for t in outcome.failed if not t.startswith("test_spec.py") and t not in ever_passed)
             spec_ok = "test_spec.py" in self.tests and not any(t.startswith("test_spec.py") for t in outcome.failed)
             if outcome.all_passed:
-                status = "passed"
-            elif spec_ok and not outcome.errors and set(outcome.failed) == set(contested):
+                status = "unverified" if self._unverified else "passed"
+            elif spec_ok and not self._unverified and not outcome.errors and set(outcome.failed) == set(contested):
                 status = "passed_grounded"
             else:
                 status = "partial" if outcome.passed else "failed"
@@ -869,7 +975,7 @@ class Coder:
                 rounds,
                 self.llm_calls,
                 seconds,
-                message,
+                "; ".join(filter(None, [self._unverified, message])),
             )
         (self.workspace / "logs" / "result.json").write_text(json.dumps(asdict(result), indent=2))
         return result
@@ -883,6 +989,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", default="auto", help="'auto', a catalog key or a .gguf path")
     parser.add_argument("--candidates", type=int, default=CoderConfig.n_candidates)
     parser.add_argument("--rounds", type=int, default=CoderConfig.max_rounds)
+    parser.add_argument("--test-attempts", type=int, default=CoderConfig.test_attempts, help="tries per test")
     parser.add_argument("--max-seconds", type=float, default=CoderConfig.max_seconds)
     parser.add_argument("--n-ctx", type=int, default=ModelConfig.n_ctx)
     args = parser.parse_args(argv)
@@ -892,12 +999,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.req is None:
         parser.error("--req is required")
     backend = LlamaCppBackend(ModelConfig(model_name=args.model, n_ctx=args.n_ctx))
-    config = CoderConfig(n_candidates=args.candidates, max_rounds=args.rounds, max_seconds=args.max_seconds)
+    config = CoderConfig(
+        n_candidates=args.candidates,
+        max_rounds=args.rounds,
+        max_seconds=args.max_seconds,
+        test_attempts=args.test_attempts,
+    )
     result = Coder(args.workspace, backend, config).solve(args.req.read_text())
     print(
         f"[{result.status}] {result.passed}/{result.total} tests, {result.rounds} repair rounds, "
-        f"{result.llm_calls} model calls, {result.seconds:.0f}s {result.message}".rstrip()
+        f"{result.llm_calls} model calls, {result.seconds:.0f}s"
     )
+    for part in filter(None, result.message.split("; ")):
+        print("  " + part.replace(" | ", "\n    - ").replace("not verified: ", "not verified:\n    - "))
     for item in result.failing:
         print(f"  failing: {item}")
     for item in result.contested:
