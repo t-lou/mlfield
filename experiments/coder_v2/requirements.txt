@@ -1,0 +1,3 @@
+# The agent itself uses the standard library only.
+llama-cpp-python>=0.3   # inference; on Apple Silicon: CMAKE_ARGS="-DGGML_METAL=on" pip install llama-cpp-python
+pytest>=8               # to verify Python projects (and to run the tests of CoderV2)

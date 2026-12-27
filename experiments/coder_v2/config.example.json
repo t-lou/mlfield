@@ -1,0 +1,29 @@
+{
+  "budgets": {
+    "max_tool_actions": 20,
+    "max_model_calls": 40,
+    "max_patches": 5,
+    "max_task_depth": 3,
+    "max_subtasks": 10,
+    "max_identical_failures": 2,
+    "max_invalid_outputs": 3,
+    "max_seconds": 1800,
+    "command_timeout": 30
+  },
+  "model": {
+    "model": "auto",
+    "n_ctx": 8192,
+    "temperature": 0.2,
+    "repeat_penalty": 1.05,
+    "threads": null,
+    "gpu_layers": null,
+    "generation_timeout": 300
+  },
+  "state_dir": "~/.coderv2/runs",
+  "commands": {
+    "smoke_test": ["python", "main.py"],
+    "unit_tests": ["python", "-m", "pytest", "-q"]
+  },
+  "checks": [],
+  "allow_unsandboxed": false
+}
