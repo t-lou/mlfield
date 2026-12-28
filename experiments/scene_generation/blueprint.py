@@ -31,6 +31,7 @@ class BuiltPart:
     material: str
     mesh: Mesh
     component: str = ""
+    see_through: bool = False
 
 
 def _fit(mesh: Mesh, size) -> Mesh:
@@ -112,14 +113,55 @@ def _offsets(part: S.Part, parent: np.ndarray, child: np.ndarray, normal: int, r
     return [offset]
 
 
+def _repair(blueprint: S.Blueprint) -> tuple[list[S.Part], list[str]]:
+    """Corrects mistakes a small model makes often; each rule depends on the sizes only."""
+    notes: list[str] = []
+    specs = {p.name: p for p in blueprint.parts}
+    parts, seen = [], set()
+    for index, part in enumerate(blueprint.parts):
+        part = part.model_copy()
+        parent = specs.get(part.attach_to)
+        if index and parent and part.side != "inside":
+            slab = parent.height < 0.25 * min(parent.width, parent.depth)
+            rod = part.height > 2 * max(part.width, part.depth)
+            if part.arrange == "corners" and slab and rod and part.side != "bottom":
+                notes.append(f"'{part.name}': supports of a flat piece go under it, not on its {part.side}")
+                part.side = "bottom"
+            face = [i for i in range(3) if i != NORMALS.get(part.side, (2, 1))[0]]
+            size, room = (part.width, part.depth, part.height), (parent.width, parent.depth, parent.height)
+            if part.arrange in ("corners", "row") and all(size[i] > 0.6 * room[i] for i in face):
+                notes.append(f"'{part.name}': copies that large would lie on top of each other; using one")
+                part.arrange = "one"
+            long, short = (0, 1) if parent.width >= parent.depth else (1, 0)
+            if (
+                part.shape == "cylinder" and part.axis is None and part.arrange == "corners" and part.side == "bottom"
+                and 0.5 * part.width <= part.height <= 1.2 * part.width and abs(part.width - part.depth) < 1e-6
+                and room[long] > 1.5 * room[short] and room[long] > 4 * part.width
+            ):  # fmt: skip
+                across = min(part.height, 0.45 * part.width)
+                part.axis = "xy"[short]
+                part.width, part.depth = (part.width, across) if short == 1 else (across, part.width)
+                part.height = max(size[0], size[1])
+                notes.append(f"'{part.name}': round supports under a long body stand upright, like wheels")
+        key = tuple(v for k, v in part.model_dump().items() if k not in ("name", "count"))
+        if part.arrange == "corners" and key in seen:
+            notes.append(f"'{part.name}' repeats an earlier entry and was left out")
+            continue
+        seen.add(key)
+        parts.append(part)
+    return parts, notes
+
+
 def build_blueprint(blueprint: S.Blueprint, seed: int = 0) -> tuple[list[BuiltPart], list[str]]:
     """Parts in the object frame and notes about what had to be assumed."""
-    notes: list[str] = []
+    if len({p.name for p in blueprint.parts}) < len(blueprint.parts):
+        raise ValueError("part names must be unique: one name is used twice")
+    repaired, notes = _repair(blueprint)
     placed: dict[str, list[np.ndarray]] = {}  # part name -> centres of its copies
     specs: dict[str, S.Part] = {}
     built: list[BuiltPart] = []
     total = 0
-    for index, part in enumerate(blueprint.parts):
+    for index, part in enumerate(repaired):
         if part.name in specs:
             raise ValueError(f"part names must be unique: '{part.name}' is used twice")
         size = np.array([part.width, part.depth, part.height], float)
@@ -128,7 +170,7 @@ def build_blueprint(blueprint: S.Blueprint, seed: int = 0) -> tuple[list[BuiltPa
         else:
             parent_name = part.attach_to
             if parent_name not in specs:
-                parent_name = blueprint.parts[0].name
+                parent_name = repaired[0].name
                 notes.append(f"'{part.name}' was attached to '{part.attach_to}', which does not exist yet; using the "
                              f"main part '{parent_name}'")  # fmt: skip
             parent = specs[parent_name]

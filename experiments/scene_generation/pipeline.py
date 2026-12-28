@@ -5,7 +5,7 @@ import copy
 import hashlib
 import json
 import shutil
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import numpy as np
@@ -17,13 +17,16 @@ from experiments.scene_generation import checks, prompts
 from experiments.scene_generation import schemas as S
 from experiments.scene_generation import world as W
 from experiments.scene_generation.blueprint import build_blueprint, build_figure, stand_and_scale
+from experiments.scene_generation.body import body_figure
 from experiments.scene_generation.config import SceneConfig
 from experiments.scene_generation.environment import environment_from
 from experiments.scene_generation.layout import solve
 from experiments.scene_generation.llm import AgentError, AgentRunner, BudgetExceeded
+from experiments.scene_generation.shell import build_shell
+from experiments.scene_generation.tidy import tidy
 
-PLAN_FORMAT = 5  # stored plans of another format are planned again
-OBJECT_FORMAT = 2  # invalidate geometry built before size / placement validation
+PLAN_FORMAT = 7  # stored plans of another format are planned again
+OBJECT_FORMAT = 3  # invalidate geometry built before size / placement validation
 ENVIRONMENT_TARGETS = {"ground", "floor", "walls", "environment"}
 
 
@@ -153,6 +156,9 @@ class Pipeline:
         env.setting, env.wall_sides = environment_from(description, self.cfg.environment, has_strips)
         if env.setting != "indoor":  # without a wall there is nothing to hang on
             plan.relations = [r for r in plan.relations if r.target not in ("left", "right", "back")]
+        plan, notes = tidy(plan, description, self.cfg.shell_objects)
+        for text in notes:
+            self.note(text)
         return plan
 
     def _check_plan(self, plan: S.ScenePlan) -> None:
@@ -195,11 +201,11 @@ class Pipeline:
     def build_object(self, obj: S.ObjectPlan, art: S.ArtDirection, findings: list | None = None):
         """One model call describes the whole object; the positions of its parts are computed from that."""
         organic = obj.build == "organic"
-        agent, schema, prompt, build = (
-            ("figure", S.Figure, prompts.figure, build_figure)
-            if organic
-            else ("blueprint", S.Blueprint, prompts.blueprint, build_blueprint)
-        )
+        agent, schema, prompt, build = {
+            "organic": ("body", S.Body, prompts.body, lambda answer, seed: build_figure(body_figure(answer), seed)),
+            "assembled": ("blueprint", S.Blueprint, prompts.blueprint, build_blueprint),
+            "shell": ("shell", S.Shell, prompts.shell, lambda answer, seed: build_shell(answer, obj.size, seed)),
+        }[obj.build]
         name = f"objects/{obj.id}"
 
         def make():
@@ -213,14 +219,7 @@ class Pipeline:
                 if np.any(actual < 1e-3):
                     raise ValueError("the generated geometry is empty or degenerate")
                 factors = np.asarray(obj.size, float) / actual
-                if organic:
-                    ratios = factors / factors[2]
-                    if np.any(ratios < 0.5) or np.any(ratios > 2):
-                        raise ValueError(
-                            f"generated proportions {np.round(actual, 2).tolist()} m do not match the planned "
-                            f"size {list(obj.size)} m; use coordinates and dimensions that match the planned object"
-                        )
-                elif np.any(factors < 0.5) or np.any(factors > 2) or factors.max() / factors.min() > 2:
+                if not organic and (np.any(factors < 0.5) or np.any(factors > 2) or factors.max() / factors.min() > 2):
                     axes = ("width (x)", "depth (y)", "height (z)")
                     corrections = []
                     low, high = whole.bounds()
@@ -261,7 +260,13 @@ class Pipeline:
             data = make()
             self.store.save(name, self.store.digest(*inputs), data)
         else:
-            data = self.store.cached(name, inputs, make)
+            try:
+                data = self.store.cached(name, inputs, make)
+            except AgentError as e:
+                if obj.build != "shell":
+                    raise
+                self.note(f"{obj.id}: no usable outline, building it from parts instead ({e})")
+                return self.build_object(obj.model_copy(update={"build": "assembled"}), art, findings)
         parts, notes = build(schema.model_validate(data), self.cfg.seed)
         parts, proportion = stand_and_scale(parts, obj.size, uniform=organic)
         for text in [*notes, *([proportion] if proportion else [])]:
@@ -305,7 +310,14 @@ class Pipeline:
             return found
 
         data = self.store.cached("05_materials", [context, art.model_dump()], make)
-        return {n: Material(**data[n]) if n in data else Material(n) for n in names}
+        found = {n: Material(**data[n]) if n in data else Material(n) for n in names}
+        for variants in object_parts.values():  # what one can look through, whatever the model said
+            for part in variants[0]:
+                if part.see_through:
+                    found[part.material] = replace(
+                        found[part.material], opacity=min(found[part.material].opacity, 0.35)
+                    )
+        return found
 
     # ------------------------------------------------------------------ assembly
     def _assemble(self, plan, art, object_parts: dict, materials):

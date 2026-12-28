@@ -16,3 +16,6 @@ The scenes in `sample_replies.py` (stool and table, room, river with cabin, devi
 
 Not tested: any real GGUF model, grammar-constrained generation during inference (the grammars compile), llama-server
 with a real model, visual review with a real model, macOS, Metal, the Blender app, EEVEE.
+
+The lofted outline is checked for a closed, outward surface, straight painted edges and fitting positions.
+`SCENES["hatchback"]` in `sample_replies.py` is a hand-written outline to look at without a model.

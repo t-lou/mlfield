@@ -24,8 +24,9 @@ JSON fields:
   like "several" mean a concrete number), size [width x, depth y, height z] of ONE, kind ("solid", or "ground_strip"
   for a long flat feature lying in the ground; its size is [width, length, 0.1]), depth (ground_strip only: how far
   its bed is sunk below the ground, 0 if it lies flat),
-  build ("organic" only for living bodies or plants; "assembled" for every manufactured or nonliving object, including
-  curved objects and thin mats), attributes (each stated property),
+  build ("shell": a nonliving thing whose recognisable form is ONE continuous body with a curved or sloping outline,
+  such as moulded, streamlined or upholstered things; "assembled": made of separate flat or straight pieces;
+  "organic": only living bodies or plants), attributes (each stated property),
   vary (true if copies naturally differ in size, false for a manufactured set), explicit (true if the text names it)
 - relations: subject, relation (on, under, inside, next_to, left_of, right_of, in_front_of, behind, around, across,
   along, on_wall, above, facing), target (an object id; for on_wall: "left", "right" or "back"), hard (true if stated).
@@ -33,6 +34,7 @@ JSON fields:
   components; use next_to only when the prompt gives no more precise placement.
 - soft_assumptions: what you assumed; free_parameters: what may vary
 
+Whatever is a part of an object (its inside, its fittings) belongs to that object's description, not to the list.
 Every object and property in the text must appear. Do not add anything the text does not name or clearly need, and
 no floor, ground, walls or sky as objects."""
 
@@ -119,27 +121,63 @@ Format example with unrelated names: {{"parts":[{{"name":"block","shape":"box","
 "depth":0.1,"height":0.4,"material":"m1","attach_to":"block","side":"bottom","arrange":"corners"}}]}}{fix}"""
 
 
-def figure(obj: dict, style: str, level: int, findings: list | None = None) -> str:
+_STATIONS = {1: "6 to 8", 2: "8 to 12", 3: "10 to 16"}
+
+
+def shell(obj: dict, style: str, level: int, findings: list | None = None) -> str:
     fix = f"\nCorrect these problems of the last attempt: {_j(findings)}" if findings else ""
-    return f"""Describe one body or curved form as a skeleton: named joints, rounded limbs between joints, and blobs on joints.
+    return f"""Describe one object as a single smooth body by its outline, seen from the side and from above.
+
+{_object(obj)}
+Style: {style}
+
+First picture the side view. Then give:
+- stations ({_STATIONS[level]} entries from the front end to the rear end), each a cross-section:
+  at (0 = front end, 1 = rear end), bottom and top (height of the lower and upper edge there, as a share 0..1 of the
+  total height), width (share of the total width at half height), top_width (share at the upper edge; smaller than
+  width where the sides lean inwards). Put a station wherever the upper or lower edge changes direction: the upper
+  edge of all stations together IS the silhouette, so follow it closely.
+- material: the main surface; roundness: 0 boxy, 1 elliptical cross-section
+- zones: areas of the surface with another material: at_from, at_to, up_from, up_to (shares), faces ("sides",
+  "top_and_ends" or "all"), see_through (true where one can look inside)
+- fittings: things mounted on or inside the body: name, shape, at, up (share; its centre), side ("both" = a mirrored
+  pair, "centre", "left", "right"), length (along the body), thickness (across), height (meters), material,
+  arch (true if the underside of the body must be recessed round it, as for round things that stick out below),
+  inside (true for things within the body; false for things on its surface).
+  Things inside the body are fittings with inside=true: size them to fit and make the areas around them see_through.
+
+Format example with unrelated values: {{"material":"m1","roundness":0.6,"stations":[{{"at":0,"bottom":0.3,"top":0.5,
+"width":0.6,"top_width":0.5}},{{"at":0.3,"bottom":0.1,"top":0.9,"width":1,"top_width":0.8}},{{"at":0.7,"bottom":0.1,
+"top":1,"width":0.9,"top_width":0.7}},{{"at":1,"bottom":0.3,"top":0.7,"width":0.5,"top_width":0.4}}],"zones":[
+{{"material":"m2","at_from":0.2,"at_to":0.4,"up_from":0.6,"up_to":0.9,"faces":"sides","see_through":false}}],
+"fittings":[{{"name":"knob","shape":"sphere","at":0.5,"up":0.5,"side":"both","length":0.1,"thickness":0.1,
+"height":0.1,"material":"m3","arch":false,"inside":false}}]}}{fix}"""
+
+
+def body(obj: dict, style: str, level: int, findings: list | None = None) -> str:
+    fix = f"\nCorrect these problems of the last attempt: {_j(findings)}" if findings else ""
+    return f"""Describe one living body or plant. Give NO coordinates: only lengths, thicknesses and directions.
 
 {_object(obj)}
 Style: {style}
 
 JSON fields:
-- joints: name, side (meters to the right of the middle, 0 on the centre line), front (meters towards the viewer),
-  up (meters above the ground; the lowest joint is near 0, the highest near the overall height)
-- limbs: start, end (joint names), start_radius, end_radius (thickness at each end), material, mirror (true to repeat
-  it on the other side: give only the right-hand one, with positive side)
-- blobs: at (joint), shape (sphere, box, cylinder, cone, ring, foliage), width, depth, height, material, mirror
+- trunk: the main chain, a list of segments in order. For an upright body it starts at its lower end and goes up to the
+  very top; for a horizontal one it starts at the rear and goes forward. Each segment: length (meters), radius
+  (thickness at its start), end_radius, direction (up, down, forward, back, out, up_forward, up_back, down_forward,
+  down_back, up_out, down_out), material.
+- branches: everything that grows out of the trunk: name, at (0 = start of the trunk, 1 = its end), side ("pair" = a
+  mirrored pair left and right, "around" = count copies in a circle, "centre", "left", "right"), segments (as above,
+  in order away from the trunk)
+- blobs: rounded or other masses: on ("trunk" or a branch name), at (0..1 along it), shape (sphere, box, cylinder,
+  cone, ring, foliage), width, depth, height (meters), material
 
-Every limb shares a joint with another one, so that the whole is connected. Build a curve from several short limbs.
-Use real proportions: thick in the middle, thinner towards the ends. {_DETAIL[level]}
-Format example with unrelated names: {{"joints":[{{"name":"a","side":0,"front":0,"up":0}},{{"name":"b","side":0,
-"front":0,"up":0.6}},{{"name":"c","side":0.3,"front":0,"up":0.9}}],"limbs":[{{"start":"a","end":"b",
-"start_radius":0.08,"end_radius":0.06,"material":"m1","mirror":false}},{{"start":"b","end":"c","start_radius":0.05,
-"end_radius":0.03,"material":"m1","mirror":true}}],"blobs":[{{"at":"b","shape":"sphere","width":0.2,"depth":0.2,
-"height":0.2,"material":"m2"}}]}}{fix}"""
+Lengths must add up to the overall size. Parts that carry the body go down and are long enough to reach the ground.
+Thick in the middle, thinner towards the ends. {_DETAIL[level]}
+Format example with unrelated values: {{"trunk":[{{"length":0.5,"radius":0.1,"end_radius":0.08,"direction":"up",
+"material":"m1"}}],"branches":[{{"name":"prong","at":0.8,"side":"around","count":3,"segments":[{{"length":0.3,
+"radius":0.03,"end_radius":0.01,"direction":"up_out","material":"m1"}}]}}],"blobs":[{{"on":"prong","at":1,
+"shape":"sphere","width":0.1,"depth":0.1,"height":0.1,"material":"m2"}}]}}{fix}"""
 
 
 def visual(obj_names: list, description: str) -> str:

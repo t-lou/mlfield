@@ -63,6 +63,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--width", type=int)
     run.add_argument("--height", type=int)
     run.add_argument("--log-level")
+    run.add_argument("--shell", action="append", metavar="NAME", help="build this object from its outline")
     run.add_argument("--regenerate", action="append", default=[], metavar="OBJECT")
     run.add_argument("--path-config", type=Path, default=DEFAULT_CONFIG)
     run.add_argument("--set", action="append", default=[], metavar="section.key=value", dest="overrides")
@@ -91,6 +92,7 @@ def config_from(args) -> SceneConfig:
         ("", "seed"): args.seed,
         ("", "quality"): args.quality,
         ("", "log_level"): args.log_level,
+        ("", "shell_objects"): args.shell,
     }
     for (section, key), value in flags.items():
         if value is not None:

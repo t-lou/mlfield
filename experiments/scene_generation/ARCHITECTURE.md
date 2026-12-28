@@ -7,11 +7,12 @@ grammar made from the pydantic schemas (`schemas.py`); code computes all positio
 
 | Call | Input → output | When |
 | --- | --- | --- |
-| `planner` | description → objects, sizes, quantities, relations, `assembled` or `organic` | once |
+| `planner` | description → objects, sizes, quantities, relations, `shell`, `assembled` or `organic` | once |
 | `reviewer`, `revise` | plan → findings → corrected plan | only with `rounds.plan_reviews` > 0 (default 0) |
 | `art` | style, palette, lighting | once |
 | `blueprint` | assembled object → solids with sizes, what each is attached to, on which side, how copies sit | per object |
-| `figure` | organic object → joints, rounded limbs between them, blobs on joints, mirroring | per object |
+| `body` | living body or plant → main chain, branches, masses as lengths and directions; `body.py` computes the joints | per object |
+| `shell` | object with one flowing form → cross-sections, painted areas, fittings (lofted in `shell.py`) | per object |
 | `materials` | material names → colors and patterns | once |
 | `vision` | preview → findings; named objects are described again | only with `vision_url` |
 
@@ -21,6 +22,7 @@ the reason.
 ## What the code decides (`blueprint.py`, `layout.py`, `environment.py`)
 
 - Part positions from attach / side / arrange; cylinders use an explicit axis when their extents are ambiguous.
+- Common mistakes of a small model are repaired (`blueprint._repair`, `tidy.py`); each repair is noted in the report.
 - A figure's loose pieces are joined by a thin link (and noted).
 - Each object is put on the ground and fitted per axis to its planned size; implausible blueprint proportions are retried.
 - Placement of objects from relations; seats face what they surround; only objects marked `vary` are turned randomly.
@@ -28,6 +30,9 @@ the reason.
 - Whether there is ground or a wall, from the words of the description.
 
 No object-specific knowledge is in code or prompts (a test checks the prompts).
+
+`tidy.py` corrects the plan from the words of the description: contradicting relations, an unsupported "on", the
+smaller of two things goes to the larger one.
 
 ## Shared code
 

@@ -42,6 +42,20 @@ Without a model, the tests use hand-written replies from `sample_replies.py`; th
 
 Exit codes: 0 all measured checks passed, 3 partial or failed (see `quality_report.json`), 1 error, 2 no prompt.
 
+## Objects with one flowing form (`shell`)
+
+Vehicles, hulls and similar forms are built from their outline: the model gives cross-sections along the length, areas
+painted on the surface (windows, lamps) and fittings (wheels, seats); the engine lofts a smooth surface through them.
+The planner chooses this itself; force it with `--shell NAME` (part of the object's name, may be repeated):
+
+```bash
+python -m experiments.scene_generation.generate generate --prompt "an audi a3 with seats inside" \
+    --shell car --shell audi --output runs/car2
+```
+
+To refine a shape by hand, edit `<run>/artifacts/objects/<id>.json` (the stations are the side view) and run the same
+command again: the edited file is used without a model call.
+
 ## Outputs (in the run directory)
 
 | File | Content |

@@ -48,7 +48,7 @@ class ObjectPlan(Strict):
     kind: Literal["solid", "ground_strip"] = "solid"  # ground_strip: flat long feature lying in the ground
     depth: float = Field(0, ge=0, le=5)  # ground_strip: how far it is sunk into the ground (0: flat on it)
     # "organic": bodies, plants, curved or free forms, built from a skeleton; "assembled": constructed from solids
-    build: Literal["assembled", "organic"]
+    build: Literal["shell", "assembled", "organic"]
     attributes: list[Text] = Field(default_factory=list, max_length=10)
     vary: bool = False  # copies differ in size (natural things); false for manufactured sets
     explicit: bool = True  # named by the user (hard) or inferred (soft)
@@ -176,6 +176,89 @@ class Figure(Strict):
     joints: list[Joint] = Field(min_length=2, max_length=40)
     limbs: list[Limb] = Field(min_length=1, max_length=30)
     blobs: list[Blob] = Field(default_factory=list, max_length=20)
+
+
+Share = Annotated[float, Field(ge=0, le=1)]
+
+Direction = Literal[
+    "up", "down", "forward", "back", "out", "up_forward", "up_back", "down_forward", "down_back", "up_out", "down_out"
+]
+
+
+class Segment(Strict):
+    length: float = Field(gt=0, le=40)
+    radius: float = Field(gt=0, le=5)  # thickness at its start
+    end_radius: float = Field(gt=0, le=5)
+    direction: Direction
+    material: Name
+
+
+class Branch(Strict):
+    name: Name
+    at: Share  # where it leaves the trunk, 0 = the first end
+    side: Literal["pair", "around", "centre", "left", "right"]
+    count: int = Field(4, ge=2, le=12)  # around only
+    segments: list[Segment] = Field(min_length=1, max_length=5)
+
+
+class Mass(Strict):
+    on: str  # "trunk" or a branch name
+    at: Share
+    shape: Literal["sphere", "box", "cylinder", "cone", "ring", "foliage"]
+    width: Size
+    depth: Size
+    height: Size
+    material: Name
+
+
+class Body(Strict):
+    """A body or plant described without coordinates (see ``body.py``)."""
+
+    trunk: list[Segment] = Field(min_length=1, max_length=8)
+    branches: list[Branch] = Field(default_factory=list, max_length=8)
+    blobs: list[Mass] = Field(default_factory=list, max_length=12)
+
+
+class Station(Strict):
+    """A cross-section. Heights are shares of the object's height, widths shares of its width."""
+
+    at: Share  # position along the length, 0 = front end
+    bottom: Share
+    top: Share
+    width: Share  # at half height
+    top_width: Share  # at the top
+
+
+class Zone(Strict):
+    material: Name
+    at_from: Share
+    at_to: Share
+    up_from: Share
+    up_to: Share
+    faces: Literal["all", "sides", "top_and_ends"]
+    see_through: bool = False
+
+
+class Fitting(Strict):
+    name: Name
+    shape: Literal["box", "cylinder", "cone", "sphere", "ring"]
+    at: Share
+    up: Share  # height of its centre
+    side: Literal["both", "centre", "left", "right"]
+    length: Size  # along the body, meters
+    thickness: Size  # across the body
+    height: Size
+    material: Name
+    arch: bool = False  # the underside is recessed round it
+    inside: bool = False  # within the body (a pair sits left and right of the middle), not on its surface
+
+
+class Shell(Strict):
+    material: Name
+    roundness: Share  # of the cross-section: 0 boxy, 1 elliptical
+    stations: list[Station] = Field(min_length=4, max_length=16)
+    zones: list[Zone] = Field(default_factory=list, max_length=10)
+    fittings: list[Fitting] = Field(default_factory=list, max_length=16)
 
 
 class MaterialSpec(Strict):

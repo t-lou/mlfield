@@ -15,12 +15,25 @@ from components.geometry.mesh import merge
 from experiments.scene_generation import checks, generate, prompts
 from experiments.scene_generation import schemas as S
 from experiments.scene_generation.blueprint import build_blueprint, build_figure, stand_and_scale
+from experiments.scene_generation.body import body_figure
 from experiments.scene_generation.config import SceneConfig
 from experiments.scene_generation.environment import environment_from
 from experiments.scene_generation.layout import solve
 from experiments.scene_generation.llm import AgentRunner, ScriptedBackend
 from experiments.scene_generation.pipeline import Pipeline
-from experiments.scene_generation.sample_replies import SCENES, blob, joint, limb, part
+from experiments.scene_generation.sample_replies import (
+    HATCHBACK,
+    PERSON,
+    PERSON_BODY,
+    SCENES,
+    blob,
+    joint,
+    limb,
+    obj,
+    part,
+)
+from experiments.scene_generation.shell import Outline, build_shell
+from experiments.scene_generation.tidy import tidy
 
 
 def replies(name="stool_table") -> dict:
@@ -144,7 +157,7 @@ def test_backrest_sits_on_the_back_edge_and_unknown_parents_are_reported():
 
 
 def test_figure_is_mirrored_connected_and_upright():
-    parts, notes = build_figure(S.Figure.model_validate(SCENES["person"][1]["figure:person"]))
+    parts, notes = build_figure(S.Figure.model_validate(PERSON))
     whole = stand_and_scale(parts, (0.8, 0.35, 1.78), uniform=True)[0]
     low = np.min([p.mesh.bounds()[0] for p in whole], axis=0)
     high = np.max([p.mesh.bounds()[1] for p in whole], axis=0)
@@ -282,6 +295,110 @@ def test_unsatisfiable_relation_is_reported_not_hidden():
     assert False in [r["satisfied"] for r in solve(p).relations]
 
 
+# ------------------------------------------------------------------ bodies and repairs of typical small-model answers
+def test_a_body_plan_needs_no_coordinates_and_stands_on_the_ground():
+    parts, notes = build_figure(body_figure(S.Body.model_validate(PERSON_BODY)))
+    whole = merge([p.mesh for p in parts])
+    low, high = whole.bounds()
+    assert low[2] == pytest.approx(0, abs=0.02) and 1.6 < high[2] - low[2] < 2.0
+    assert high[0] == pytest.approx(-low[0], abs=0.01) and not notes
+
+
+def test_table_supports_a_model_put_on_the_sides_go_underneath():
+    """Recorded from Qwen3.5-4B: two identical entries of four legs, on the left and right face of the top."""
+    top = part("top", "box", (1.2, 0.8, 0.05), "m", side="bottom")
+    legs = [
+        part(n, "cylinder", (0.15, 0.15, 0.7), "m", "top", s, "corners")
+        for n, s in (("leg1", "left"), ("leg2", "right"))
+    ]
+    parts, notes = build_blueprint(blueprint(top, *legs))
+    assert [p.name for p in parts] == ["top", "leg1"] and len(notes) == 3
+    assert bounds(parts, "leg1")[1][2] < bounds(parts, "top")[1][2]
+
+
+def test_entries_that_are_not_objects_leave_the_plan():
+    """Recorded from Qwen3.5-4B: the inside of a thing and an invented floor line listed as objects."""
+    objects = [obj("car", [4.6, 1.8, 1.45]), obj("interior", [4.6, 1.8, 1.45]), obj("line", [4.6, 3, 0.01])]
+    objects[2]["explicit"] = False
+    result, notes = tidy(plan(objects, [("interior", "inside", "car"), ("car", "on", "line")]), "a car with an inside")
+    assert [o.id for o in result.objects] == ["car"] and result.relations == [] and len(notes) >= 2
+
+
+def test_copies_are_merged_tall_things_stand_and_in_front_of_is_obeyed():
+    trees = [{**obj(f"tree_{i}", [2, 10, 4]), "name": "tree", "description": "a tall pine"} for i in (1, 2)]
+    result, _ = tidy(
+        plan([obj("cabin", [5, 8, 3]), *trees], [("cabin", "next_to", "tree_1")]), "a cabin in front of some trees"
+    )
+    assert [(o.id, o.quantity, o.size) for o in result.objects][1] == ("tree_1", 2, (2.0, 4.0, 10.0))
+    assert [(r.subject, r.relation, r.target) for r in result.relations] == [("tree_1", "behind", "cabin")]
+
+
+# ------------------------------------------------------------------ lofted outline
+SIZE = (4.3, 1.8, 1.45)
+
+
+def test_outline_surface_is_closed_faces_outwards_and_keeps_the_side_view():
+    mesh = Outline(S.Shell.model_validate(HATCHBACK), SIZE).surface()
+    edges = np.sort(np.concatenate([mesh.faces[:, [0, 1]], mesh.faces[:, [1, 2]], mesh.faces[:, [2, 0]]]), axis=1)
+    assert set(np.unique(edges, axis=0, return_counts=True)[1]) == {2}
+    a, b, c = mesh.vertices[mesh.faces].transpose(1, 0, 2)
+    assert np.einsum("nj,nj->", a, np.cross(b, c)) > 0
+    top = [mesh.vertices[np.abs(mesh.vertices[:, 0] - x) < 0.05, 2].max() for x in (-1.6, 0.4)]
+    assert top[1] > top[0] + 0.4  # the cabin stands above the bonnet
+
+
+def test_painting_cuts_straight_edges_and_fittings_stay_where_they_belong():
+    parts, _ = build_shell(S.Shell.model_validate(HATCHBACK), SIZE)
+    glass = next(p for p in parts if p.material == "glass")
+    low, high = glass.mesh.bounds()
+    assert glass.see_through and low[2] >= 0.66 * SIZE[2] - 1e-6 and high[2] <= 0.91 * SIZE[2] + 1e-6
+    tyre, rim = bounds(parts, "tyre"), bounds(parts, "rim")
+    assert abs(tyre[0][2]) < 0.02 and rim[1][1] > tyre[1][1]  # on the ground; the rim is visible
+    assert bounds(parts, "seat")[1][1] < SIZE[1] / 2 - 0.1  # inside the walls
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        ({"top": 0.1, "bottom": 0.2}, "above bottom"),
+        ({"bottom": 0.1, "top": 0.9, "width": 1, "top_width": 1}, "plain block"),
+    ],
+)
+def test_useless_outlines_are_rejected_with_a_reason(change, reason):
+    data = {**HATCHBACK, "stations": [{**s, **change} for s in HATCHBACK["stations"]]}
+    with pytest.raises(ValueError, match=reason):
+        Outline(S.Shell.model_validate(data), SIZE)
+
+
+# ------------------------------------------------------------------ plan corrections and placement
+@pytest.mark.parametrize(
+    "text, relations, expected",
+    [
+        ("a stool and a table around it", [("stool", "on", "table"), ("stool", "next_to", "table")], "next_to"),
+        ("a stool and a table", [("stool", "on", "table")], "next_to"),
+        ("a stool on a table", [("stool", "on", "table")], "on"),
+    ],
+)
+def test_a_relation_the_text_does_not_support_is_corrected(text, relations, expected):
+    result, notes = tidy(plan([obj("table", [1.2, 0.8, 0.75]), obj("stool", [0.4, 0.4, 0.48])], relations), text)
+    assert [r.relation for r in result.relations] == [expected] and bool(notes) == (expected != "on")
+
+
+def test_shell_can_be_requested_by_part_of_a_name():
+    result, _ = tidy(plan([obj("car_1", [1.8, 4.5, 1.45])]), "a car", ["car"])
+    assert result.objects[0].build == "shell" and result.objects[0].size == (4.5, 1.8, 1.45)
+
+
+@pytest.mark.parametrize("relation", ["around", "next_to"])
+def test_a_single_companion_stands_close_to_its_partner(relation):
+    objects = [obj("table", [1.2, 0.8, 0.75]), obj("stool", [0.4, 0.4, 0.48])]
+    scene = plan(objects, [("stool", relation, "table")])
+    lay = solve(scene, 0)
+    stool, table = (next(i for i in lay.instances if i.object_id == n) for n in ("stool", "table"))
+    offset = np.abs(stool.position[:2] - table.position[:2])
+    assert np.max(offset - (np.array([1.2, 0.8]) + 0.4) / 2) < 0.15
+
+
 # ------------------------------------------------------------------ pipeline
 @pytest.mark.parametrize("name", SCENES)
 def test_scenarios_end_to_end(tmp_path, name):
@@ -289,7 +406,7 @@ def test_scenarios_end_to_end(tmp_path, name):
     measured = report["measured"]
     assert report["status"] == "passed", (measured["geometry_errors"], report["notes"])
     assert measured["instances_placed"] == measured["objects_requested"]
-    assert len([c for c in backend.calls if c.startswith(("blueprint", "figure"))]) == len(
+    assert len([c for c in backend.calls if c.startswith(("blueprint", "body", "shell"))]) == len(
         measured["objects_requested"]
     )
     mesh, colors = read_ply(tmp_path / "scene.ply")

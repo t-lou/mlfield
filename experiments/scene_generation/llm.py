@@ -15,12 +15,16 @@ SYSTEM_PROMPT = (
     "the long axis is X. Write compact JSON without indentation."
 )
 
-_GRAMMAR_SIZE_BOUNDS = {"minLength", "maxLength", "minItems", "maxItems"}
+_GRAMMAR_SIZE_BOUNDS = {"minLength", "maxLength", "maxItems"}  # large upper bounds are what crashes
 
 
 def _grammar_schema(value: Any) -> Any:
     if isinstance(value, dict):
-        return {key: _grammar_schema(item) for key, item in value.items() if key not in _GRAMMAR_SIZE_BOUNDS}
+        return {
+            key: _grammar_schema(item)
+            for key, item in value.items()
+            if key not in _GRAMMAR_SIZE_BOUNDS and not (key == "minItems" and item > 8)
+        }
     if isinstance(value, list):
         return [_grammar_schema(item) for item in value]
     return value
@@ -115,6 +119,7 @@ class AgentRunner:
                     max_tokens=self.config.llm.max_tokens,
                     temperature=min(base_temperature + 0.15 * attempt, 1.0),
                     seed=self.config.seed + attempt,
+                    repeat_penalty=self.config.llm.repeat_penalty,
                     stop_after_code=False,
                     # Large repeated bounds can crash llama.cpp's native grammar sampler; Pydantic still checks them.
                     response_format={"type": "json_object", "schema": _grammar_schema(schema.model_json_schema())},

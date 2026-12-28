@@ -11,6 +11,7 @@ class LLMConfig:
     n_ctx: int = 8192
     max_tokens: int = 3000
     temperature: float = 0.3
+    repeat_penalty: float = 1.0  # a penalty above 1 works against JSON, which repeats its keys on every entry
     timeout: float = 600.0  # seconds per call
     server_url: str = "http://127.0.0.1:8080"
     vision_url: str | None = None  # llama-server with --mmproj; None: no visual review
@@ -50,6 +51,7 @@ class SceneConfig:
     seed: int = 0
     quality: int = 3  # how many parts the model is asked for: 1 few, 2 more, 3 most
     environment: str = "auto"  # "auto": only what the description names; "studio", "ground", "indoor"
+    shell_objects: list = field(default_factory=list)  # names to build from their outline, whatever the plan says
     output_dir: str = "runs/scene_generation"
     log_level: str = "INFO"
     llm: LLMConfig = field(default_factory=LLMConfig)

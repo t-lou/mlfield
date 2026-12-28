@@ -56,6 +56,14 @@ class Layout:
     warnings: list[str] = field(default_factory=list)
 
 
+def contact_distance(a_half, b_half, direction) -> float:
+    """Distance between the centres of two footprints that just touch, ``b`` lying in ``direction`` from ``a``."""
+    u = np.abs(np.asarray(direction, float))
+    u = u / max(np.linalg.norm(u), 1e-9)
+    reach = np.asarray(a_half, float) + np.asarray(b_half, float)
+    return float(min(reach[i] / u[i] for i in range(2) if u[i] > 1e-9))
+
+
 def _overlap(a: Instance, b: Instance) -> float:
     d = a.half_extent() + b.half_extent() - np.abs(a.position[:2] - b.position[:2])
     return float(np.prod(np.clip(d, 0, None)))
@@ -192,6 +200,11 @@ class Solver:
             def free(attempt):
                 if attempt == 0 and not self.fixed:
                     return np.zeros(3), turn(8)
+                if count == 1 and not obj.vary and self.fixed:
+                    anchor = self.fixed[0]
+                    d = np.array([(1, 0), (-1, 0), (0, -1), (0, 1)][attempt % 4], float)
+                    dist = contact_distance(anchor.half_extent(), inst.size[:2] / 2, d) + 0.1 + 0.05 * attempt
+                    return np.array([*(anchor.position[:2] + d * dist), 0.0]), turn(8)
                 reach = min(1.0, 0.25 + attempt / 50)
                 p = np.array([jitter(half[0] * reach), jitter(half[1] * reach), 0.0])
                 return p, float(rng.uniform(0, 360)) if obj.vary and count > 2 else turn(15)
@@ -199,6 +212,8 @@ class Solver:
             self._best(inst, free)
             return
 
+        if not rel:
+            raise AssertionError("unreachable: without relations there are no targets")
         target = targets[number % len(targets)]
         t_half, own = target.half_extent(), inst.size[:2] / 2
         if rel.relation in ("on", "above"):
@@ -216,6 +231,14 @@ class Solver:
             inst.position = target.position.copy()
             inst.position[2] += max((target.size[2] - inst.size[2]) / 2, 0)
             inst.yaw = turn(10)
+            # several things inside one container share its length instead of standing in each other
+            inside = [r.subject for r in self.plan.relations if r.relation == "inside" and r.target == rel.target]
+            total = sum(self.objects[s].quantity for s in inside)
+            slot = sum(self.objects[s].quantity for s in inside[: inside.index(obj.id)]) + number
+            if total > 1:
+                axis = int(np.argmax(t_half))
+                room = max(t_half[axis] - own[axis], 0) * 0.9
+                inst.position[axis] += (slot / (total - 1) * 2 - 1) * min(room, t_half[axis] * 0.45)
         elif rel.relation == "under":
             inst.position = np.array([target.position[0], target.position[1], 0.0])
             inst.yaw = turn(10)
@@ -234,6 +257,13 @@ class Solver:
                 return float(np.degrees(np.arctan2(d[0], -d[1])))
 
             def around(attempt):
+                if seats and count == 1:  # one companion: at the front, or else another side, at the edge
+                    normal = np.array([(0, -1), (1, 0), (-1, 0), (0, 1)][attempt % 4], float)
+                    turned = own[::-1] if normal[0] else own
+                    tuck = min(0.3 * inst.size[1], 0.12) if inst.size[2] < 0.85 * target.size[2] else -0.04
+                    dist = contact_distance(t_half, turned, normal) - tuck
+                    yaw = float(np.degrees(np.arctan2(-normal[0], normal[1])))
+                    return np.array([*(target.position[:2] + normal * dist), 0.0]), yaw
                 if seats:
                     angle = 2 * np.pi * number / count + (jitter(0.1) if attempt else 0)
                     if count == 4:  # one per side reads best
@@ -263,7 +293,8 @@ class Solver:
                 else:  # next_to, along: either side, then front / back
                     d = np.array([(1, 0), (-1, 0), (0, 1), (0, -1)][(attempt // 4) % 4], float)
                 across = np.abs(d[::-1])
-                dist = abs(d @ t_half) + abs(d @ own) + 0.3 + rng.uniform(0, attempt * 0.04)
+                # close by: "next to" means within reach, not somewhere in that direction
+                dist = contact_distance(t_half, own, d) + 0.08 + rng.uniform(0, attempt * 0.04)
                 slide = (
                     across * jitter(0.2 + attempt * 0.03) + across * (number - (count - 1) / 2) * 1.2 * own.max() * 2
                 )

@@ -8,7 +8,7 @@ Do these in order and record what happens; do not mark something as working with
 3. Smallest real run: `generate --prompt "a wooden stool" --quality 1 --output runs/stool`. Read
    `logs/llm_calls.jsonl`: invalid answers, truncated answers (`finish: length`), time per call, peak memory.
 4. Then the descriptions in `sample_replies.py`, quality 3. Compare `preview.png` with the text. Check in
-   `logs/geometry.jsonl` whether bodies were planned as `figure` and whether their joints have plausible heights.
+   `logs/geometry.jsonl` whether bodies were planned as `body` and whether their joints have plausible heights.
 5. Blender on macOS: `generate blender --run runs/stool --glb`, open the `.blend`, try `--engine eevee`. Version
    differences belong in `components/geometry/blender_scene.py`.
 6. Optional: `llama-server` with `--mmproj` and `--vision-url`; confirm that the reply refers to the actual image.

@@ -5,7 +5,7 @@ Without such a word the objects stand alone: no floor, no room, nothing that was
 
 import re
 
-_ROOM = r"rooms?|indoors?|kitchen|bedroom|bathroom|office|hallway|living ?room|interior"
+_ROOM = r"rooms?|indoors?|kitchen|bedroom|bathroom|office|hallway|living ?room|interior (?:scene|design|space)"
 _WALL = r"walls?"
 _GROUND = (
     r"ground|floor|outdoors?|outside|grass|lawn|field|forest|woods|garden|yard|meadow|sand|beach|snow|street|road|"

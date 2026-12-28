@@ -2,7 +2,7 @@
 
 `scene_config.yaml` (written with defaults if missing), another file with `--path-config`, single values with
 `--set section.key=value`. Flags win: `--model --backend --server-url --vision-url --replies --seed --quality
---plan-reviews --environment --width --height --log-level`. Without `--output`, `output_dir` is used.
+--plan-reviews --shell --environment --width --height --log-level`. Without `--output`, `output_dir` is used.
 
 | Key | Default | Meaning |
 | --- | --- | --- |

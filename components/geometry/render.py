@@ -108,10 +108,23 @@ def render(
         tris, owner, view = tris[front], owner[front], view[front]
         focal = (w / 2) / np.tan(np.radians(camera.fov_deg) / 2)
         xy = np.stack([w / 2 + focal * view[..., 0] / view[..., 2], h / 2 - focal * view[..., 1] / view[..., 2]], -1)
-        _, ids, bary = _raster(xy, view[..., 2], w, h, inverse_depth=True)
-        hit = np.flatnonzero(ids >= 0)
-        if len(hit):
-            face = ids[hit]
+        flat = image.reshape(-1, 3)
+        solid = np.array([mat.opacity >= 1 for _, mat in parts])[owner]
+        depth = np.full(w * h, np.inf)
+        visible = np.full(w * h, -1)  # the part in front at each pixel
+        for layer in (solid, ~solid):  # see-through parts go last, over what lies behind them
+            chosen = np.flatnonzero(layer)
+            if not len(chosen):
+                continue
+            _, ids, bary = _raster(xy[chosen], view[chosen, :, 2], w, h, inverse_depth=True)
+            hit = np.flatnonzero(ids >= 0)
+            face = chosen[ids[hit]]
+            distance = np.einsum("nk,nk->n", bary[hit], view[face, :, 2])
+            near = distance < depth[hit]
+            hit, face, distance = hit[near], face[near], distance[near]
+            if not len(hit):
+                continue
+            depth[hit] = distance
             points = np.einsum("nk,nkj->nj", bary[hit], tris[face])
             normal = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
             normal /= np.linalg.norm(normal, axis=1, keepdims=True) + 1e-12
@@ -121,15 +134,13 @@ def render(
             lambert = np.clip(normal @ sun, 0, 1)
             lit = np.ones(len(hit))
             if shadows:
-                lit = _shadow(tris, points, normal, sun, 1600)
+                lit = _shadow(tris[solid] if solid.any() else tris, points, normal, sun, 1600)
             color = np.zeros((len(hit), 3))
             gloss = np.zeros(len(hit))
             glow = np.zeros(len(hit))
             alpha = np.ones(len(hit))
             part = owner[face]
-            if coverage is not None:
-                for i, n in zip(*np.unique(part, return_counts=True)):
-                    coverage[original[i]] = float(n) / (w * h)
+            visible[hit] = part
             for i, (mesh, material) in enumerate(parts):
                 sel = part == i
                 if not sel.any():
@@ -145,8 +156,10 @@ def render(
             spec = gloss * lit * np.clip(np.einsum("nj,nj->n", normal, half), 0, 1) ** 40
             shaded = color * (0.75 * ambient + 0.95 * direct) + spec[:, None] * np.asarray(light.color)
             shaded += color * glow[:, None]
-            flat = image.reshape(-1, 3)
             flat[hit] = shaded * alpha[:, None] + flat[hit] * (1 - alpha[:, None])
+        if coverage is not None:
+            for i, n in zip(*np.unique(visible[visible >= 0], return_counts=True)):
+                coverage[original[i]] = float(n) / (w * h)
     image = image.reshape(height, ss, width, ss, 3).mean(axis=(1, 3))
     return (np.clip(image, 0, 1) * 255).astype(np.uint8)
 

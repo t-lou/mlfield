@@ -140,7 +140,112 @@ PERSON = {
                                                                         True)],
 }  # fmt: skip
 
+
+def segment(length, radius, end_radius, direction, material):
+    return {"length": length, "radius": radius, "end_radius": end_radius, "direction": direction,
+            "material": material}  # fmt: skip
+
+
+def branch(name, at, side, *segments, count=4):
+    return {"name": name, "at": at, "side": side, "count": count, "segments": list(segments)}
+
+
+def mass(on, at, shape, size, material):
+    width, depth, height = size
+    return {"on": on, "at": at, "shape": shape, "width": width, "depth": depth, "height": height, "material": material}
+
+
+# bodies without coordinates (build "organic")
+PERSON_BODY = {
+    "trunk": [segment(0.45, 0.14, 0.17, "up", "shirt"), segment(0.1, 0.06, 0.05, "up", "skin"),
+              segment(0.18, 0.05, 0.05, "up", "skin")],
+    "branches": [
+        branch("leg", 0.02, "pair", segment(0.43, 0.09, 0.06, "down", "trousers"),
+               segment(0.43, 0.06, 0.045, "down", "trousers"), segment(0.14, 0.045, 0.035, "forward", "leather")),
+        branch("arm", 0.58, "pair", segment(0.32, 0.055, 0.04, "down_out", "shirt"),
+               segment(0.28, 0.04, 0.028, "down", "skin")),
+    ],
+    "blobs": [mass("trunk", 1.0, "sphere", (0.2, 0.21, 0.25), "skin")],
+}  # fmt: skip
+TRIPOD_BODY = {
+    "trunk": [segment(1.2, 0.04, 0.03, "up", "iron")],
+    "branches": [branch("foot", 0.3, "around", segment(0.5, 0.035, 0.03, "down_out", "iron"), count=3)],
+    "blobs": [mass("trunk", 1.0, "sphere", (0.34, 0.34, 0.34), "brass")],
+}  # fmt: skip
+
+
+def station(at, bottom, top, width, top_width):
+    return {"at": at, "bottom": bottom, "top": top, "width": width, "top_width": top_width}
+
+
+def zone(material, at, up, faces="all", see_through=False):
+    return {"material": material, "at_from": at[0], "at_to": at[1], "up_from": up[0], "up_to": up[1], "faces": faces,
+            "see_through": see_through}  # fmt: skip
+
+
+def fitting(name, shape, at, up, side, size, material, arch=False, inside=False):
+    length, thickness, height = size
+    return {"name": name, "shape": shape, "at": at, "up": up, "side": side, "length": length,
+            "thickness": thickness, "height": height, "material": material, "arch": arch,
+            "inside": inside}  # fmt: skip
+
+
+# a lofted outline (build "shell"): a small hatchback, 4.3 x 1.8 x 1.45 m
+HATCHBACK = {
+    "material": "lacquer",
+    "roundness": 0.45,
+    "stations": [
+        station(0.0, 0.2, 0.46, 0.8, 0.66),
+        station(0.06, 0.16, 0.54, 0.95, 0.8),
+        station(0.2, 0.14, 0.6, 1.0, 0.86),
+        station(0.31, 0.14, 0.65, 1.0, 0.88),
+        station(0.46, 0.14, 0.96, 1.0, 0.7),
+        station(0.62, 0.14, 1.0, 1.0, 0.7),
+        station(0.8, 0.15, 0.95, 0.99, 0.69),
+        station(0.95, 0.19, 0.7, 0.95, 0.72),
+        station(1.0, 0.24, 0.62, 0.86, 0.7),
+    ],
+    "zones": [
+        zone("trim", (0.0, 1.0), (0.0, 0.24)),
+        zone("glass", (0.34, 0.83), (0.66, 0.91), "sides", True),
+        zone("trim", (0.565, 0.59), (0.66, 0.91), "sides"),
+        zone("glass", (0.32, 0.45), (0.66, 0.97), "top_and_ends", True),
+        zone("glass", (0.84, 0.95), (0.68, 0.93), "top_and_ends", True),
+        zone("lamp_front", (0.0, 0.035), (0.37, 0.49)),
+        zone("lamp_back", (0.965, 1.0), (0.5, 0.62)),
+    ],
+    "fittings": [
+        fitting("tyre", "cylinder", 0.19, 0.23, "both", (0.66, 0.24, 0.66), "rubber", arch=True),
+        fitting("rim", "cylinder", 0.19, 0.23, "both", (0.42, 0.29, 0.42), "alloy"),
+        fitting("tyre_back", "cylinder", 0.8, 0.23, "both", (0.66, 0.24, 0.66), "rubber", arch=True),
+        fitting("rim_back", "cylinder", 0.8, 0.23, "both", (0.42, 0.29, 0.42), "alloy"),
+        fitting("mirror", "box", 0.34, 0.67, "both", (0.14, 0.2, 0.11), "lacquer"),
+        fitting("seat", "box", 0.48, 0.45, "both", (0.45, 0.5, 0.3), "cloth", inside=True),
+        fitting("seat_back", "box", 0.53, 0.68, "both", (0.12, 0.45, 0.5), "cloth", inside=True),
+        fitting("rear_bench", "box", 0.66, 0.45, "centre", (0.45, 1.3, 0.3), "cloth", inside=True),
+        fitting("rear_back", "box", 0.72, 0.65, "centre", (0.12, 1.3, 0.45), "cloth", inside=True),
+        fitting("dashboard", "box", 0.36, 0.56, "centre", (0.2, 1.4, 0.16), "trim", inside=True),
+    ],
+}
+
 SCENES = {
+    "hatchback": (
+        "a small red hatchback",
+        scene(
+            plan([obj("hatchback", [4.3, 1.8, 1.45], build="shell")]),
+            {
+                "lacquer": ((0.6, 0.06, 0.05), "solid"),
+                "glass": ((0.1, 0.14, 0.18), "solid"),
+                "trim": ((0.08, 0.08, 0.09), "solid"),
+                "rubber": ((0.04, 0.04, 0.04), "solid"),
+                "alloy": ((0.7, 0.72, 0.75), "solid"),
+                "lamp_front": ((0.95, 0.93, 0.8), "solid"),
+                "lamp_back": ((0.8, 0.05, 0.03), "solid"),
+                "cloth": ((0.35, 0.34, 0.33), "noise"),
+            },
+            shell__hatchback=HATCHBACK,
+        ),
+    ),
     "stool_table": (
         "a wooden stool and a table around it",
         scene(
@@ -205,7 +310,7 @@ SCENES = {
         scene(
             plan([obj("device", [1.2, 1.2, 1.32], "organic")]),
             {"iron": ((0.3, 0.29, 0.28), "noise"), "brass": ((0.78, 0.6, 0.22), "noise")},
-            figure__device=DEVICE,
+            body__device=TRIPOD_BODY,
         ),
     ),
     "person": (
@@ -216,7 +321,7 @@ SCENES = {
                 "skin": ((0.8, 0.6, 0.47), "solid"), "shirt": ((0.2, 0.36, 0.6), "noise"),
                 "trousers": ((0.2, 0.2, 0.24), "noise"), "leather": ((0.25, 0.14, 0.08), "noise"),
             },
-            figure__person=PERSON,
+            body__person=PERSON_BODY,
         ),
     ),
 }  # fmt: skip
