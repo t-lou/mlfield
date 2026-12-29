@@ -115,50 +115,45 @@ def _source_unchanged(agent: Agent) -> bool:
     return snapshot_hashes(agent.source_root, agent.config.excluded_dirs) == agent.state["source_hashes"]
 
 
-def final_status(agent: Agent, stop: Stop | None) -> tuple[str, str]:
-    """Only evidence produces SUCCESS. The model's opinion does not enter."""
+def _analysis_status(agent: Agent, stop: Stop | None, reason: str) -> tuple[str, str]:
     state = agent.state
-    if stop and stop.status == CANCELLED:
-        return CANCELLED, stop.reason
-    reason = stop.reason if stop else ""
-    if agent.mode == "analyze":
-        if not _source_unchanged(agent):
-            return FAILED, "the source project changed during the analysis"
-        if not state["observations"]:
-            return (stop.status, reason) if stop else (FAILED, "no evidence was collected")
-        if stop:
-            return (PARTIAL if state["findings"] else stop.status), reason
-        executed = bool(state["commands"])
-        if state["phase"] == "done" and state.get("summary") and executed:
-            return SUCCESS, "evidence collected and reported"
-        return (
-            PARTIAL,
-            "the program was not executed" if not executed else "no model report",
-        )
+    if not _source_unchanged(agent):
+        return FAILED, "the source project changed during the analysis"
+    if not state["observations"]:
+        return (stop.status, reason) if stop else (FAILED, "no evidence was collected")
+    if stop:
+        return (PARTIAL if state["findings"] else stop.status), reason
+    executed = bool(state["commands"])
+    if state["phase"] == "done" and state.get("summary") and executed:
+        return SUCCESS, "evidence collected and reported"
+    return (
+        PARTIAL,
+        "the program was not executed" if not executed else "no model report",
+    )
 
-    required = [r for r in state["evidence"] if r["required"]]
-    ok = bool(required) and all(r["ok"] for r in required)
-    independent = [r for r in required if r["independent"] and r["ok"]]
-    changed = agent.workspace.changed_files()
-    if agent.mode == "debug":
-        if ok and changed and state.get("reproduced"):
-            leftover = [f for r in required for f in r.get("failures", [])]
-            if leftover:
-                return (
-                    PARTIAL,
-                    "fixed, but tests that already failed before the change still fail",
-                )
-            return SUCCESS, "the reproduced problem is gone and the checks pass"
-        if ok and not state.get("reproduced"):
+
+def _debug_status(state: dict, stop: Stop | None, reason: str, required: list, ok: bool, changed) -> tuple[str, str]:
+    if ok and changed and state.get("reproduced"):
+        leftover = [f for r in required for f in r.get("failures", [])]
+        if leftover:
             return (
                 PARTIAL,
-                "checks pass, but the problem was never reproduced, so it cannot be shown to be fixed",
+                "fixed, but tests that already failed before the change still fail",
             )
-        if stop:
-            return stop.status, reason
-        return (PARTIAL if changed else FAILED), "the fix could not be verified"
+        return SUCCESS, "the reproduced problem is gone and the checks pass"
+    if ok and not state.get("reproduced"):
+        return (
+            PARTIAL,
+            "checks pass, but the problem was never reproduced, so it cannot be shown to be fixed",
+        )
+    if stop:
+        return stop.status, reason
+    return (PARTIAL if changed else FAILED), "the fix could not be verified"
 
-    # create
+
+def _creation_status(
+    state: dict, stop: Stop | None, reason: str, required: list, ok: bool, independent: list, changed
+) -> tuple[str, str]:
     if ok and not stop:
         unverifiable = state["inputs"].get("criteria", [])
         behaviour = [r for r in independent if r["id"] != "syntax"]
@@ -180,6 +175,24 @@ def final_status(agent: Agent, stop: Stop | None) -> tuple[str, str]:
         return stop.status, reason
     partial = changed and any(r["ok"] for r in required if r["id"] not in ("syntax",))
     return (PARTIAL if partial else FAILED), reason or "checks fail"
+
+
+def final_status(agent: Agent, stop: Stop | None) -> tuple[str, str]:
+    """Only evidence produces SUCCESS. The model's opinion does not enter."""
+    state = agent.state
+    if stop and stop.status == CANCELLED:
+        return CANCELLED, stop.reason
+    reason = stop.reason if stop else ""
+    if agent.mode == "analyze":
+        return _analysis_status(agent, stop, reason)
+
+    required = [r for r in state["evidence"] if r["required"]]
+    ok = bool(required) and all(r["ok"] for r in required)
+    independent = [r for r in required if r["independent"] and r["ok"]]
+    changed = agent.workspace.changed_files()
+    if agent.mode == "debug":
+        return _debug_status(state, stop, reason, required, ok, changed)
+    return _creation_status(state, stop, reason, required, ok, independent, changed)
 
 
 def _close_tasks(agent: Agent, status: str, reason: str) -> None:

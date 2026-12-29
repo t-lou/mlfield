@@ -9,13 +9,14 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import torch
+from components.detection.detr import DeTr
+from components.semi_detr.builders import build_labeled_base
 from components.semi_detr.detr_adapter import DeTrAdapter
 from components.semi_detr.pseudo_labels import PseudoLabels
 from components.semi_detr.semi_detr_data import LabeledDataset, UnlabeledDataset, collate_unlabeled
 from components.semi_detr.semi_detr_defs import Stage, ViewMeta
 from components.semi_detr.semi_detr_transform import SemiTransform
 from components.utils.config import dump_yaml
-from components.vit.detr import DeTr
 from experiments.mixed_pl.model import (
     MeanTeacher,
     MixedPseudoLabels,
@@ -25,7 +26,6 @@ from experiments.mixed_pl.model import (
 )
 from experiments.mixed_pl.train import MeanTeacherTrainer, MixPLConfig, labeled_repeat_factors, main, parse_args
 from experiments.semi_detr.smoke_test import C, DummyDETR, FakeBase
-from experiments.semi_detr.train import build_labeled_base
 from PIL import Image
 from torch.utils.data import Subset
 

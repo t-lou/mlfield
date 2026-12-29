@@ -3,13 +3,12 @@
 import ast
 import re
 
+from experiments.coder_v2 import static
 from experiments.coder_v2.workspace import is_test_file
 
 _NUMBER = {name: re.compile(rf"(\d+) {name}") for name in ("passed", "failed", "error")}
 PYTEST = ["python", "-m", "pytest", "-q", "-rfE", "--tb=short", "-p", "no:cacheprovider", "--rootdir=.",
           "--confcutdir=."]  # fmt: skip
-
-from experiments.coder_v2 import static
 
 
 def result(check_id: str, ok: bool, detail: str, independent: bool = False, **more) -> dict:

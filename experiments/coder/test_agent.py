@@ -346,11 +346,13 @@ def test_exact_dynamic_output_test_is_rejected_before_review(tmp_path):
     code = "```python\ndef greet(name):\n    return f'Hello {name}, today is 2026-12-26'\n```"
     backend = Script(interface=interface, tests=unstable, codes=(code,))
     backend.queues["analysis"] = [
-        "```markdown\n# Specification\nAPI: `greet(name: str) -> str`.\n"
-        'Examples are like "Hi Max, today is 3rd of May" or '
-        '"Hello Max, today is 2026-05-03".\n'
-        "AC-1: Given a name, when greet is called, then include it and the current date.\n"
-        "AC-2: Given randomness, when greet is called, then vary the greeting randomly.\n```"
+        (
+            "```markdown\n# Specification\nAPI: `greet(name: str) -> str`.\n"
+            'Examples are like "Hi Max, today is 3rd of May" or '
+            '"Hello Max, today is 2026-05-03".\n'
+            "AC-1: Given a name, when greet is called, then include it and the current date.\n"
+            "AC-2: Given randomness, when greet is called, then vary the greeting randomly.\n```"
+        )
     ]
     backend.queues["tests"] = [unstable, stable]
 
@@ -472,8 +474,8 @@ def test_each_behaviour_gets_its_own_test_and_a_missing_one_is_named(tmp_path):
 
 def test_the_date_helper_accepts_usual_formats_only_for_today():
     scope = {}
-    exec(testgen.DATE_HELPER, scope)  # noqa: S102
-    today = datetime.now()
+    exec(testgen.DATE_HELPER, scope)
+    today = datetime.now().astimezone()
     mentions = scope["mentions_today"]
     assert mentions(f"today is {today:%Y-%m-%d}")
     assert mentions(f"today is {today.day} {today:%B}") and mentions(f"it is {today:%b} {today.day}!")

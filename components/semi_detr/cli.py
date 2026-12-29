@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -129,7 +131,7 @@ def _fmt(value) -> str:
     return "  n/a" if value is None else f"{value:.3f}"
 
 
-def eval_pseudo_main(description: str, argv: list[str] | None = None) -> dict:  # noqa: C901
+def _eval_pseudo_parser(description: str) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=description)
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument("--checkpoint", type=Path, help="Training checkpoint")
@@ -160,143 +162,157 @@ def eval_pseudo_main(description: str, argv: list[str] | None = None) -> dict:  
         default="kernels",
         help="With --checkpoint of a deformable detector: hub CUDA kernel (default, needs CUDA, no fallback) or torch",
     )
-    args = p.parse_args(argv)
-    configure_logger("pseudo_eval")
-    device = torch.device(args.device) if args.device else get_device()
+    return p
 
-    if args.onnx:
-        metadata = read_onnx_metadata(args.onnx)
-        model_path = args.onnx
-        run_config = args.onnx.parent.parent / "config.yaml"  # <run>/exports/x.onnx -> <run>/config.yaml
-        cfg = read_run_config(args.onnx, args.config or (run_config if run_config.exists() else None))
-        session = OnnxModel(args.onnx, device)
-        image_size = int(metadata["image_size"])
-        num_classes = int(metadata["num_classes"])
-        run_thr = float(metadata["score_thr"]) if "score_thr" in metadata else cfg.get("score_thr")
-        role = metadata.get("role")
 
-        def predict(images):
-            out = session(images)
-            return out["scores"], out["labels"], out["pred_boxes"]
+@dataclass
+class _Model:
+    """A checkpoint or ONNX export behind one ``predict(images) -> (scores, labels, boxes)`` function."""
 
-    else:
-        detector = load_detector(args.checkpoint, args.model, args.config, deformable_impl=args.deformable_impl)
-        model_path = args.checkpoint
-        cfg, role = detector.config, detector.role
-        image_size = cfg.get("image_size", 640)
-        num_classes = detector.net.num_classes
-        run_thr = cfg.get("score_thr")
-        model = DeploymentDetector(detector.net).to(device).eval()
-        amp = cfg.get("amp", True) and device.type == "cuda"  # as the teacher runs in training
+    predict: Callable
+    path: Path
+    cfg: dict
+    role: str | None
+    image_size: int
+    num_classes: int
+    score_thr: float | None
 
-        def predict(images):
-            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
-                _, boxes, scores, labels = model(images.to(device, non_blocking=True))
-            return scores.float().cpu(), labels.cpu(), boxes.float().cpu()
 
-    score_thr = _pick(args.score_thr, run_thr, 0.4)
-    thresholds = sorted({score_thr, *args.sweep})
-    data_root = _pick(args.data_root, cfg.get("data_root"))
-    if not data_root:
-        raise ValueError("Set --data-root (no run config found)")
-    split = "val" if args.subset == "val" else cfg.get("labeled_split", "train")
-    dataset = COCOLikeDetectionDataset(data_root, split=split, image_size=image_size, mode=Mode.DETR, return_uint8=True)
-    if len(dataset.category_ids) != num_classes:
-        raise ValueError(f"Model has {num_classes} classes, the annotations have {len(dataset.category_ids)}")
+def _load_onnx_model(args: argparse.Namespace, device: torch.device) -> _Model:
+    metadata = read_onnx_metadata(args.onnx)
+    run_config = args.onnx.parent.parent / "config.yaml"  # <run>/exports/x.onnx -> <run>/config.yaml
+    cfg = read_run_config(args.onnx, args.config or (run_config if run_config.exists() else None))
+    session = OnnxModel(args.onnx, device)
+
+    def predict(images):
+        out = session(images)
+        return out["scores"], out["labels"], out["pred_boxes"]
+
+    return _Model(
+        predict,
+        args.onnx,
+        cfg,
+        metadata.get("role"),
+        int(metadata["image_size"]),
+        int(metadata["num_classes"]),
+        float(metadata["score_thr"]) if "score_thr" in metadata else cfg.get("score_thr"),
+    )
+
+
+def _load_checkpoint_model(args: argparse.Namespace, device: torch.device) -> _Model:
+    detector = load_detector(args.checkpoint, args.model, args.config, deformable_impl=args.deformable_impl)
+    cfg = detector.config
+    model = DeploymentDetector(detector.net).to(device).eval()
+    amp = cfg.get("amp", True) and device.type == "cuda"  # as the teacher runs in training
+
+    def predict(images):
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+            _, boxes, scores, labels = model(images.to(device, non_blocking=True))
+        return scores.float().cpu(), labels.cpu(), boxes.float().cpu()
+
+    return _Model(
+        predict,
+        args.checkpoint,
+        cfg,
+        detector.role,
+        cfg.get("image_size", 640),
+        detector.net.num_classes,
+        cfg.get("score_thr"),
+    )
+
+
+def _eval_indices(args: argparse.Namespace, cfg: dict, size: int) -> list[int]:
+    """Dataset indices of the chosen subset, optionally a fixed random sample of them."""
     if args.subset == "val":
-        indices = list(range(len(dataset)))
+        indices = list(range(size))
     else:
         if cfg.get("unlabeled_root"):
             raise ValueError("This run used an external unlabeled folder, which has no ground truth; use --subset val")
         ratio = _pick(args.labeled_ratio, cfg.get("labeled_ratio"), 0.1)
-        _, indices = split_indices(len(dataset), ratio, _pick(args.split_seed, cfg.get("split_seed"), 42))
+        _, indices = split_indices(size, ratio, _pick(args.split_seed, cfg.get("split_seed"), 42))
     if args.limit and args.limit < len(indices):
         order = torch.randperm(len(indices), generator=torch.Generator().manual_seed(0))[: args.limit]
         indices = [indices[i] for i in order.tolist()]
+    return indices
 
-    categories = {c["id"]: c.get("name", str(c["id"])) for c in _categories(dataset)}
-    names = [categories[i] for i in dataset.category_ids]
-    output_dir = args.output_dir or model_path.parent / "pseudo_eval" / f"{model_path.stem}_{args.subset}"
-    (output_dir / "images").mkdir(parents=True, exist_ok=True)
 
+class _Evaluation:
+    """Collects metrics, COCO predictions and drawings image by image."""
+
+    def __init__(self, dataset, names: list[str], num_classes: int, score_thr: float, args, output_dir: Path):
+        self.dataset, self.names, self.num_classes = dataset, names, num_classes
+        self.score_thr, self.iou_thr, self.visualize = score_thr, args.iou_thr, args.visualize
+        self.output_dir = output_dir
+        self.metrics = PseudoLabelMetrics(num_classes, args.iou_thr)
+        self.predictions: list[dict] = []
+        self.drawn = 0
+
+    def add(self, index: int, pb, pl, ps) -> None:
+        """Pseudo boxes (xyxy pixels), labels and scores of the image at ``index``."""
+        gt = self.dataset.get_annotations(index)
+        known = gt["labels"] >= 0
+        gt_boxes = gt["boxes"][known].copy()
+        gt_boxes[:, 2:] += gt_boxes[:, :2]
+        gt_labels, gt_crowd = gt["labels"][known].astype("int64"), gt["iscrowd"][known]
+        truth = (gt_boxes, gt_labels, gt_crowd, gt["area"][known])
+        self.metrics.update(pb, pl, ps, *truth)
+        selected = ps > self.score_thr
+        shown = (pb[selected], pl[selected], ps[selected])
+        image_id = int(self.dataset.image_ids[index])
+        for box, label, score in zip(shown[0].tolist(), shown[1], shown[2]):
+            self.predictions.append(
+                {
+                    "image_id": image_id,
+                    "category_id": self.dataset.category_ids[label],
+                    "bbox": [box[0], box[1], box[2] - box[0], box[3] - box[1]],  # COCO XYWH
+                    "score": float(score),
+                }
+            )
+        if self.drawn < self.visualize:
+            # re-match the selected predictions only, so that colors reflect this threshold
+            match = PseudoLabelMetrics(self.num_classes, self.iou_thr).update(*shown, *truth)
+            _draw(
+                self.output_dir / "images" / f"{image_id}.jpg",
+                self.dataset.image_path(index),
+                *shown,
+                match,
+                gt_boxes,
+                gt_labels,
+                gt_crowd,
+                self.names,
+            )
+            self.drawn += 1
+
+
+def _run_evaluation(model: _Model, loader: DataLoader, thresholds: list[float], evaluation: _Evaluation) -> None:
     generator = PseudoLabelGenerator(min(thresholds), lambda out: out.pred_logits)  # logits slot holds scores
-    metrics = PseudoLabelMetrics(num_classes, args.iou_thr)
-    predictions, drawn = [], 0
-    loader = DataLoader(
-        _EvalImages(dataset, indices),
-        batch_size=args.batch_size,
-        num_workers=args.num_workers,
-        collate_fn=_collate,
-        pin_memory=device.type == "cuda",
-    )
     with torch.inference_mode():
         for images, batch_indices, widths, heights in loader:
-            scores, labels, boxes = predict(images)
+            scores, labels, boxes = model.predict(images)
             # the training-time generator: best class per query, kept if score > threshold
-            one_hot = torch.zeros(*scores.shape, num_classes).scatter_(-1, labels[..., None], scores[..., None])
+            one_hot = torch.zeros(*scores.shape, model.num_classes).scatter_(-1, labels[..., None], scores[..., None])
             pseudo = generator(DETROutput(one_hot, boxes))
             for b, index in enumerate(batch_indices):
-                width, height = widths[b], heights[b]
-                pb = _to_xyxy_pixels(pseudo.boxes[b], width, height)
-                pl, ps = pseudo.labels[b].numpy(), pseudo.scores[b].numpy()
-                gt = dataset.get_annotations(index)
-                known = gt["labels"] >= 0
-                gt_boxes = gt["boxes"][known].copy()
-                gt_boxes[:, 2:] += gt_boxes[:, :2]
-                gt_labels, gt_crowd = gt["labels"][known].astype("int64"), gt["iscrowd"][known]
-                metrics.update(pb, pl, ps, gt_boxes, gt_labels, gt_crowd, gt["area"][known])
-                selected = ps > score_thr
-                image_id = int(dataset.image_ids[index])
-                for box, label, score in zip(pb[selected].tolist(), pl[selected], ps[selected]):
-                    predictions.append(
-                        {
-                            "image_id": image_id,
-                            "category_id": dataset.category_ids[label],
-                            "bbox": [box[0], box[1], box[2] - box[0], box[3] - box[1]],  # COCO XYWH
-                            "score": float(score),
-                        }
-                    )
-                if drawn < args.visualize:
-                    # re-match the selected predictions only, so that colors reflect this threshold
-                    single = PseudoLabelMetrics(num_classes, args.iou_thr)
-                    shown = single.update(
-                        pb[selected], pl[selected], ps[selected], gt_boxes, gt_labels, gt_crowd, gt["area"][known]
-                    )
-                    _draw(
-                        output_dir / "images" / f"{image_id}.jpg",
-                        dataset.image_path(index),
-                        pb[selected],
-                        pl[selected],
-                        ps[selected],
-                        shown,
-                        gt_boxes,
-                        gt_labels,
-                        gt_crowd,
-                        names,
-                    )
-                    drawn += 1
+                pb = _to_xyxy_pixels(pseudo.boxes[b], widths[b], heights[b])
+                evaluation.add(index, pb, pseudo.labels[b].numpy(), pseudo.scores[b].numpy())
 
-    main = metrics.at(score_thr)
-    report = {
-        "model": str(model_path),
-        "role": role,
-        "subset": args.subset,
-        "split": split,
-        "images": metrics.images,
-        "iou_thr": args.iou_thr,
-        "score_thr": score_thr,
-        "at_score_thr": main,
-        "sweep": [metrics.at(t) for t in thresholds],
-    }
+
+def _write_report(output_dir: Path, report: dict, evaluation: _Evaluation) -> None:
     (output_dir / "report.json").write_text(json.dumps(report, indent=2))
-    (output_dir / "pseudo_labels.json").write_text(json.dumps(predictions))
+    (output_dir / "pseudo_labels.json").write_text(json.dumps(evaluation.predictions))
+    names = evaluation.names
     with (output_dir / "per_class.csv").open("w", newline="") as f:
-        rows = [{"class": names[r["class_index"]], **r} for r in metrics.per_class(score_thr)]
+        rows = [{"class": names[r["class_index"]], **r} for r in evaluation.metrics.per_class(report["score_thr"])]
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
 
-    logger.info("%s on %d %s images, IoU >= %.2f", role, metrics.images, args.subset, args.iou_thr)
+
+def _log_report(report: dict, output_dir: Path) -> None:
+    score_thr, main = report["score_thr"], report["at_score_thr"]
+    logger.info(
+        "%s on %d %s images, IoU >= %.2f", report["role"], report["images"], report["subset"], report["iou_thr"]
+    )
     logger.info("  thr  pseudo/img  gt/img  precision  recall     f1  tp_iou")
     for row in report["sweep"]:
         logger.info(
@@ -313,6 +329,57 @@ def eval_pseudo_main(description: str, argv: list[str] | None = None) -> dict:  
     logger.info("Recall by object size at %.2f: %s", score_thr, main["recall_by_size"])
     logger.info("Wrong pseudo labels at %.2f: %s", score_thr, main["errors"])
     logger.info("Report written to %s", output_dir)
+
+
+def eval_pseudo_main(description: str, argv: list[str] | None = None) -> dict:
+    args = _eval_pseudo_parser(description).parse_args(argv)
+    configure_logger("pseudo_eval")
+    device = torch.device(args.device) if args.device else get_device()
+    model = _load_onnx_model(args, device) if args.onnx else _load_checkpoint_model(args, device)
+    cfg = model.cfg
+
+    score_thr = _pick(args.score_thr, model.score_thr, 0.4)
+    thresholds = sorted({score_thr, *args.sweep})
+    data_root = _pick(args.data_root, cfg.get("data_root"))
+    if not data_root:
+        raise ValueError("Set --data-root (no run config found)")
+    split = "val" if args.subset == "val" else cfg.get("labeled_split", "train")
+    dataset = COCOLikeDetectionDataset(
+        data_root, split=split, image_size=model.image_size, mode=Mode.DETR, return_uint8=True
+    )
+    if len(dataset.category_ids) != model.num_classes:
+        raise ValueError(f"Model has {model.num_classes} classes, the annotations have {len(dataset.category_ids)}")
+    indices = _eval_indices(args, cfg, len(dataset))
+
+    categories = {c["id"]: c.get("name", str(c["id"])) for c in _categories(dataset)}
+    names = [categories[i] for i in dataset.category_ids]
+    output_dir = args.output_dir or model.path.parent / "pseudo_eval" / f"{model.path.stem}_{args.subset}"
+    (output_dir / "images").mkdir(parents=True, exist_ok=True)
+
+    evaluation = _Evaluation(dataset, names, model.num_classes, score_thr, args, output_dir)
+    loader = DataLoader(
+        _EvalImages(dataset, indices),
+        batch_size=args.batch_size,
+        num_workers=args.num_workers,
+        collate_fn=_collate,
+        pin_memory=device.type == "cuda",
+    )
+    _run_evaluation(model, loader, thresholds, evaluation)
+
+    metrics = evaluation.metrics
+    report = {
+        "model": str(model.path),
+        "role": model.role,
+        "subset": args.subset,
+        "split": split,
+        "images": metrics.images,
+        "iou_thr": args.iou_thr,
+        "score_thr": score_thr,
+        "at_score_thr": metrics.at(score_thr),
+        "sweep": [metrics.at(t) for t in thresholds],
+    }
+    _write_report(output_dir, report, evaluation)
+    _log_report(report, output_dir)
     return report
 
 

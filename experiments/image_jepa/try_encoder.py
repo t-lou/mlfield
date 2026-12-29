@@ -19,9 +19,9 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 from components.augmentation.image_transforms import center_crop_transform
+from components.self_supervised.i_jepa import I_JEPA
+from components.self_supervised.i_jepa_defs import IJEPAConfig
 from components.utils.device import get_device
-from components.vit.i_jepa import I_JEPA
-from components.vit.i_jepa_defs import IJEPAConfig
 from PIL import Image
 
 # ---------------------------------------------------------------------------

@@ -1,14 +1,21 @@
 import pytest
 import torch
 
+from components.detection.deformable_transformer import DeformableEncoder, SimpleFeaturePyramid
+from components.detection.detr import (
+    DeTr,
+    DetrArchConfig,
+    DetrVariant,
+    HungarianMatcher,
+    SetCriterion,
+    _outputs_to_float,
+)
 from components.vit.deformable_attention import (
     MSDeformAttn,
     ms_deform_attn_core,
     set_deformable_impl,
     sine_position_embedding_2d,
 )
-from components.vit.deformable_transformer import DeformableEncoder, SimpleFeaturePyramid
-from components.vit.detr import DeTr, DetrArchConfig, DetrVariant, HungarianMatcher, SetCriterion, _outputs_to_float
 
 
 def _naive_core(value, shapes, locations, weights):

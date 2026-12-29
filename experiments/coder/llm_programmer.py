@@ -113,16 +113,8 @@ def add_missing_import(tests: str, api_names: set[str]) -> str:
 MAX_TESTS = 12
 
 
-def find_test_issues(code: str, max_tests: int = MAX_TESTS) -> list[str]:
-    """Deterministic quality gate for a generated pytest file. Empty list = acceptable."""
-    try:
-        tree = ast.parse(code)
-    except SyntaxError as e:
-        return [f"syntax error: {e.msg} (line {e.lineno})"]
+def _structure_issues(code: str, tests: list, max_tests: int) -> list[str]:
     issues = []
-    tests = [
-        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef) and n.name.startswith("test")
-    ]
     if not tests:
         issues.append("no test functions")
     if len(tests) > max_tests:
@@ -131,7 +123,11 @@ def find_test_issues(code: str, max_tests: int = MAX_TESTS) -> list[str]:
     issues += [f"test function '{n}' is defined {c} times" for n, c in names.items() if c > 1]
     if not imported_names(code):
         issues.append("no `from module import ...` of the tested names")
+    return issues
 
+
+def _patching_issues(tree: ast.AST) -> list[str]:
+    issues = []
     bad_monkeypatch_context = any(
         isinstance(node, ast.With | ast.AsyncWith)
         and any(
@@ -172,7 +168,11 @@ def find_test_issues(code: str, max_tests: int = MAX_TESTS) -> list[str]:
             "attributes of the built-in datetime/date types cannot be patched; do not patch the clock, "
             "compute the expected date with datetime.now() in the test"
         )
+    return issues
 
+
+def _date_format_issues(tree: ast.AST) -> list[str]:
+    issues = []
     formatting = {
         id(arg)
         for node in ast.walk(tree)
@@ -189,7 +189,12 @@ def find_test_issues(code: str, max_tests: int = MAX_TESTS) -> list[str]:
         for node in ast.walk(tree)
     ):
         issues.append("a date format such as '%d' is compared as text; it only means a date inside strftime()")
+    return issues
 
+
+def _test_body_issues(tree: ast.AST, tests: list) -> list[str]:
+    """Tests that call nothing of the module, or check nothing."""
+    issues = []
     api_names = {
         alias.asname or alias.name
         for node in ast.walk(tree)
@@ -217,6 +222,11 @@ def find_test_issues(code: str, max_tests: int = MAX_TESTS) -> list[str]:
     no_assert = [t.name for t in tests if not has_check(t)]
     if no_assert:
         issues.append(f"tests without any assert: {', '.join(no_assert)}")
+    return issues
+
+
+def _repetition_issues(code: str, tests: list) -> list[str]:
+    issues = []
     # counted per test: tests of one function naturally share their first line (`result = f(...)`)
     source = code.splitlines()
     for test in tests:
@@ -227,6 +237,24 @@ def find_test_issues(code: str, max_tests: int = MAX_TESTS) -> list[str]:
             if count >= 4:
                 issues.append(f"{test.name}: the line '{line[:50]}' is repeated {count} times - do not repeat yourself")
     return issues
+
+
+def find_test_issues(code: str, max_tests: int = MAX_TESTS) -> list[str]:
+    """Deterministic quality gate for a generated pytest file. Empty list = acceptable."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as e:
+        return [f"syntax error: {e.msg} (line {e.lineno})"]
+    tests = [
+        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef) and n.name.startswith("test")
+    ]
+    return [
+        *_structure_issues(code, tests, max_tests),
+        *_patching_issues(tree),
+        *_date_format_issues(tree),
+        *_test_body_issues(tree, tests),
+        *_repetition_issues(code, tests),
+    ]
 
 
 def imported_names(tests_src: str, module: str = "module") -> set[str]:

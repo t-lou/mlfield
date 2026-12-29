@@ -1,5 +1,7 @@
 """Stand-in for the DINO hub teacher in the tests (no download, tiny)."""
 
+from types import SimpleNamespace
+
 import torch
 
 PATCH = 16
@@ -12,8 +14,7 @@ class FakeTeacher:
     feature_dim = TEACHER_DIM
     model_name = "fake"
 
-    class config:  # noqa: N801
-        patch_size = PATCH
+    config = SimpleNamespace(patch_size=PATCH)
 
     def __init__(self):
         torch.manual_seed(5)

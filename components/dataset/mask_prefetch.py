@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 
 import torch
-from components.vit.i_jepa_masks import sample_context_and_target_masks
+from components.self_supervised.i_jepa_masks import sample_context_and_target_masks
 
 # In I-JEPA training, the mask generation and processing can be a bottleneck. This module provides functions to
 # prefetch masks on the CPU (or any device) in a vectorized manner, avoiding Python loops and .item() calls. The

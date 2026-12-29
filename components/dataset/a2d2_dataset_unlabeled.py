@@ -29,6 +29,11 @@ class Mode(Enum):
     REFINE = "refine"
 
 
+def _open_tar(path: Path) -> tarfile.TarFile:
+    """Open a tar whose handle is kept by the caller (no context manager)."""
+    return tarfile.open(path, mode="r")
+
+
 def _reformat_recording_time(recording_time: str) -> str:
     if "_" in recording_time:
         assert len(recording_time) == 15
@@ -262,11 +267,11 @@ class A2D2DatasetUnlabeled(Dataset):
                     continue
                 tar = None
                 try:
-                    tar = tarfile.open(path, mode="r")  # noqa: SIM115 - retained until _close_tars()
+                    tar = _open_tar(path)  # retained until _close_tars()
                     index = self._tar_index.get((sensor_type, sensor_position))
                     if index is None:  # first process only: one full header scan per tar
                         index = {m.name: (m.offset_data, m.size) for m in tar.getmembers() if m.isfile()}
-                except Exception as exc:  # noqa: BLE001 - tolerate a single bad tar, don't crash the run
+                except Exception as exc:  # tolerate a single bad tar, don't crash the run
                     if tar is not None:
                         tar.close()
                     logger.warning(f"Failed to open/index {path}: {exc}")
@@ -438,7 +443,7 @@ class A2D2DatasetUnlabeled(Dataset):
         return result
 
 
-def worker_init_fn(worker_id: int) -> None:  # noqa: ARG001 - required signature for DataLoader
+def worker_init_fn(worker_id: int) -> None:
     """Optional DataLoader ``worker_init_fn``.
 
     Eagerly opens and indexes tar files as soon as each worker process starts, instead of paying that

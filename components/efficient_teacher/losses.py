@@ -27,7 +27,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from components.cnn.yolo import _decode_scale, _reshape_yolo_prediction
+from components.detection.yolo import _decode_scale, _reshape_yolo_prediction
 
 # (targets (N, 5) cxcywh+class, batch_ids, scale_index, batch_size, height, width) -> (B, H, W), -1 = no target
 AssignCells = Callable[[Tensor, Tensor, int, int, int, int], Tensor]

@@ -17,7 +17,7 @@ python experiments/fixmatch/fixmatch.py --data-root data/cifar10 --mu 0 --output
 python experiments/fixmatch/fixmatch.py --data-root data/cifar10 --resume
 ```
 
-Every field of `FixMatchTrainConfig` (`components/cnn/baseline_train_config.py`) is a flag and a key of the YAML file
+Every field of `FixMatchTrainConfig` (`components/definitions/baseline_train_config.py`) is a flag and a key of the YAML file
 given by `--path-config`, as for the supervised baselines.
 
 ## Method

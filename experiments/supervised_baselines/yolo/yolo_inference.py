@@ -11,7 +11,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import torch
-from components.cnn.yolo import (
+from components.detection.yolo import (
     YOLOArchConfig,
     YOLOv8,
     YOLOVariant,

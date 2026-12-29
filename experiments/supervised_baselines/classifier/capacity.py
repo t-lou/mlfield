@@ -15,7 +15,7 @@ import math
 from dataclasses import dataclass, replace
 
 import torch
-from experiments.supervised_baselines.classifier.classifier_model import _CONVNET, ClassifierConfig, build_classifier
+from components.classification.classifier_model import CONVNET, ClassifierConfig, build_classifier
 from torch.utils.flop_counter import FlopCounterMode
 
 _METRICS = ("params", "flops")
@@ -32,7 +32,7 @@ class Capacity:
 
 def measure_capacity(cfg: ClassifierConfig, with_flops: bool = True) -> Capacity:
     """Parameters and forward FLOPs of the model of ``cfg`` (built on the CPU; FLOPs are 0 with ``with_flops=False``)."""
-    device = "meta" if cfg.arch in _CONVNET else "cpu"  # no weights are needed (the DeiT init does not build on meta)
+    device = "meta" if cfg.arch in CONVNET else "cpu"  # no weights are needed (the DeiT init does not build on meta)
     with torch.device(device):
         model = build_classifier(cfg, load_pretrained=False).eval()
     params = sum(p.numel() for p in model.parameters())
@@ -51,8 +51,8 @@ def match_capacity(
     The metric grows monotonically with the width, so a bisection on the log of the multiplier finds it; widths are
     rounded to multiples of 8, so the result is the closest reachable value (see ``capacity_ratio`` for the error).
     """
-    if cfg.arch not in _CONVNET:
-        raise ValueError(f"only {list(_CONVNET)} have a width to match, not {cfg.arch}")
+    if cfg.arch not in CONVNET:
+        raise ValueError(f"only {list(CONVNET)} have a width to match, not {cfg.arch}")
     if metric not in _METRICS:
         raise ValueError(f"metric must be one of {_METRICS}")
     target = measure_capacity(reference, with_flops=metric == "flops")[metric]
@@ -78,7 +78,7 @@ def capacity_ratio(cfg: ClassifierConfig, reference: ClassifierConfig) -> dict[s
 def main():
     parser = argparse.ArgumentParser(description="Capacity table of convnet_* models matched to a reference")
     parser.add_argument("--reference", default="deit_small", help="e.g. deit_tiny / deit_small / deit_base")
-    parser.add_argument("--archs", nargs="+", default=list(_CONVNET), help="convnet_* variants to size")
+    parser.add_argument("--archs", nargs="+", default=list(CONVNET), help="convnet_* variants to size")
     parser.add_argument("--metric", choices=_METRICS, default="params")
     parser.add_argument("--image-size", type=int, default=224)
     parser.add_argument("--num-classes", type=int, default=1000)

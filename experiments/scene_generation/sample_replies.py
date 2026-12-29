@@ -5,8 +5,8 @@ They show what the pipeline builds from good answers. They say nothing about how
 """
 
 
-def obj(id, size, build="assembled", **extra):
-    return {"id": id, "name": id, "description": id, "size": size, "build": build, **extra}
+def obj(ident, size, build="assembled", **extra):
+    return {"id": ident, "name": ident, "description": ident, "size": size, "build": build, **extra}
 
 
 def plan(objects, relations=(), size=(6, 5, 3), ground="ground", walls="paint"):

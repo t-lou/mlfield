@@ -202,7 +202,106 @@ def evaluate(model: nn.Module, loss_fn, loader, ctx: DistContext, autocast) -> d
     return meter.compute()
 
 
-def fit(  # noqa: C901
+def _optimizer_update(optimizer: torch.optim.Optimizer, scaler, params: list, lr: float, clip_grad: float) -> None:
+    for group in optimizer.param_groups:
+        group["lr"] = lr
+    if scaler is not None:
+        scaler.unscale_(optimizer)
+    if clip_grad > 0:
+        torch.nn.utils.clip_grad_norm_(params, clip_grad)
+    if scaler is not None:
+        scaler.step(optimizer)
+        scaler.update()
+    else:
+        optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+
+
+def _log_window(ctx: DistContext, window, speed, prefix: str) -> None:
+    values = window.compute()  # every rank reaches this together (deterministic step counter)
+    if ctx.is_main:
+        logger.info(f"{prefix} {format_metrics(values)} [{speed.stats(ctx.world_size)}]")
+    window.reset()
+    speed.reset()
+
+
+def _write_epoch(cfg, epoch: int, model, optimizer, scaler, output_dir: Path, export_fn, train_metrics, val_metrics):
+    """Log one epoch and write its checkpoints, the exported weights and the metrics line."""
+    line = f"epoch {epoch} train: {format_metrics(train_metrics)}"
+    if val_metrics:
+        line += f" | held-out: {format_metrics(val_metrics)}"
+    logger.info(line)
+    payload = {
+        "epoch": epoch,
+        "model": model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "scaler": scaler.state_dict() if scaler is not None else None,
+        "config": asdict(cfg),
+    }
+    save_atomic(payload, output_dir / "last.pt")
+    if (epoch + 1) % cfg.save_every == 0 or epoch + 1 == cfg.num_epochs:
+        save_atomic(payload, output_dir / f"epoch_{epoch:03d}.pt")
+    export_fn(output_dir / "student.pt", epoch)
+    with (output_dir / "metrics.jsonl").open("a") as f:
+        f.write(json.dumps({"epoch": epoch, "train": train_metrics, "val": val_metrics}) + "\n")
+
+
+def _train_epoch(
+    cfg,
+    ctx: DistContext,
+    ddp: nn.Module,
+    loss_fn,
+    loader,
+    optimizer: torch.optim.Optimizer,
+    scaler,
+    autocast,
+    params: list,
+    meter,
+    window,
+    speed,
+    *,
+    epoch: int,
+    steps_per_epoch: int,
+    total_steps: int,
+    warmup_steps: int,
+    peak_lr: float,
+) -> None:
+    accum = cfg.grad_accum_steps
+    meter.reset()
+    optimizer.zero_grad(set_to_none=True)
+    end = time.perf_counter()
+
+    for i, batch in enumerate(loader):
+        speed.data_wait += time.perf_counter() - end
+        if i // accum >= steps_per_epoch:
+            break  # trailing incomplete accumulation window
+        images, masks = _unpack(batch, ctx.device)
+        step = epoch * steps_per_epoch + i // accum
+        is_update = (i + 1) % accum == 0
+
+        sync = nullcontext() if (is_update or not ctx.enabled) else ddp.no_sync()
+        with sync:
+            with autocast:
+                losses = loss_fn(ddp, images, masks)
+            loss = losses["loss"] / accum
+            if scaler is not None:
+                scaler.scale(loss).backward()
+            else:
+                loss.backward()
+
+        if is_update:
+            lr = lr_at(step, total_steps, warmup_steps, peak_lr, cfg.min_lr)
+            _optimizer_update(optimizer, scaler, params, lr, cfg.clip_grad)
+
+        meter.update(losses)
+        window.update(losses)
+        speed.images += images.shape[0]
+        if is_update and (step + 1) % cfg.log_every == 0:
+            _log_window(ctx, window, speed, f"epoch {epoch} step {step + 1}/{total_steps} lr {lr:.2e}")
+        end = time.perf_counter()
+
+
+def fit(
     *,
     cfg,
     ctx: DistContext,
@@ -234,7 +333,6 @@ def fit(  # noqa: C901
         if ctx.enabled
         else model
     )
-    accum = cfg.grad_accum_steps
     total_steps = steps_per_epoch * cfg.num_epochs
     warmup_steps = steps_per_epoch * cfg.warmup_epochs
     params = [p for p in model.parameters() if p.requires_grad]
@@ -244,56 +342,25 @@ def fit(  # noqa: C901
     for epoch in range(start_epoch, cfg.num_epochs):
         if sampler is not None:
             sampler.set_epoch(epoch)
-        meter.reset()
-        optimizer.zero_grad(set_to_none=True)
-        end = time.perf_counter()
-
-        for i, batch in enumerate(loader):
-            speed.data_wait += time.perf_counter() - end
-            if i // accum >= steps_per_epoch:
-                break  # trailing incomplete accumulation window
-            images, masks = _unpack(batch, ctx.device)
-            step = epoch * steps_per_epoch + i // accum
-            is_update = (i + 1) % accum == 0
-
-            sync = nullcontext() if (is_update or not ctx.enabled) else ddp.no_sync()
-            with sync:
-                with autocast:
-                    losses = loss_fn(ddp, images, masks)
-                loss = losses["loss"] / accum
-                if scaler is not None:
-                    scaler.scale(loss).backward()
-                else:
-                    loss.backward()
-
-            if is_update:
-                lr = lr_at(step, total_steps, warmup_steps, peak_lr, cfg.min_lr)
-                for group in optimizer.param_groups:
-                    group["lr"] = lr
-                if scaler is not None:
-                    scaler.unscale_(optimizer)
-                if cfg.clip_grad > 0:
-                    torch.nn.utils.clip_grad_norm_(params, cfg.clip_grad)
-                if scaler is not None:
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    optimizer.step()
-                optimizer.zero_grad(set_to_none=True)
-
-            meter.update(losses)
-            window.update(losses)
-            speed.images += images.shape[0]
-            if is_update and (step + 1) % cfg.log_every == 0:
-                values = window.compute()  # every rank reaches this together (deterministic step counter)
-                if ctx.is_main:
-                    logger.info(
-                        f"epoch {epoch} step {step + 1}/{total_steps} lr {lr:.2e} {format_metrics(values)} "
-                        f"[{speed.stats(ctx.world_size)}]"
-                    )
-                window.reset()
-                speed.reset()
-            end = time.perf_counter()
+        _train_epoch(
+            cfg,
+            ctx,
+            ddp,
+            loss_fn,
+            loader,
+            optimizer,
+            scaler,
+            autocast,
+            params,
+            meter,
+            window,
+            speed,
+            epoch=epoch,
+            steps_per_epoch=steps_per_epoch,
+            total_steps=total_steps,
+            warmup_steps=warmup_steps,
+            peak_lr=peak_lr,
+        )
 
         train_metrics = meter.compute()
         val_metrics = {}
@@ -301,23 +368,7 @@ def fit(  # noqa: C901
             val_metrics = evaluate(model, loss_fn, val_loader, ctx, autocast)
 
         if ctx.is_main:
-            line = f"epoch {epoch} train: {format_metrics(train_metrics)}"
-            if val_metrics:
-                line += f" | held-out: {format_metrics(val_metrics)}"
-            logger.info(line)
-            payload = {
-                "epoch": epoch,
-                "model": model.state_dict(),
-                "optimizer": optimizer.state_dict(),
-                "scaler": scaler.state_dict() if scaler is not None else None,
-                "config": asdict(cfg),
-            }
-            save_atomic(payload, output_dir / "last.pt")
-            if (epoch + 1) % cfg.save_every == 0 or epoch + 1 == cfg.num_epochs:
-                save_atomic(payload, output_dir / f"epoch_{epoch:03d}.pt")
-            export_fn(output_dir / "student.pt", epoch)
-            with (output_dir / "metrics.jsonl").open("a") as f:
-                f.write(json.dumps({"epoch": epoch, "train": train_metrics, "val": val_metrics}) + "\n")
+            _write_epoch(cfg, epoch, model, optimizer, scaler, output_dir, export_fn, train_metrics, val_metrics)
 
     if ctx.is_main:
         (output_dir / "latest.json").write_text(

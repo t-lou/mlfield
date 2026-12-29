@@ -5,7 +5,7 @@ Conventions
 * Boxes are always (cx, cy, w, h), normalized to [0, 1] w.r.t. the (unpadded) image.
 * A *target* is ``{"labels": LongTensor[N], "boxes": FloatTensor[N, 4]}``.
 * The class-logit layout is detector-specific (``class_activation``): "softmax" = ``[B, Q, C+1]`` with
-  the no-object class last (components.vit.detr), "sigmoid" = ``[B, Q, C]`` (Deformable/DINO-DETR).
+  the no-object class last (components.detection.detr), "sigmoid" = ``[B, Q, C]`` (Deformable/DINO-DETR).
   Framework code only sees foreground probabilities via ``DETRAdapter.class_probs``.
 
 The only thing Semi-DETR needs from the underlying detector is the ``DETRAdapter`` contract below.
@@ -32,10 +32,10 @@ class SemiDETRConfig:
     # NOTE: numeric defaults are placeholders; align them with the paper / your DETR recipe.
 
     # --- detector ---
-    detr_variant: str = "S"  # components.vit.detr.DetrVariant name: S / M / L / XL
+    detr_variant: str = "S"  # components.detection.detr.DetrVariant name: S / M / L / XL
     gradient_checkpointing: bool = False
     # "deformable" = Deformable DETR (multi-scale deformable attention, much faster convergence);
-    # the options below only apply to it. See components.vit.deformable_transformer.
+    # the options below only apply to it. See components.detection.deformable_transformer.
     detr_attention: str = "standard"  # "standard" or "deformable"
     deformable_levels: int = (
         2  # pyramid levels from the stride-16 ViT map: 2 = strides 16/32; 3 adds stride 8 (4x tokens)

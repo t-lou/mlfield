@@ -422,7 +422,7 @@ def adapt_ptv3_config_for_input(
     return replace(config, serial_depth=depth)
 
 
-def adapt_ptv3_stride_for_output(  # noqa: C901
+def adapt_ptv3_stride_for_output(
     config: PointTransformerV3Config,
     input_grid: PointGridSpec,
     output_voxel_size_xyz: tuple[float, float, float] | float,
@@ -433,6 +433,17 @@ def adapt_ptv3_stride_for_output(  # noqa: C901
     so output voxel sizes must scale uniformly. For anisotropic output grids, add
     per-axis pooling support before using this helper.
     """
+    total_stride = _total_output_stride(input_grid, output_voxel_size_xyz)
+    transitions = len(config.enc_depths) - 1
+    if transitions < 1:
+        if total_stride != 1:
+            raise ValueError("A one-stage encoder cannot downsample the output grid")
+        return ()
+    return _allocate_strides(total_stride, transitions)
+
+
+def _total_output_stride(input_grid: PointGridSpec, output_voxel_size_xyz: tuple[float, float, float] | float) -> int:
+    """The integer factor between the output and the input voxel size (the same on all three axes)."""
     if isinstance(output_voxel_size_xyz, (int, float)):
         output_voxel_size = (
             float(output_voxel_size_xyz),
@@ -459,12 +470,16 @@ def adapt_ptv3_stride_for_output(  # noqa: C901
             f"Output voxel ratio {ratios[0]:.6g} must be an integer because GridPooling uses integer strides"
         )
 
-    transitions = len(config.enc_depths) - 1
-    if transitions < 1:
-        if total_stride != 1:
-            raise ValueError("A one-stage encoder cannot downsample the output grid")
-        return ()
+    return total_stride
 
+
+def _divisors(value: int) -> list[int]:
+    small = [d for d in range(1, math.isqrt(value) + 1) if value % d == 0]
+    return sorted({*small, *(value // d for d in small)})
+
+
+def _allocate_strides(total_stride: int, transitions: int) -> tuple[int, ...]:
+    """Factorize ``total_stride`` into ``transitions`` strides that are as equal as possible."""
     target = total_stride ** (1.0 / transitions)
     best: tuple[int, ...] | None = None
     best_score = float("inf")
@@ -483,15 +498,7 @@ def adapt_ptv3_stride_for_output(  # noqa: C901
             if remaining >= 1:
                 allocate(position + 1, 1, (*chosen, remaining))
             return
-        divisors: list[int] = []
-        limit = math.isqrt(remaining)
-        for stride in range(1, limit + 1):
-            if remaining % stride == 0:
-                divisors.append(stride)
-                complement = remaining // stride
-                if complement != stride:
-                    divisors.append(complement)
-        for stride in sorted(set(divisors)):
+        for stride in _divisors(remaining):
             allocate(position + 1, remaining // stride, (*chosen, stride))
 
     allocate(0, total_stride, ())

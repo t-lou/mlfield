@@ -4,18 +4,19 @@ Supervised detectors and an image classifier for testing augmentations, distilla
 Run from the repository root (see the top-level README). All trainers (`yolo`, `fast_rcnn`, `classifier`, `detr`, `detr_v2`, `yolo_multitask`) run as files with a config dataclass
 and YAML file, like `semi_detr`, e.g. `python experiments/supervised_baselines/yolo/yolo.py --help`. Every field is a flag
 (`--output-dir`; booleans also `--no-amp`) and a key of the file given by `--path-config` (flags win; a missing file is
-written with the defaults). The configs live in `components/cnn/baseline_train_config.py`. Renamed flags:
+written with the defaults). The configs live in `components/definitions/baseline_train_config.py`. Renamed flags:
 `--save-dir` -> `--output-dir`, `--disable-amp` -> `--no-amp`, `--no-eval-ap` / `--no-eval-teacher` unchanged.
 
 | Folder | Model | Entry points |
 | --- | --- | --- |
-| `yolo/` | YOLOv8 (`components.cnn.yolo`), optional ViT-teacher distillation (MAE, DINO, I-JEPA) | `yolo`, `yolo_inference`, `report_yolo`, `compare_yolo_epchos` |
+| `yolo/` | YOLOv8 (`components.detection.yolo`), optional ViT-teacher distillation (MAE, DINO, I-JEPA) | `yolo`, `yolo_inference`, `report_yolo`, `compare_yolo_epchos` |
 | `yolo_multitask/` | YOLOv8 with optional instance segmentation and person pose heads | `train` |
-| `detr/` | DETR and frozen-DINO DETR (`components.vit.detr`) | `detr`, `detr_dino`, `detr_eval`, `detr_inference`, `benchmark_speed` |
-| `fast_rcnn/` | Faster R-CNN, ResNet-FPN (torchvision parts) | `fast_rcnn` (trainer), `fast_rcnn_model` (`build_fast_rcnn`, `predict`, `load_fast_rcnn`) |
-| `classifier/` | torchvision classifiers, DeiT and small-image Wide ResNets (`wrn_28_2`, `wrn_28_8`, `wrn_37_2`) | `classifier` (trainer), `classifier_model` (`build_classifier`, `preprocess`, `load_classifier`) |
+| `detr/` | DETR and frozen-DINO DETR (`components.detection.detr`) | `detr`, `detr_dino`, `detr_eval`, `detr_inference`, `benchmark_speed` |
+| `detr_v2/` | DETR with optional mask and keypoint heads ([details](detr_v2/README.md)) | `detr_v2` |
+| `fast_rcnn/` | Faster R-CNN, ResNet-FPN (torchvision parts) | `fast_rcnn`; model in `components.detection.fast_rcnn` (`build_fast_rcnn`, `predict`, `load_fast_rcnn`) |
+| `classifier/` | torchvision classifiers, DeiT and small-image Wide ResNets (`wrn_28_2`, `wrn_28_8`, `wrn_37_2`) | `classifier`, `capacity`; model in `components.classification.classifier_model` (`build_classifier`, `preprocess`, `load_classifier`) |
 
-* Detectors report COCO-style AP / AP50 with `yolo.average_precision`, so `yolo`, `fast_rcnn` and the
+* Detectors report COCO-style AP / AP50 with `components.detection.metrics.average_precision`, so `yolo`, `fast_rcnn` and the
   `efficient_teacher` runs compare with each other (not official COCO crowd/area evaluation).
   DETR uses its own COCO evaluator, see [`detr/README.md`](detr/README.md).
 * `fast_rcnn` is Faster R-CNN: a Fast R-CNN box head on proposals of a learned RPN. Fast R-CNN proper needs
@@ -62,8 +63,8 @@ python experiments/supervised_baselines/classifier/classifier.py --data-root dat
 ```
 
 ```python
-from experiments.supervised_baselines.fast_rcnn.fast_rcnn_model import load_fast_rcnn, predict
-from experiments.supervised_baselines.classifier.classifier_model import load_classifier, preprocess
+from components.detection.fast_rcnn import load_fast_rcnn, predict
+from components.classification.classifier_model import load_classifier, preprocess
 
 detector, _ = load_fast_rcnn("frcnn_runs/a/epoch_12.pth", "cuda")
 pseudo_labels = predict(detector, images_in_0_1, score_threshold=0.7)  # [(boxes XYXY, scores, 0-based labels)]

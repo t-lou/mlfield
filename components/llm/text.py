@@ -21,28 +21,43 @@ def extract_code(text: str) -> str:
     return stripped.strip() + "\n"
 
 
+def _string_end(text: str, start: int) -> int:
+    """Index of the quote closing the JSON string opened at ``start`` (``len(text)`` if it is never closed)."""
+    escaped = False
+    for i in range(start + 1, len(text)):
+        if escaped:
+            escaped = False
+        elif text[i] == "\\":
+            escaped = True
+        elif text[i] == '"':
+            return i
+    return len(text)
+
+
+def _object_end(text: str, start: int) -> int | None:
+    """End (exclusive) of the balanced ``{...}`` starting at ``start``, or None if it is cut off."""
+    depth, i = 0, start
+    while i < len(text):
+        c = text[i]
+        if c == '"':
+            i = _string_end(text, i)
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return None
+
+
 def extract_json(text: str) -> str:
     """The first balanced ``{...}`` of an answer, without reasoning blocks and markdown around it."""
     text = re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.DOTALL)
     start = text.find("{")
     if start < 0:
         raise ValueError("the answer contains no JSON object")
-    depth, in_string, escaped = 0, False, False
-    for i in range(start, len(text)):
-        c = text[i]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif c == "\\":
-                escaped = True
-            elif c == '"':
-                in_string = False
-        elif c == '"':
-            in_string = True
-        elif c == "{":
-            depth += 1
-        elif c == "}":
-            depth -= 1
-            if depth == 0:
-                return text[start : i + 1]
-    raise ValueError("the JSON object is cut off; answer more briefly")
+    end = _object_end(text, start)
+    if end is None:
+        raise ValueError("the JSON object is cut off; answer more briefly")
+    return text[start:end]

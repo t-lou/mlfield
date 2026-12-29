@@ -1,4 +1,4 @@
-"""Train DETR V2 (Deformable DETR, ``components.vit.detr_v2``) on COCO with the recipe of the paper:
+"""Train DETR V2 (Deformable DETR, ``components.detection.detr_v2``) on COCO with the recipe of the paper:
 AdamW 2e-4 (backbone and the sampling offset / reference point projections 2e-5), weight decay 1e-4,
 gradient clipping 0.1, 50 epochs with a tenfold drop after 40. Evaluation is pycocotools COCO AP.
 ``--tasks det seg pose`` adds instance masks and person keypoints (their gradients are clipped per head).
@@ -23,16 +23,17 @@ import json
 import math
 import random
 import time
+from dataclasses import dataclass
 
 import numpy as np
 import torch
 import torch.nn.functional as F
+from components.detection.detr_train_config import DetrV2TrainConfig
+from components.detection.detr_v2 import DetrV2, DetrV2Config, decode_detr_v2
 from components.utils.config import parse_config_args
 from components.utils.device import get_device, resolve_num_workers
 from components.utils.logger import logger
 from components.utils.run import setup_run
-from components.vit.detr_train_config import DetrV2TrainConfig
-from components.vit.detr_v2 import DetrV2, DetrV2Config, decode_detr_v2
 from experiments.supervised_baselines.detr_v2.data import PAPER_SCALES, make_loaders, normalize
 from experiments.supervised_baselines.detr_v2.losses import detr_v2_loss
 from pycocotools import mask as mask_utils
@@ -184,6 +185,179 @@ def evaluate(model, loader, annotation_file, device, amp):
     return metrics
 
 
+def _model_config(checkpoint: dict | None, eval_only: bool, **settings) -> DetrV2Config:
+    """The checkpoint's model config (with this run's deformable implementation), or one from ``settings``."""
+    if checkpoint is not None:
+        return DetrV2Config(**checkpoint["model_config"] | {"deformable_impl": settings["deformable_impl"]})
+    if eval_only:
+        raise ValueError("eval_only needs resume=<checkpoint>")
+    return DetrV2Config(**settings)
+
+
+def _build_model(config: DetrV2Config, checkpoint: dict | None, grad_checkpoint: bool, device) -> DetrV2:
+    model = DetrV2(config, load_pretrained=checkpoint is None)
+    if checkpoint is not None:
+        model.load_state_dict(checkpoint["model_state_dict"])
+    model.grad_checkpoint = grad_checkpoint
+    model.to(device)
+    logger.info(
+        "DETR V2 (%s, %s, %s): %.1f M parameters",
+        "+".join(config.tasks),
+        config.backbone,
+        config.backbone_weights,
+        sum(p.numel() for p in model.parameters()) / 1e6,
+    )
+    return model
+
+
+def _person_class(config: DetrV2Config, category_ids: list[int]) -> int:
+    """Check the dataset's categories against the model; returns the person class index (0 without pose)."""
+    if len(category_ids) > config.num_classes:
+        raise ValueError(f"The dataset has {len(category_ids)} categories, model has fewer")
+    if "pose" not in config.tasks:
+        return 0
+    if 1 not in category_ids:
+        raise ValueError("The pose task needs the COCO person category (id 1)")
+    return category_ids.index(1)
+
+
+def _resume_progress(checkpoint: dict | None, optimizer, batch_size: int, report_path: Path):
+    """(first epoch, batches already done in it, training report) and the optimizer state of a checkpoint."""
+    report = {"epochs": []}
+    if checkpoint is None:
+        return 0, 0, report
+    start_epoch, start_step = checkpoint["epoch"], checkpoint.get("step", 0)
+    if start_step and checkpoint["batch_size"] != batch_size:
+        raise ValueError(f"A mid-epoch checkpoint needs its batch size {checkpoint['batch_size']}")
+    optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+    if report_path.exists():
+        history = json.loads(report_path.read_text(encoding="utf-8"))["epochs"]
+        report["epochs"] = [e for e in history if e["epoch"] <= start_epoch]
+    return start_epoch, start_step, report
+
+
+def _checkpoint_state(config: DetrV2Config, model, optimizer, epoch: int, **progress) -> dict:
+    """``epoch`` counts completed epochs; a mid-epoch checkpoint adds ``step`` and ``batch_size``."""
+    return {
+        "epoch": epoch,
+        **progress,
+        "model_config": {**config.__dict__},
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+    }
+
+
+@dataclass
+class _EpochRun:
+    """What stays the same for every training epoch of a run."""
+
+    model: DetrV2
+    loader: object
+    optimizer: torch.optim.Optimizer
+    config: DetrV2Config
+    device: torch.device
+    amp: bool
+    save_dir: Path
+    batch_size: int
+    steps_per_epoch: int
+    person_class: int
+    lr_drop: int
+    warmup_steps: int
+    grad_clip: float
+    accumulate: int
+    log_interval: int
+    save_interval: int
+    mask_weight: float
+    keypoint_weight: float
+
+
+def _forward_backward(run: _EpochRun, images, mask, targets):
+    """(loss, its parts) of one batch, with the gradients accumulated."""
+    targets = move_targets(targets, run.device)
+    mask = mask.to(run.device, non_blocking=True)
+    images = normalize(images.to(run.device, non_blocking=True), mask)
+    with torch.autocast(run.device.type, dtype=torch.bfloat16, enabled=run.amp):
+        output = run.model(images, mask)
+    loss, parts = detr_v2_loss(output, targets, run.person_class, run.mask_weight, run.keypoint_weight)
+    (loss / run.accumulate).backward()
+    return loss, parts
+
+
+def _optimizer_step(run: _EpochRun, epoch: int, step: int, loss: torch.Tensor) -> None:
+    """Clip, step, and save the periodic mid-epoch checkpoint."""
+    if run.grad_clip > 0:
+        for parameters in run.model.task_parameters():
+            torch.nn.utils.clip_grad_norm_(parameters, run.grad_clip)
+    run.optimizer.step()
+    run.optimizer.zero_grad(set_to_none=True)
+    updates = (step + 1) // run.accumulate
+    if run.save_interval > 0 and updates % run.save_interval == 0 and step + 1 < run.steps_per_epoch:
+        if not torch.isfinite(loss):  # keep the previous checkpoint
+            raise FloatingPointError(f"Non-finite training loss at epoch {epoch + 1}, step {step + 1}")
+        state = _checkpoint_state(
+            run.config, run.model, run.optimizer, epoch=epoch, step=step + 1, batch_size=run.batch_size
+        )
+        save_checkpoint(state, run.save_dir, ["last.pth"])
+
+
+def _log_step(run: _EpochRun, epoch: int, step: int, first_step: int, running, start: float, data_wait: float):
+    average = float(running["loss"]) / (step + 1 - first_step)  # waits for the device
+    if not math.isfinite(average):
+        raise FloatingPointError(f"Non-finite training loss at epoch {epoch + 1}, step {step + 1}")
+    elapsed = time.perf_counter() - start
+    logger.info(
+        "  step %d/%d | loss=%.4f | %.2f img/s | waiting for data %.0f%% | peak GPU memory %.1f GB",
+        step + 1,
+        run.steps_per_epoch,
+        average,
+        (step + 1 - first_step) * run.batch_size / elapsed,
+        100 * data_wait / elapsed,
+        torch.cuda.max_memory_allocated(run.device) / 1e9 if run.device.type == "cuda" else 0.0,
+    )
+
+
+def _train_epoch(run: _EpochRun, epoch: int, first_step: int) -> dict:
+    """Train from batch ``first_step`` of the epoch; returns the epoch's report record."""
+    on_cuda = run.device.type == "cuda"
+    start = time.perf_counter()
+    running: dict[str, torch.Tensor] = {}
+    if on_cuda:
+        torch.cuda.reset_peak_memory_stats(run.device)
+    run.optimizer.zero_grad(set_to_none=True)
+    data_wait, batch_end = 0.0, start
+    run.loader.batch_sampler.set_epoch(epoch, first_step)
+    for step, (images, mask, targets) in enumerate(run.loader, first_step):
+        data_wait += time.perf_counter() - batch_end
+        optimizer_step = epoch * math.ceil(run.steps_per_epoch / run.accumulate) + step // run.accumulate
+        factor = lr_factor(epoch, optimizer_step, run.lr_drop, run.warmup_steps)
+        for group in run.optimizer.param_groups:
+            group["lr"] = group["base_lr"] * factor
+        loss, parts = _forward_backward(run, images, mask, targets)
+        if (step + 1) % run.accumulate == 0 or step + 1 >= run.steps_per_epoch:
+            _optimizer_step(run, epoch, step, loss)
+        for key, value in {"loss": loss.detach(), **parts}.items():
+            running[key] = running.get(key, 0) + value
+        if run.log_interval > 0 and (step + 1) % run.log_interval == 0:
+            _log_step(run, epoch, step, first_step, running, start, data_wait)
+        if step + 1 >= run.steps_per_epoch:
+            break
+        batch_end = time.perf_counter()
+
+    done = run.steps_per_epoch - first_step
+    means = {key: float(value) / done for key, value in running.items()}
+    if not math.isfinite(means["loss"]):
+        raise FloatingPointError(f"Non-finite training loss in epoch {epoch + 1}: {means}")
+    seconds = time.perf_counter() - start  # reading the means above waited for the device
+    return {
+        "epoch": epoch + 1,
+        "train": means,
+        "seconds": seconds,
+        "images_per_second": done * run.batch_size / seconds,
+        "data_wait_fraction": data_wait / seconds,
+        "peak_gpu_memory_gb": torch.cuda.max_memory_allocated(run.device) / 1e9 if on_cuda else None,
+    }
+
+
 def train(
     data_root="./data/kaggle/coco/coco2017/",
     save_dir="detr_v2_checkpoints",
@@ -242,36 +416,22 @@ def train(
     amp = use_amp and device.type == "cuda" and torch.cuda.is_bf16_supported()
 
     checkpoint = torch.load(resume, map_location="cpu", weights_only=True) if resume else None
-    if checkpoint is not None:
-        config = DetrV2Config(**checkpoint["model_config"] | {"deformable_impl": deformable_impl})
-    else:
-        if eval_only:
-            raise ValueError("eval_only needs resume=<checkpoint>")
-        config = DetrV2Config(
-            num_classes=num_classes,
-            backbone=backbone,
-            backbone_weights=backbone_weights,
-            box_refine=box_refine,
-            two_stage=two_stage,
-            num_queries=num_queries,
-            encoder_layers=encoder_layers,
-            decoder_layers=decoder_layers,
-            deformable_impl=deformable_impl,
-            tasks=tuple(tasks),
-            pose_head=pose_head,
-        )
-    model = DetrV2(config, load_pretrained=checkpoint is None)
-    if checkpoint is not None:
-        model.load_state_dict(checkpoint["model_state_dict"])
-    model.grad_checkpoint = grad_checkpoint
-    model.to(device)
-    logger.info(
-        "DETR V2 (%s, %s, %s): %.1f M parameters",
-        "+".join(config.tasks),
-        config.backbone,
-        config.backbone_weights,
-        sum(p.numel() for p in model.parameters()) / 1e6,
+    config = _model_config(
+        checkpoint,
+        eval_only,
+        num_classes=num_classes,
+        backbone=backbone,
+        backbone_weights=backbone_weights,
+        box_refine=box_refine,
+        two_stage=two_stage,
+        num_queries=num_queries,
+        encoder_layers=encoder_layers,
+        decoder_layers=decoder_layers,
+        deformable_impl=deformable_impl,
+        tasks=tuple(tasks),
+        pose_head=pose_head,
     )
+    model = _build_model(config, checkpoint, grad_checkpoint, device)
 
     train_loader, val_loader = make_loaders(
         data_root,
@@ -284,13 +444,7 @@ def train(
         cache_dir=save_dir if group_aspect and not eval_only else None,
         tasks=() if eval_only else config.tasks,
     )
-    if len(train_loader.dataset.category_ids) > config.num_classes:
-        raise ValueError(f"The dataset has {len(train_loader.dataset.category_ids)} categories, model has fewer")
-    person_class = 0
-    if "pose" in config.tasks:
-        if 1 not in train_loader.dataset.category_ids:
-            raise ValueError("The pose task needs the COCO person category (id 1)")
-        person_class = train_loader.dataset.category_ids.index(1)
+    person_class = _person_class(config, train_loader.dataset.category_ids)
     annotation_file = Path(data_root) / "annotations" / "instances_val2017.json"
     if eval_only:
         metrics = evaluate(model, val_loader, annotation_file, device, amp)
@@ -300,16 +454,8 @@ def train(
     if backbone_lr is None:
         backbone_lr = learning_rate * (0.1 if config.backbone_weights == "imagenet" else 1.0)
     optimizer = build_optimizer(model, learning_rate, backbone_lr, weight_decay, fused=on_cuda)
-    start_epoch, start_step, report = 0, 0, {"epochs": []}
     report_path = save_dir / "training_report.json"
-    if checkpoint is not None:
-        start_epoch, start_step = checkpoint["epoch"], checkpoint.get("step", 0)
-        if start_step and checkpoint["batch_size"] != batch_size:
-            raise ValueError(f"A mid-epoch checkpoint needs its batch size {checkpoint['batch_size']}")
-        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-        if report_path.exists():
-            history = json.loads(report_path.read_text(encoding="utf-8"))["epochs"]
-            report["epochs"] = [e for e in history if e["epoch"] <= start_epoch]
+    start_epoch, start_step, report = _resume_progress(checkpoint, optimizer, batch_size, report_path)
 
     steps_per_epoch = len(train_loader) if max_steps <= 0 else min(len(train_loader), max_steps)
     if steps_per_epoch < 1:
@@ -322,94 +468,38 @@ def train(
     random.seed(run_seed)
     model.train()
     metrics = {}
+    run = _EpochRun(
+        model=model,
+        loader=train_loader,
+        optimizer=optimizer,
+        config=config,
+        device=device,
+        amp=amp,
+        save_dir=save_dir,
+        batch_size=batch_size,
+        steps_per_epoch=steps_per_epoch,
+        person_class=person_class,
+        lr_drop=lr_drop,
+        warmup_steps=warmup_steps,
+        grad_clip=grad_clip,
+        accumulate=accumulate,
+        log_interval=log_interval,
+        save_interval=save_interval,
+        mask_weight=mask_weight,
+        keypoint_weight=keypoint_weight,
+    )
     for epoch in range(start_epoch, epochs):
-        start = time.perf_counter()
-        running: dict[str, torch.Tensor] = {}
-        if on_cuda:
-            torch.cuda.reset_peak_memory_stats(device)
-        optimizer.zero_grad(set_to_none=True)
-        data_wait, batch_end = 0.0, start
         first_step, start_step = start_step, 0  # only the first epoch of a resumed run starts inside
-        train_loader.batch_sampler.set_epoch(epoch, first_step)
-        for step, (images, mask, targets) in enumerate(train_loader, first_step):
-            data_wait += time.perf_counter() - batch_end
-            optimizer_step = epoch * math.ceil(steps_per_epoch / accumulate) + step // accumulate
-            factor = lr_factor(epoch, optimizer_step, lr_drop, warmup_steps)
-            for group in optimizer.param_groups:
-                group["lr"] = group["base_lr"] * factor
-            targets = move_targets(targets, device)
-            mask = mask.to(device, non_blocking=True)
-            images = normalize(images.to(device, non_blocking=True), mask)
-            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
-                output = model(images, mask)
-            loss, parts = detr_v2_loss(output, targets, person_class, mask_weight, keypoint_weight)
-            (loss / accumulate).backward()
-            if (step + 1) % accumulate == 0 or step + 1 >= steps_per_epoch:
-                if grad_clip > 0:
-                    for parameters in model.task_parameters():
-                        torch.nn.utils.clip_grad_norm_(parameters, grad_clip)
-                optimizer.step()
-                optimizer.zero_grad(set_to_none=True)
-                updates = (step + 1) // accumulate
-                if save_interval > 0 and updates % save_interval == 0 and step + 1 < steps_per_epoch:
-                    if not torch.isfinite(loss):  # keep the previous checkpoint
-                        raise FloatingPointError(f"Non-finite training loss at epoch {epoch + 1}, step {step + 1}")
-                    state = {
-                        "epoch": epoch,  # completed epochs
-                        "step": step + 1,  # batches done in the next one
-                        "batch_size": batch_size,
-                        "model_config": {**config.__dict__},
-                        "model_state_dict": model.state_dict(),
-                        "optimizer_state_dict": optimizer.state_dict(),
-                    }
-                    save_checkpoint(state, save_dir, ["last.pth"])
-            for key, value in {"loss": loss.detach(), **parts}.items():
-                running[key] = running.get(key, 0) + value
-            if log_interval > 0 and (step + 1) % log_interval == 0:
-                average = float(running["loss"]) / (step + 1 - first_step)  # waits for the device
-                if not math.isfinite(average):
-                    raise FloatingPointError(f"Non-finite training loss at epoch {epoch + 1}, step {step + 1}")
-                elapsed = time.perf_counter() - start
-                logger.info(
-                    "  step %d/%d | loss=%.4f | %.2f img/s | waiting for data %.0f%% | peak GPU memory %.1f GB",
-                    step + 1,
-                    steps_per_epoch,
-                    average,
-                    (step + 1 - first_step) * batch_size / elapsed,
-                    100 * data_wait / elapsed,
-                    torch.cuda.max_memory_allocated(device) / 1e9 if on_cuda else 0.0,
-                )
-            if step + 1 >= steps_per_epoch:
-                break
-            batch_end = time.perf_counter()
-
-        done = steps_per_epoch - first_step
-        means = {key: float(value) / done for key, value in running.items()}
-        if not math.isfinite(means["loss"]):
-            raise FloatingPointError(f"Non-finite training loss in epoch {epoch + 1}: {means}")
-        seconds = time.perf_counter() - start  # reading the means above waited for the device
-        record = {
-            "epoch": epoch + 1,
-            "train": means,
-            "seconds": seconds,
-            "images_per_second": done * batch_size / seconds,
-            "data_wait_fraction": data_wait / seconds,
-            "peak_gpu_memory_gb": torch.cuda.max_memory_allocated(device) / 1e9 if on_cuda else None,
-        }
+        record = _train_epoch(run, epoch, first_step)
         logger.info(
             "Epoch %d/%d | %s | %.0fs",
             epoch + 1,
             epochs,
-            " ".join(f"{k}={v:.4f}" for k, v in means.items()),
+            " ".join(f"{k}={v:.4f}" for k, v in record["train"].items()),
             record["seconds"],
         )
 
-        state = {
-            "epoch": epoch + 1,
-            "model_config": {**config.__dict__},
-            "model_state_dict": model.state_dict(),
-            "optimizer_state_dict": optimizer.state_dict(),
-        }
+        state = _checkpoint_state(config, model, optimizer, epoch=epoch + 1)
         names = ["last.pth"]
         if (epoch + 1) % 10 == 0 or epoch + 1 == epochs:
             names.append(f"epoch_{epoch + 1:03d}.pth")

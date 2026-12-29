@@ -1,7 +1,7 @@
 # Image I-JEPA
 
 I-JEPA self-supervised pre-training: a predictor regresses the latent representations of masked target blocks from a
-context block, with an EMA target encoder (`components/vit/i_jepa.py`, `i_jepa_defs.py`, `i_jepa_masks.py`).
+context block, with an EMA target encoder (`components/self_supervised/i_jepa.py`, `i_jepa_defs.py`, `i_jepa_masks.py`).
 Run as modules from the repository root.
 
 | Entry point | Purpose |

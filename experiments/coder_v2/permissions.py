@@ -33,6 +33,21 @@ def interpreter(argv: list[str]) -> list[str]:
     return list(argv)
 
 
+def _check_python_arguments(rest: list[str], root: Path) -> None:
+    """The interpreter may only run a file or a module of the project, or an allowed module."""
+    if not rest:
+        raise PermissionDenied("an interactive interpreter is not allowed")
+    if rest[0] == "-m":
+        name = rest[1] if len(rest) > 1 else ""
+        local = (root / f"{name.replace('.', '/')}.py").is_file() or (root / name.replace(".", "/")).is_dir()
+        if name not in _MODEL_MODULES and not local:
+            raise PermissionDenied(f"python -m {name} is not allowed")
+    elif rest[0].startswith("-"):
+        raise PermissionDenied(f"python option {rest[0]} is not allowed; run a file of the project")
+    elif not (root / rest[0]).is_file():
+        raise PermissionDenied(f"{rest[0]} is not a file of the project")
+
+
 def check_model_command(argv: list[str], root: Path) -> None:
     """Rules for commands the *model* proposes. Commands typed by the user are authorized by the user."""
     if not argv or not all(isinstance(a, str) for a in argv):
@@ -41,17 +56,7 @@ def check_model_command(argv: list[str], root: Path) -> None:
         raise PermissionDenied(f"'{argv[0]}' is not allowed; only python and pytest can be run")
     rest = argv[1:]
     if argv[0] != "pytest":
-        if not rest:
-            raise PermissionDenied("an interactive interpreter is not allowed")
-        if rest[0] == "-m":
-            name = rest[1] if len(rest) > 1 else ""
-            local = (root / f"{name.replace('.', '/')}.py").is_file() or (root / name.replace(".", "/")).is_dir()
-            if name not in _MODEL_MODULES and not local:
-                raise PermissionDenied(f"python -m {name} is not allowed")
-        elif rest[0].startswith("-"):
-            raise PermissionDenied(f"python option {rest[0]} is not allowed; run a file of the project")
-        elif not (root / rest[0]).is_file():
-            raise PermissionDenied(f"{rest[0]} is not a file of the project")
+        _check_python_arguments(rest, root)
     for argument in rest:
         value = argument.split("=", 1)[-1]
         outside = os.path.isabs(value) and not Path(value).resolve().is_relative_to(root.resolve())
@@ -151,7 +156,7 @@ class Runner:
                         stdout=out,
                         stderr=err,
                         start_new_session=True,
-                        preexec_fn=limits if resource else None,  # noqa: PLW1509 - one thread, rlimits
+                        preexec_fn=limits if resource else None,  # one thread, rlimits
                     )
                 except OSError as error:
                     raise PermissionDenied(f"cannot start {argv[0]}: {error}") from error

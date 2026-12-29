@@ -11,12 +11,12 @@ done
 ```
 
 Data: COCO 2017 with `instances_*.json` and, for `pose`, `person_keypoints_*.json`. Like `semi_detr`, the options are
-the fields of `YOLOMultiTaskConfig` (`components/cnn/yolo_multitask_config.py`): `--path-config` names a YAML file
+the fields of `YOLOMultiTaskConfig` (`components/detection/yolo_multitask_config.py`): `--path-config` names a YAML file
 (default `experiments/supervised_baselines/yolo_multitask/default_yolo_multitask.yaml`, created with the defaults if
 missing), flags override it, and the run directory gets a `config.yaml` snapshot and a log. Booleans are
 `--amp` / `--no-amp`; `--resume` continues from the latest `epoch_<n>.pth` in `--output-dir`.
 
-## Model (`components/cnn/yolo_multitask.py`)
+## Model (`components/detection/yolo_multitask.py`)
 
 | Task | Added to the detector | 640 px, variant s |
 | --- | --- | --- |

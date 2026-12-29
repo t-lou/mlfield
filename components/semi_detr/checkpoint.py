@@ -7,10 +7,10 @@ from pathlib import Path
 
 import yaml
 
+from components.detection.detr import DetrVariant, infer_arch_options
 from components.semi_detr.detr_adapter import DeTrAdapter
 from components.utils.checkpoint_io import load_checkpoint
 from components.utils.logger import logger
-from components.vit.detr import DetrVariant, infer_arch_options
 
 
 @dataclass

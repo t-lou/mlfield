@@ -13,10 +13,10 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
+from components.self_supervised.dino_defs import DINOConfig
+from components.self_supervised.dino_inf import load_from_checkpoint, preprocess_image
 from components.utils.config import load_yaml
 from components.utils.device import get_device
-from components.vit.dino_defs import DINOConfig
-from components.vit.dino_inf import load_from_checkpoint, preprocess_image
 from scipy.stats import spearmanr
 from torchvision.transforms.functional import normalize
 

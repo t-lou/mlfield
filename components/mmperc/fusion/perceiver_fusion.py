@@ -475,9 +475,116 @@ class ModalityEncoder(nn.Module):
         # proj(x) + modality_embed without a full-size elementwise pass: the embedding rides on the bias
         return F.linear(x, self.proj.weight, self.proj.bias + self.modality_embed.view(-1))
 
-    def encode(  # noqa: C901
-        self, x: Tensor | TokenSet, spatial_hint: tuple[int, int] | None = None
-    ) -> tuple[Tensor, Tensor | None]:
+    def _encode_grid(self, feats: Tensor, hw: tuple[int, int] | None, flattened: bool) -> Tensor:
+        """``feats`` (B, C, H, W), or ``flattened`` (B, H*W, C) with ``hw``."""
+        spec = self.spec
+        if flattened:
+            # pre-flattened grid (B, H*W, C) + hw, lets the caller flatten a BEV map once and reuse it
+            if hw is None or feats.shape[1] != hw[0] * hw[1]:
+                raise ValueError(f"{spec.name}: a flattened grid TokenSet needs hw=(H, W) with H*W tokens")
+            H, W = hw
+            flat = feats
+            if spec.pool_stride > 1:
+                grid = flat.transpose(1, 2).reshape(flat.shape[0], flat.shape[2], H, W)
+                grid = F.avg_pool2d(grid, kernel_size=spec.pool_stride, stride=spec.pool_stride)
+                H, W = grid.shape[-2], grid.shape[-1]
+                flat = grid.flatten(2).transpose(1, 2)
+        else:
+            B, C, H, W = feats.shape
+            if spec.pool_stride > 1:
+                feats = F.avg_pool2d(feats, kernel_size=spec.pool_stride, stride=spec.pool_stride)
+                H, W = feats.shape[-2], feats.shape[-1]
+            flat = feats.flatten(2).transpose(1, 2)
+        tokens = self._project(flat)  # (B, HW, C)
+        pos = self._pos_cache.get_2d(H, W, tokens.shape[-1], tokens.device, tokens.dtype)
+        return tokens + self.pos_scale * pos.unsqueeze(0)
+
+    def _pool_seq(self, feats: Tensor, hw: tuple[int, int] | None, mask: Tensor | None):
+        """Average-pool the token grid of a 'seq' modality; returns (feats, hw)."""
+        spec = self.spec
+        B, N, C = feats.shape
+        if spec.num_prefix_tokens > 0 or mask is not None:
+            raise ValueError(f"{spec.name}: pool_stride>1 is not supported with prefix tokens or masks")
+        assert hw is not None, (
+            f"{spec.name}: pool_stride>1 on a 'seq' modality requires a known "
+            f"grid_shape or spatial_hint to reshape tokens before pooling"
+        )
+        assert hw[0] * hw[1] == N, f"{spec.name}: grid_shape {hw} does not match N={N}"
+        grid = feats.transpose(1, 2).reshape(B, C, hw[0], hw[1])  # (B, N, C) -> (B, C, h, w)
+        grid = F.avg_pool2d(grid, kernel_size=spec.pool_stride, stride=spec.pool_stride)
+        return grid.flatten(2).transpose(1, 2), (grid.shape[-2], grid.shape[-1])  # (B, N', C)
+
+    def _encode_seq(
+        self,
+        feats: Tensor,
+        coords: Tensor | None,
+        mask: Tensor | None,
+        hw: tuple[int, int] | None,
+        geo_valid: Tensor | None,
+    ) -> Tensor:
+        """``feats`` (B, k + N, C): ``k`` prefix tokens followed by the grid tokens."""
+        spec = self.spec
+        B, N, _ = feats.shape
+        k = spec.num_prefix_tokens
+        hw = hw if hw is not None else spec.grid_shape
+        if spec.pool_stride > 1:
+            feats, hw = self._pool_seq(feats, hw, mask)
+            N = feats.shape[1]
+        tokens = self._project(feats)
+        n_grid = N - k
+        if hw is not None:
+            if hw[0] * hw[1] != n_grid:
+                raise ValueError(
+                    f"{spec.name}: spatial hint {tuple(hw)} does not match {n_grid} tokens "
+                    f"({N} tokens - {k} prefix tokens); set num_prefix_tokens for CLS/register tokens"
+                )
+            pos = self._pos_cache.get_2d(hw[0], hw[1], tokens.shape[-1], feats.device, tokens.dtype)
+        else:
+            pos = self._pos_cache.get_1d(n_grid, tokens.shape[-1], feats.device, tokens.dtype)
+        tokens_grid = tokens[:, k:] + self.pos_scale * pos.unsqueeze(0)
+        if spec.geo_dim > 0:
+            tokens_grid = self._add_geometry(tokens_grid, coords, geo_valid, B)
+        return tokens_grid if k == 0 else torch.cat([tokens[:, :k] + self.prefix_embed, tokens_grid], dim=1)
+
+    def _add_geometry(self, tokens_grid: Tensor, coords: Tensor | None, geo_valid: Tensor | None, B: int) -> Tensor:
+        spec = self.spec
+        n_grid = tokens_grid.shape[1]
+        if coords is None:
+            if self.training and torch.is_grad_enabled():
+                # no calibration in this batch: touch the geometry parameters with an exact zero so that DDP does not
+                # flag them as unused (gradient is zero, not None)
+                tokens_grid = tokens_grid + 0.0 * (
+                    self.geo_gate + self.geo_proj.weight.sum() + self.geo_proj.bias.sum()
+                )
+            return tokens_grid
+        if coords.shape[-1] != spec.geo_dim or coords.shape[:2] != (B, n_grid):
+            raise ValueError(
+                f"{spec.name}: geometry coords {tuple(coords.shape)} must be (B={B}, {n_grid} grid tokens, "
+                f"geo_dim={spec.geo_dim})"
+            )
+        if self.training and spec.geo_dropout > 0.0:
+            keep = torch.rand(B, device=tokens_grid.device) >= spec.geo_dropout
+            geo_valid = keep if geo_valid is None else (geo_valid & keep)
+        geo = self.geo_proj(self.geo_fourier(coords)).to(tokens_grid.dtype)
+        if geo_valid is not None:
+            geo = geo * geo_valid.view(-1, 1, 1).to(geo.dtype)
+        return tokens_grid + self.geo_gate * geo
+
+    def _encode_points(self, feats: Tensor, coords: Tensor | None) -> Tensor:
+        spec = self.spec
+        if coords is None:
+            raise ValueError(f"{spec.name}: 'points' modalities need a TokenSet with coords")
+        if coords.shape[-1] != spec.coord_dim or coords.shape[:2] != feats.shape[:2]:
+            raise ValueError(
+                f"{spec.name}: coords {tuple(coords.shape)} do not match feats {tuple(feats.shape)} "
+                f"and coord_dim={spec.coord_dim}"
+            )
+        c = coords.float()
+        if self.coord_lo is not None:
+            c = (c - self.coord_lo) * self.coord_scale - 1.0
+        return self._project(feats) + self.pos_proj(self.fourier(c))
+
+    def encode(self, x: Tensor | TokenSet, spatial_hint: tuple[int, int] | None = None) -> tuple[Tensor, Tensor | None]:
         """-> tokens (B, N, latent_dim), key mask (B, N) bool or None"""
         spec = self.spec
         mask = None
@@ -492,89 +599,11 @@ class ModalityEncoder(nn.Module):
             feats = x
 
         if spec.kind == "grid":
-            if isinstance(x, TokenSet):
-                # pre-flattened grid (B, H*W, C) + hw, lets the caller flatten a BEV map once and reuse it
-                if hw is None or feats.shape[1] != hw[0] * hw[1]:
-                    raise ValueError(f"{spec.name}: a flattened grid TokenSet needs hw=(H, W) with H*W tokens")
-                H, W = hw
-                flat = feats
-                if spec.pool_stride > 1:
-                    grid = flat.transpose(1, 2).reshape(flat.shape[0], flat.shape[2], H, W)
-                    grid = F.avg_pool2d(grid, kernel_size=spec.pool_stride, stride=spec.pool_stride)
-                    H, W = grid.shape[-2], grid.shape[-1]
-                    flat = grid.flatten(2).transpose(1, 2)
-            else:
-                B, C, H, W = feats.shape
-                if spec.pool_stride > 1:
-                    feats = F.avg_pool2d(feats, kernel_size=spec.pool_stride, stride=spec.pool_stride)
-                    H, W = feats.shape[-2], feats.shape[-1]
-                flat = feats.flatten(2).transpose(1, 2)
-            tokens = self._project(flat)  # (B, HW, C)
-            pos = self._pos_cache.get_2d(H, W, tokens.shape[-1], tokens.device, tokens.dtype)
-            tokens = tokens + self.pos_scale * pos.unsqueeze(0)
-
+            tokens = self._encode_grid(feats, hw, flattened=isinstance(x, TokenSet))
         elif spec.kind == "seq":
-            B, N, C = feats.shape
-            k = spec.num_prefix_tokens
-            hw = hw if hw is not None else spec.grid_shape
-            if spec.pool_stride > 1:
-                if k > 0 or mask is not None:
-                    raise ValueError(f"{spec.name}: pool_stride>1 is not supported with prefix tokens or masks")
-                assert hw is not None, (
-                    f"{spec.name}: pool_stride>1 on a 'seq' modality requires a known "
-                    f"grid_shape or spatial_hint to reshape tokens before pooling"
-                )
-                assert hw[0] * hw[1] == N, f"{spec.name}: grid_shape {hw} does not match N={N}"
-                grid = feats.transpose(1, 2).reshape(B, C, hw[0], hw[1])  # (B, N, C) -> (B, C, h, w)
-                grid = F.avg_pool2d(grid, kernel_size=spec.pool_stride, stride=spec.pool_stride)
-                hw = (grid.shape[-2], grid.shape[-1])
-                feats = grid.flatten(2).transpose(1, 2)  # (B, N', C)
-                N = feats.shape[1]
-            tokens = self._project(feats)
-            n_grid = N - k
-            if hw is not None:
-                if hw[0] * hw[1] != n_grid:
-                    raise ValueError(
-                        f"{spec.name}: spatial hint {tuple(hw)} does not match {n_grid} tokens "
-                        f"({N} tokens - {k} prefix tokens); set num_prefix_tokens for CLS/register tokens"
-                    )
-                pos = self._pos_cache.get_2d(hw[0], hw[1], tokens.shape[-1], feats.device, tokens.dtype)
-            else:
-                pos = self._pos_cache.get_1d(n_grid, tokens.shape[-1], feats.device, tokens.dtype)
-            tokens_grid = tokens[:, k:] + self.pos_scale * pos.unsqueeze(0)
-            if spec.geo_dim > 0 and coords is not None:
-                if coords.shape[-1] != spec.geo_dim or coords.shape[:2] != (B, n_grid):
-                    raise ValueError(
-                        f"{spec.name}: geometry coords {tuple(coords.shape)} must be (B={B}, {n_grid} grid tokens, "
-                        f"geo_dim={spec.geo_dim})"
-                    )
-                if self.training and spec.geo_dropout > 0.0:
-                    keep = torch.rand(B, device=feats.device) >= spec.geo_dropout
-                    geo_valid = keep if geo_valid is None else (geo_valid & keep)
-                geo = self.geo_proj(self.geo_fourier(coords)).to(tokens_grid.dtype)
-                if geo_valid is not None:
-                    geo = geo * geo_valid.view(-1, 1, 1).to(geo.dtype)
-                tokens_grid = tokens_grid + self.geo_gate * geo
-            elif spec.geo_dim > 0 and self.training and torch.is_grad_enabled():
-                # no calibration in this batch: touch the geometry parameters with an exact zero so that DDP does not
-                # flag them as unused (gradient is zero, not None)
-                tokens_grid = tokens_grid + 0.0 * (
-                    self.geo_gate + self.geo_proj.weight.sum() + self.geo_proj.bias.sum()
-                )
-            tokens = tokens_grid if k == 0 else torch.cat([tokens[:, :k] + self.prefix_embed, tokens_grid], dim=1)
-
-        else:  # points
-            if coords is None:
-                raise ValueError(f"{spec.name}: 'points' modalities need a TokenSet with coords")
-            if coords.shape[-1] != spec.coord_dim or coords.shape[:2] != feats.shape[:2]:
-                raise ValueError(
-                    f"{spec.name}: coords {tuple(coords.shape)} do not match feats {tuple(feats.shape)} "
-                    f"and coord_dim={spec.coord_dim}"
-                )
-            c = coords.float()
-            if self.coord_lo is not None:
-                c = (c - self.coord_lo) * self.coord_scale - 1.0
-            tokens = self._project(feats) + self.pos_proj(self.fourier(c))
+            tokens = self._encode_seq(feats, coords, mask, hw, geo_valid)
+        else:
+            tokens = self._encode_points(feats, coords)
 
         if mask is not None and mask.shape != tokens.shape[:2]:
             raise ValueError(f"{spec.name}: mask {tuple(mask.shape)} does not match tokens {tuple(tokens.shape[:2])}")

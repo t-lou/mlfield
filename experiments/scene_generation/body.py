@@ -24,88 +24,105 @@ def _step(segment: S.Segment, sign: float = 1.0, turn: float = 0.0) -> np.ndarra
     return step / np.linalg.norm(step) * segment.length
 
 
-def body_figure(body: S.Body) -> S.Figure:
-    joints: list[S.Joint] = []
-    limbs: list[S.Limb] = []
-    blobs: list[S.Blob] = []
-    chains: dict[str, list[tuple[np.ndarray, float]]] = {}  # name -> (point, radius) along it, first copy first
+class _Skeleton:
+    """Collects the joints, limbs and blobs of the figure that is being built."""
 
-    def joint(point) -> str:
+    def __init__(self):
+        self.joints: list[S.Joint] = []
+        self.limbs: list[S.Limb] = []
+        self.blobs: list[S.Blob] = []
+
+    def joint(self, point) -> str:
         side, front, up = (float(np.clip(v, -20, 20)) for v in point)
-        joints.append(S.Joint.model_construct(name=f"j{len(joints)}", side=side, front=front, up=up))
-        return joints[-1].name
+        self.joints.append(S.Joint.model_construct(name=f"j{len(self.joints)}", side=side, front=front, up=up))
+        return self.joints[-1].name
 
-    def chain(start, segments, sign=1.0, turn=0.0) -> list[tuple[np.ndarray, float]]:
+    def limb(self, start: str, end: str, start_radius: float, end_radius: float, material: str) -> None:
+        self.limbs.append(
+            S.Limb.model_construct(
+                start=start,
+                end=end,
+                start_radius=start_radius,
+                end_radius=end_radius,
+                material=material,
+                mirror=False,
+            )  # fmt: skip
+        )
+
+    def chain(self, start, segments, sign=1.0, turn=0.0) -> list[tuple[np.ndarray, float]]:
+        """(point, radius) along the new chain of limbs."""
         points = [(np.asarray(start, float), segments[0].radius)]
-        previous = joint(start)
+        previous = self.joint(start)
         for i, segment in enumerate(segments):
             end = points[-1][0] + _step(segment, sign, turn)
             following = segments[i + 1].radius if i + 1 < len(segments) else segment.end_radius
-            name = joint(end)
-            limbs.append(
-                S.Limb.model_construct(
-                    start=previous,
-                    end=name,
-                    start_radius=segment.radius,
-                    end_radius=following,
-                    material=segment.material,
-                    mirror=False,
-                )  # fmt: skip
-            )
+            name = self.joint(end)
+            self.limb(previous, name, segment.radius, following, segment.material)
             points.append((end, following))
             previous = name
         return points
 
-    chains["trunk"] = chain((0, 0, 0), body.trunk)
+    def add_blob(self, blob, centre) -> None:
+        self.blobs.append(
+            S.Blob.model_construct(
+                at=self.joint(centre),
+                shape=blob.shape,
+                width=blob.width,
+                depth=blob.depth,
+                height=blob.height,
+                material=blob.material,
+                mirror=False,
+            )  # fmt: skip
+        )
 
-    def along(points, at: float) -> tuple[np.ndarray, float]:
-        lengths = [np.linalg.norm(b[0] - a[0]) for a, b in zip(points, points[1:])]
-        remaining = at * sum(lengths)
-        for (a, ra), (b, rb), length in zip(points, points[1:], lengths):
-            if remaining <= length + 1e-9:
-                t = remaining / max(length, 1e-9)
-                return a + (b - a) * t, ra + (rb - ra) * t
-            remaining -= length
-        return points[-1]
+    def drop_to_ground(self) -> None:
+        lowest = min(
+            [
+                j.up - max([limb.start_radius for limb in self.limbs if limb.start == j.name], default=0)
+                for j in self.joints
+            ]
+        )
+        for j in self.joints:
+            j.up -= lowest
 
-    copies: dict[str, list[list]] = {"trunk": [chains["trunk"]]}
+
+def _along(points, at: float) -> tuple[np.ndarray, float]:
+    """Point and radius at the fraction ``at`` of a chain."""
+    lengths = [np.linalg.norm(b[0] - a[0]) for a, b in zip(points, points[1:])]
+    remaining = at * sum(lengths)
+    for (a, ra), (b, rb), length in zip(points, points[1:], lengths):
+        if remaining <= length + 1e-9:
+            t = remaining / max(length, 1e-9)
+            return a + (b - a) * t, ra + (rb - ra) * t
+        remaining -= length
+    return points[-1]
+
+
+def _branch_starts(branch, root: np.ndarray, radius: float) -> list[tuple[np.ndarray, float, float]]:
+    """(start point, side sign, turn) of every copy of a branch."""
+    if branch.side == "pair":  # a mirrored pair starts at the two flanks
+        return [(root + (sign * radius * 0.8, 0, 0), sign, 0.0) for sign in (1.0, -1.0)]
+    if branch.side == "around":
+        return [(root, 1.0, 2 * np.pi * i / branch.count) for i in range(branch.count)]
+    sign, turn = {"right": (1.0, 0.0), "left": (-1.0, 0.0)}.get(branch.side, (1.0, 0.0))
+    return [(root, sign, turn)]
+
+
+def body_figure(body: S.Body) -> S.Figure:
+    skeleton = _Skeleton()
+    trunk = skeleton.chain((0, 0, 0), body.trunk)
+
+    copies: dict[str, list[list]] = {"trunk": [trunk]}
     for branch in body.branches:
-        root, radius = along(chains["trunk"], branch.at)
-        if branch.side == "pair":  # a mirrored pair starts at the two flanks
-            starts = [(root + (sign * radius * 0.8, 0, 0), sign, 0.0) for sign in (1.0, -1.0)]
-        elif branch.side == "around":
-            starts = [(root, 1.0, 2 * np.pi * i / branch.count) for i in range(branch.count)]
-        else:
-            sign, turn = {"right": (1.0, 0.0), "left": (-1.0, 0.0)}.get(branch.side, (1.0, 0.0))
-            starts = [(root, sign, turn)]
-        for start, sign, turn in starts:
+        root, radius = _along(trunk, branch.at)
+        for start, sign, turn in _branch_starts(branch, root, radius):
             if np.linalg.norm(start - root) > 1e-3:  # the link from the trunk to the flank
-                limbs.append(
-                    S.Limb.model_construct(
-                        start=joint(root),
-                        end=joint(start),
-                        start_radius=branch.segments[0].radius,
-                        end_radius=branch.segments[0].radius,
-                        material=branch.segments[0].material,
-                        mirror=False,
-                    )  # fmt: skip
-                )
-            copies.setdefault(branch.name, []).append(chain(start, branch.segments, sign, turn))
+                first = branch.segments[0]
+                skeleton.limb(skeleton.joint(root), skeleton.joint(start), first.radius, first.radius, first.material)
+            copies.setdefault(branch.name, []).append(skeleton.chain(start, branch.segments, sign, turn))
     for blob in body.blobs:
         for points in copies.get(blob.on) or copies["trunk"]:
-            centre, _ = along(points, blob.at)
-            blobs.append(
-                S.Blob.model_construct(
-                    at=joint(centre),
-                    shape=blob.shape,
-                    width=blob.width,
-                    depth=blob.depth,
-                    height=blob.height,
-                    material=blob.material,
-                    mirror=False,
-                )  # fmt: skip
-            )
-    lowest = min([j.up - max([limb.start_radius for limb in limbs if limb.start == j.name], default=0) for j in joints])
-    for j in joints:
-        j.up -= lowest
-    return S.Figure.model_construct(joints=joints, limbs=limbs, blobs=blobs)
+            centre, _ = _along(points, blob.at)
+            skeleton.add_blob(blob, centre)
+    skeleton.drop_to_ground()
+    return S.Figure.model_construct(joints=skeleton.joints, limbs=skeleton.limbs, blobs=skeleton.blobs)

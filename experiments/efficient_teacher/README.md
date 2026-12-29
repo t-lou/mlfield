@@ -5,8 +5,8 @@ Efficient Teacher (arXiv:2302.07577) for semi-supervised object detection, with 
 
 | `--model` | Detector | Pseudo labels |
 | --- | --- | --- |
-| `fast_rcnn` (default) | Faster R-CNN, ResNet-FPN of [`supervised_baselines/fast_rcnn`](../supervised_baselines/fast_rcnn) | detections of the EMA teacher; reliable ones are ground truth, uncertain ones are ignore regions |
-| `yolo` | in-house YOLOv8 (`components/cnn/yolo.py`) | objectness / class scores, as in the paper |
+| `fast_rcnn` (default) | Faster R-CNN, ResNet-FPN (`components/detection/fast_rcnn.py`) | detections of the EMA teacher; reliable ones are ground truth, uncertain ones are ignore regions |
+| `yolo` | in-house YOLOv8 (`components/detection/yolo.py`) | objectness / class scores, as in the paper |
 
 The paper is built on the one-stage YOLOv5. The Faster R-CNN variant is an adaptation in the style of Unbiased Teacher
 and Soft Teacher that keeps the Pseudo Label Assigner of Efficient Teacher: score >= `tau_high` is reliable,

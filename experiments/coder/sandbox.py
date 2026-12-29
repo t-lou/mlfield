@@ -95,7 +95,7 @@ def run_pytest(module_code: str, tests: dict[str, str], timeout: float = 30.0) -
             PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
         )
         command = [sys.executable, "-m", "pytest", "-c", "pytest.ini", "--rootdir", ".", "--junitxml", "report.xml"]
-        process = subprocess.Popen(  # noqa: S603
+        process = subprocess.Popen(
             command,
             cwd=root,
             env=env,

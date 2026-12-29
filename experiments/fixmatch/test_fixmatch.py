@@ -7,14 +7,14 @@ import pytest
 import torch
 import torch.nn.functional as F
 from components.augmentation.fixmatch import CTA_OPS, RANDAUGMENT_OPS, CTAugment, RandAugment, cutout, weak_augment
-from components.cnn.baseline_train_config import FixMatchTrainConfig
+from components.classification.classifier_model import load_classifier
 from components.cnn.wide_resnet import WIDE_RESNETS, WideResNet
 from components.dataset.classifier_dataset import ImageArrays, InfiniteSampler, find_images, labeled_split
+from components.definitions.baseline_train_config import FixMatchTrainConfig
 from components.utils.checkpoint_io import load_checkpoint
 from PIL import Image
 
 from experiments.fixmatch import fixmatch
-from experiments.supervised_baselines.classifier.classifier_model import load_classifier
 
 
 def _image(seed=0, size=32):

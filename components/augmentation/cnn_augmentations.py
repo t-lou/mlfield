@@ -10,7 +10,7 @@ Conventions (taken from yolo.py)
 - Image: (C, H, W) uint8 (preferred, the cheap path) or float in [0, 1] for the per-sample transforms.
   Batches for MixUp / CutMix: (B, C, H, W), uint8 or float (also already ImageNet-normalized floats, both are linear).
 - Detection targets per sample: (n, 5) tensor ``[cx, cy, w, h, class]``, normalized to [0, 1].
-  Detection targets per batch: flat (N, 6) tensor ``[batch_index, cx, cy, w, h, class]`` (``_collate_coco_detection``).
+  Detection targets per batch: flat (N, 6) tensor ``[batch_index, cx, cy, w, h, class]`` (``collate_coco_detection``).
 - Classification: ``targets=None`` per sample; per batch hard labels (B,) or soft labels (B, num_classes).
 
 Per-sample transforms all share the signature ``transform(image, targets=None) -> (image, targets)``, so they plug
@@ -21,7 +21,7 @@ into the existing ``yolo_transform`` slot through ``SampleCompose`` (also usable
 Batch-level mixing, either in the collate function (workers) or in the training loop (GPU):
 
     batch_mix = BatchMix(MixUp(alpha=32.0, prob=0.15, task="detection"), None)
-    collate_fn = BatchMixCollate(_collate_coco_detection, batch_mix)       # in the DataLoader
+    collate_fn = BatchMixCollate(collate_coco_detection, batch_mix)       # in the DataLoader
     images, targets = batch_mix(images, targets)                           # or right after the preprocessing
 
 All randomness comes from the torch RNG (``torch.manual_seed`` controls it; DataLoader workers are seeded by torch).

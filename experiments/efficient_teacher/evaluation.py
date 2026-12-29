@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import torch
 from components.augmentation.cnn_augmentations import xywh_to_xyxy
-from components.cnn.yolo import decode_predictions
 from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset, Mode
+from components.detection.coco_batches import collate_coco_detection, split_flat_targets
+from components.detection.fast_rcnn_training import collate_detection_batch
+from components.detection.metrics import average_precision
+from components.detection.yolo import decode_predictions
 from components.efficient_teacher.augmentation import weak_view
 from components.efficient_teacher.efficient_teacher_defs import EfficientTeacherConfig
 from torch import nn
 from torch.utils.data import DataLoader
 
 from experiments.supervised_baselines.fast_rcnn import fast_rcnn
-from experiments.supervised_baselines.yolo.yolo import _collate_coco_detection, _split_flat_targets, average_precision
 
 
 class APEvaluator:
@@ -24,7 +26,7 @@ class APEvaluator:
             dataset,
             batch_size=cfg.eval_batch_size,
             shuffle=False,
-            collate_fn=_collate_coco_detection,
+            collate_fn=collate_coco_detection,
             num_workers=max(0, min(cfg.num_workers, 8)),
             pin_memory=cfg.pin_memory,
         )
@@ -41,7 +43,7 @@ class APEvaluator:
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=self.amp):
                 predictions, _ = net(images, with_teacher=False)
             detections.extend(decode_predictions(predictions, num_classes=self.num_classes, nms_on_cpu=self.nms_on_cpu))
-            for image_targets in _split_flat_targets(targets, images.shape[0]):
+            for image_targets in split_flat_targets(targets, images.shape[0]):
                 ground_truths.append((xywh_to_xyxy(image_targets[:, :4]), image_targets[:, 4].long()))
         return average_precision(detections, ground_truths, num_classes=self.num_classes)
 
@@ -58,7 +60,7 @@ class RCNNEvaluator:
             dataset,
             batch_size=cfg.eval_batch_size,
             shuffle=False,
-            collate_fn=fast_rcnn._collate,
+            collate_fn=collate_detection_batch,
             num_workers=max(0, min(cfg.num_workers, 8)),
             pin_memory=cfg.pin_memory,
         )

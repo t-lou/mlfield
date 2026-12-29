@@ -20,27 +20,27 @@ import time
 from contextlib import nullcontext
 
 import torch
-from components.cnn.yolo import YOLOArchConfig, YOLOVariant
-from components.cnn.yolo_multitask import MASK_STRIDE, MultiTaskYOLO, normalize_tasks
-from components.cnn.yolo_multitask_config import YOLOMultiTaskConfig
 from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset
+from components.detection.yolo import YOLOArchConfig, YOLOVariant
+from components.detection.yolo_multitask import MASK_STRIDE, MultiTaskYOLO, normalize_tasks
+from components.detection.yolo_multitask_config import YOLOMultiTaskConfig
+from components.detection.yolo_training import (
+    ImagePreprocessor,
+    ModelEMA,
+    YOLOConfig,
+    build_yolo_optimizer,
+    write_training_report,
+)
 from components.utils.config import config_to_dict, parse_config_args
 from components.utils.device import get_device, resolve_num_workers
-from components.utils.logger import logger
-from components.utils.run import setup_run
-from components.utils.sampler import EPOCH_SEED_STEP, EpochSampler
-from experiments.supervised_baselines.training_utils import (
+from components.utils.epoch_checkpoints import (
     epoch_checkpoint_path,
     latest_epoch_checkpoint,
     refuse_to_overwrite,
 )
-from experiments.supervised_baselines.yolo.yolo import (
-    ModelEMA,
-    YOLOConfig,
-    _build_optimizer,
-    _ImagePreprocessor,
-    _write_training_report,
-)
+from components.utils.logger import logger
+from components.utils.run import setup_run
+from components.utils.sampler import EPOCH_SEED_STEP, EpochSampler
 from experiments.supervised_baselines.yolo_multitask.evaluation import coco_ap, coco_results
 from experiments.supervised_baselines.yolo_multitask.losses import multitask_loss
 from torch.utils.data import DataLoader, Subset, default_collate
@@ -124,6 +124,144 @@ def _as_float(outputs: dict) -> dict:
     return {k: [m.float() for m in v] if isinstance(v, (list, tuple)) else v.float() for k, v in outputs.items()}
 
 
+def _build_loaders(cfg: YOLOMultiTaskConfig, tasks, on_cuda: bool):
+    """Datasets, the epoch sampler, the loader seed generator and the train / val loaders."""
+    num_workers = resolve_num_workers(cfg.num_workers)
+    train_set = build_dataset(cfg.data_root, "train", cfg.image_size, tasks)
+    val_set = build_dataset(cfg.data_root, "val", cfg.image_size, tasks)
+    val_images = len(val_set) if cfg.max_val_images <= 0 else min(cfg.max_val_images, len(val_set))
+    loader_args = {
+        "batch_size": cfg.batch_size,
+        "num_workers": num_workers,
+        "collate_fn": collate_multitask,
+        "pin_memory": on_cuda,
+        "persistent_workers": num_workers > 0,
+    }
+    sampler = EpochSampler(len(train_set), cfg.seed)
+    loader_generator = torch.Generator().manual_seed(cfg.seed)  # seeds the workers
+    train_loader = DataLoader(train_set, sampler=sampler, drop_last=True, generator=loader_generator, **loader_args)
+    val_loader = DataLoader(Subset(val_set, range(val_images)), shuffle=False, **loader_args)
+    if len(train_loader) == 0:
+        raise ValueError("The training set is smaller than one batch")
+    return train_set, val_set, val_images, sampler, loader_generator, train_loader, val_loader
+
+
+def _build_amp(enabled: bool):
+    """(autocast context, GradScaler or None): bfloat16 where supported, else float16 with loss scaling."""
+    if not enabled:
+        return nullcontext(), None
+    if torch.cuda.is_bf16_supported():
+        return torch.autocast(device_type="cuda", dtype=torch.bfloat16), None
+    return torch.autocast(device_type="cuda", dtype=torch.float16), torch.amp.GradScaler("cuda")
+
+
+def _resume(path: Path, cfg: YOLOMultiTaskConfig, tasks, device, model, optimizer, ema, scaler) -> list:
+    """Load a checkpoint into the training objects; returns its report epochs."""
+    checkpoint = torch.load(path, map_location=device)
+    if tuple(checkpoint["tasks"]) != tasks or checkpoint["variant"] != cfg.variant:
+        raise ValueError(f"{path} was trained with tasks={checkpoint['tasks']}, variant={checkpoint['variant']}")
+    model.load_state_dict(checkpoint["model_state_dict"])
+    optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+    if ema is not None and "ema_state_dict" in checkpoint:
+        ema.load_state_dict(checkpoint["ema_state_dict"])
+        ema.updates = checkpoint["ema_updates"]
+    if scaler is not None and "scaler_state_dict" in checkpoint:
+        scaler.load_state_dict(checkpoint["scaler_state_dict"])
+    return checkpoint["report_epochs"]
+
+
+def _optimizer_step(loss, model, optimizer, scaler, grad_clip: float) -> None:
+    if scaler is not None:
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
+    else:
+        loss.backward()
+    if grad_clip > 0:
+        # separately, so that the size of an extra head's gradient does not rescale the detector's
+        for group in model.task_parameters():
+            torch.nn.utils.clip_grad_norm_(group, grad_clip)
+    if scaler is not None:
+        scaler.step(optimizer)
+        scaler.update()
+    else:
+        optimizer.step()
+
+
+def _train_epoch(
+    model,
+    loader,
+    optimizer,
+    scaler,
+    ema,
+    preprocess,
+    amp_context,
+    device,
+    cfg: YOLOMultiTaskConfig,
+    epoch: int,
+    *,
+    steps: int,
+    warmup_steps: int,
+    tasks,
+    weights: dict,
+    person_class: int,
+) -> dict[str, float]:
+    """One epoch of ``steps`` batches; returns the mean of each loss term."""
+    sums: dict[str, torch.Tensor] = {}
+    for step, (images, targets, _) in enumerate(loader):
+        if step >= steps:
+            break
+        lr = 0.5 * cfg.learning_rate * (1.0 + math.cos(math.pi * epoch / cfg.epochs))
+        global_step = epoch * steps + step
+        if global_step < warmup_steps:
+            lr *= (global_step + 1) / warmup_steps
+        for group in optimizer.param_groups:
+            group["lr"] = lr
+        images = preprocess(images)
+        targets = {k: v.to(device, non_blocking=True) for k, v in targets.items()}
+        optimizer.zero_grad(set_to_none=True)
+        with amp_context:
+            outputs = model(images)
+        losses = multitask_loss(_as_float(outputs), targets, model.num_classes, tasks, person_class)
+        _optimizer_step(total_loss(losses, weights), model, optimizer, scaler, cfg.grad_clip)
+        if ema is not None:
+            ema.update(model)
+        for name, value in losses.items():
+            sums[name] = sums.get(name, 0) + value.detach()
+    return {name: float(value) / steps for name, value in sums.items()}
+
+
+def _log_epoch(number: int, epochs: int, train_losses: dict, train_seconds: float, metrics: dict) -> None:
+    ap_text = " | ".join(
+        f"{key} AP={metrics[key]['ap']:.4f} AP50={metrics[key]['ap50']:.4f}"
+        for key in ("bbox", "segm", "keypoints")
+        if key in metrics
+    )
+    terms = ", ".join(f"{name}={value:.3f}" for name, value in train_losses.items())
+    logger.info(
+        f"Epoch {number}/{epochs} | train ({terms}) | val_loss={metrics['loss']:.3f} | {train_seconds:.0f}s {ap_text}"
+    )
+
+
+def _save_checkpoint(save_dir, number, cfg, tasks, model, optimizer, ema, scaler, report_epochs) -> None:
+    checkpoint = {
+        "epoch": number,
+        "tasks": list(tasks),
+        "variant": cfg.variant,
+        "num_classes": model.num_classes,
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "report_epochs": report_epochs,
+    }
+    if ema is not None:
+        checkpoint.update({"ema_state_dict": ema.state_dict(), "ema_updates": ema.updates})
+    if scaler is not None:
+        checkpoint["scaler_state_dict"] = scaler.state_dict()
+    path = epoch_checkpoint_path(save_dir, number)
+    tmp_path = path.with_name(path.name + ".tmp")
+    torch.save(checkpoint, tmp_path)
+    tmp_path.replace(path)
+
+
 def train(cfg: YOLOMultiTaskConfig) -> None:
     tasks = normalize_tasks(cfg.tasks.replace(",", " ").split())
     if cfg.image_size % 32:
@@ -144,41 +282,21 @@ def train(cfg: YOLOMultiTaskConfig) -> None:
     on_cuda = device.type == "cuda"
     if on_cuda:
         torch.backends.cudnn.benchmark = True
-    num_workers = resolve_num_workers(cfg.num_workers)
 
-    train_set = build_dataset(cfg.data_root, "train", cfg.image_size, tasks)
-    val_set = build_dataset(cfg.data_root, "val", cfg.image_size, tasks)
-    val_images = len(val_set) if cfg.max_val_images <= 0 else min(cfg.max_val_images, len(val_set))
-    loader_args = {
-        "batch_size": cfg.batch_size,
-        "num_workers": num_workers,
-        "collate_fn": collate_multitask,
-        "pin_memory": on_cuda,
-        "persistent_workers": num_workers > 0,
-    }
-    sampler = EpochSampler(len(train_set), cfg.seed)
-    loader_generator = torch.Generator().manual_seed(cfg.seed)  # seeds the workers
-    train_loader = DataLoader(train_set, sampler=sampler, drop_last=True, generator=loader_generator, **loader_args)
-    val_loader = DataLoader(Subset(val_set, range(val_images)), shuffle=False, **loader_args)
-    if len(train_loader) == 0:
-        raise ValueError("The training set is smaller than one batch")
+    train_set, val_set, val_images, sampler, loader_generator, train_loader, val_loader = _build_loaders(
+        cfg, tasks, on_cuda
+    )
 
     arch = YOLOArchConfig(variant=YOLOVariant[cfg.variant.upper()])
     model = MultiTaskYOLO(num_classes=len(train_set.category_ids), arch=arch, tasks=tasks).to(device)
     if on_cuda:
         model = model.to(memory_format=torch.channels_last)
     config = YOLOConfig(arch=arch, batch_size=cfg.batch_size, learning_rate=cfg.learning_rate)
-    optimizer = _build_optimizer(model, config)
+    optimizer = build_yolo_optimizer(model, config)
     ema = ModelEMA(model, decay=cfg.ema_decay) if cfg.ema_decay > 0 else None
-    preprocess = _ImagePreprocessor(device, channels_last=on_cuda)
+    preprocess = ImagePreprocessor(device, channels_last=on_cuda)
 
-    scaler, amp_context = None, nullcontext()
-    if on_cuda and cfg.amp:
-        if torch.cuda.is_bf16_supported():
-            amp_context = torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-        else:
-            amp_context = torch.autocast(device_type="cuda", dtype=torch.float16)
-            scaler = torch.amp.GradScaler("cuda")
+    amp_context, scaler = _build_amp(on_cuda and cfg.amp)
 
     report_path = save_dir / "training_report.json"
     report = {"metadata": {**config_to_dict(cfg), "tasks": list(tasks), "loss_weights": weights}, "epochs": []}
@@ -186,17 +304,7 @@ def train(cfg: YOLOMultiTaskConfig) -> None:
     latest = latest_epoch_checkpoint(save_dir) if cfg.resume else None
     if latest is not None:
         start_epoch, path = latest
-        checkpoint = torch.load(path, map_location=device)
-        if tuple(checkpoint["tasks"]) != tasks or checkpoint["variant"] != cfg.variant:
-            raise ValueError(f"{path} was trained with tasks={checkpoint['tasks']}, variant={checkpoint['variant']}")
-        model.load_state_dict(checkpoint["model_state_dict"])
-        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-        if ema is not None and "ema_state_dict" in checkpoint:
-            ema.load_state_dict(checkpoint["ema_state_dict"])
-            ema.updates = checkpoint["ema_updates"]
-        if scaler is not None and "scaler_state_dict" in checkpoint:
-            scaler.load_state_dict(checkpoint["scaler_state_dict"])
-        report["epochs"] = checkpoint["report_epochs"]
+        report["epochs"] = _resume(path, cfg, tasks, device, model, optimizer, ema, scaler)
         logger.info(f"Resuming after epoch {start_epoch} from {path}")
         loader_generator.manual_seed(cfg.seed + EPOCH_SEED_STEP * start_epoch)
         torch.manual_seed(cfg.seed + EPOCH_SEED_STEP * start_epoch)
@@ -210,44 +318,24 @@ def train(cfg: YOLOMultiTaskConfig) -> None:
     for epoch in range(start_epoch, cfg.epochs):
         model.train()
         sampler.set_epoch(epoch)
-        sums: dict[str, torch.Tensor] = {}
         epoch_start = time.perf_counter()
-        for step, (images, targets, _) in enumerate(train_loader):
-            if step >= steps:
-                break
-            lr = 0.5 * cfg.learning_rate * (1.0 + math.cos(math.pi * epoch / cfg.epochs))
-            global_step = epoch * steps + step
-            if global_step < warmup_steps:
-                lr *= (global_step + 1) / warmup_steps
-            for group in optimizer.param_groups:
-                group["lr"] = lr
-            images = preprocess(images)
-            targets = {k: v.to(device, non_blocking=True) for k, v in targets.items()}
-            optimizer.zero_grad(set_to_none=True)
-            with amp_context:
-                outputs = model(images)
-            losses = multitask_loss(_as_float(outputs), targets, model.num_classes, tasks, person_class)
-            loss = total_loss(losses, weights)
-            if scaler is not None:
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-            else:
-                loss.backward()
-            if cfg.grad_clip > 0:
-                # separately, so that the size of an extra head's gradient does not rescale the detector's
-                for group in model.task_parameters():
-                    torch.nn.utils.clip_grad_norm_(group, cfg.grad_clip)
-            if scaler is not None:
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                optimizer.step()
-            if ema is not None:
-                ema.update(model)
-            for name, value in losses.items():
-                sums[name] = sums.get(name, 0) + value.detach()
-
-        train_losses = {name: float(value) / steps for name, value in sums.items()}
+        train_losses = _train_epoch(
+            model,
+            train_loader,
+            optimizer,
+            scaler,
+            ema,
+            preprocess,
+            amp_context,
+            device,
+            cfg,
+            epoch,
+            steps=steps,
+            warmup_steps=warmup_steps,
+            tasks=tasks,
+            weights=weights,
+            person_class=person_class,
+        )
         train_seconds = time.perf_counter() - epoch_start
         number = epoch + 1
         run_ap = number % max(cfg.eval_ap_interval, 1) == 0 or number == cfg.epochs
@@ -255,39 +343,14 @@ def train(cfg: YOLOMultiTaskConfig) -> None:
             metrics = evaluate(
                 model, val_loader, val_set, preprocess, amp_context, weights, device, run_ap, cfg.nms_on_cpu
             )
-        ap_text = " | ".join(
-            f"{key} AP={metrics[key]['ap']:.4f} AP50={metrics[key]['ap50']:.4f}"
-            for key in ("bbox", "segm", "keypoints")
-            if key in metrics
-        )
-        terms = ", ".join(f"{name}={value:.3f}" for name, value in train_losses.items())
-        logger.info(
-            f"Epoch {number}/{cfg.epochs} | train ({terms}) | val_loss={metrics['loss']:.3f} | "
-            f"{train_seconds:.0f}s {ap_text}"
-        )
+        _log_epoch(number, cfg.epochs, train_losses, train_seconds, metrics)
         report["epochs"].append(
             {"epoch": number, "train_losses": train_losses, "train_seconds": train_seconds, "validation": metrics}
         )
-        _write_training_report(report_path, report)
+        write_training_report(report_path, report)
 
         if number % max(cfg.save_interval, 1) == 0 or number == cfg.epochs:
-            checkpoint = {
-                "epoch": number,
-                "tasks": list(tasks),
-                "variant": cfg.variant,
-                "num_classes": model.num_classes,
-                "model_state_dict": model.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "report_epochs": report["epochs"],
-            }
-            if ema is not None:
-                checkpoint.update({"ema_state_dict": ema.state_dict(), "ema_updates": ema.updates})
-            if scaler is not None:
-                checkpoint["scaler_state_dict"] = scaler.state_dict()
-            path = epoch_checkpoint_path(save_dir, number)
-            tmp_path = path.with_name(path.name + ".tmp")
-            torch.save(checkpoint, tmp_path)
-            tmp_path.replace(path)
+            _save_checkpoint(save_dir, number, cfg, tasks, model, optimizer, ema, scaler, report["epochs"])
 
 
 def parse_args() -> YOLOMultiTaskConfig:

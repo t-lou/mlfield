@@ -13,7 +13,7 @@ Two implementations of the sampling, chosen explicitly (``impl``), never switche
   and runs prebuilt native code from the hub. Any problem raises an error that names the alternative.
 * ``"torch"``: pure PyTorch (``F.grid_sample``). Runs on any device (CPU, ONNX export), but is much slower.
 
-Shared building blocks (used by ``components.vit.deformable_transformer`` and so by DETR):
+Shared building blocks (used by ``components.detection.deformable_transformer`` and so by DETR):
 
 * ``ms_deform_attn_core``  - the sampling + weighted sum (dispatches on ``impl``).
 * ``MSDeformAttn``         - the attention module (offset/weight/value/output projections).

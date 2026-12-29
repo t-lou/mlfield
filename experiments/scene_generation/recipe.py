@@ -42,46 +42,84 @@ def _cut(mesh: Mesh, cuts) -> Mesh:
     return csg.difference(mesh, cutters)
 
 
+def _box(part, rng) -> Mesh:
+    return _cut(shapes.box(part.size, part.bevel), part.cuts)
+
+
+def _cylinder(part, rng) -> Mesh:
+    mesh = shapes.cylinder(part.radius, part.height, part.top_radius, part.segments)
+    return _cut(mesh.transformed(axis_rotation(part.axis)), part.cuts)
+
+
+def _ellipsoid(part, rng) -> Mesh:
+    return _cut(shapes.ellipsoid(part.size), part.cuts)
+
+
+def _torus(part, rng) -> Mesh:
+    return shapes.torus(part.radius, part.tube_radius).transformed(axis_rotation(part.axis))
+
+
+def _prism(part, rng) -> Mesh:
+    mesh = shapes.prism(part.points, part.depth)
+    r = _PRISM_AXES[part.axis]
+    v = mesh.vertices @ r.T
+    faces = mesh.faces[:, ::-1] if np.linalg.det(r) < 0 else mesh.faces
+    return _cut(Mesh(v, faces), part.cuts)
+
+
+def _revolve(part, rng) -> Mesh:
+    return shapes.revolve(part.profile, part.segments)
+
+
+def _tube(part, rng) -> Mesh:
+    return shapes.tube(part.path, part.radius, part.end_radius, smooth=part.smooth)
+
+
+def _panel(part, rng) -> Mesh:
+    holes = [(o.x, o.z, o.width, o.height) for o in part.openings]
+    mesh = shapes.panel(part.width, part.height, part.thickness, holes)
+    return mesh if part.facing == "y" else mesh.transformed(rotation_matrix((0, 0, 90)))
+
+
+def _foliage(part, rng) -> Mesh:
+    return shapes.foliage(part.size, part.count, part.leaf_size, part.leaf_shape, rng)
+
+
+# shapes that are one mesh of the part's material
+_SINGLE_MESH = (
+    (S.Box, _box),
+    (S.Cylinder, _cylinder),
+    (S.Ellipsoid, _ellipsoid),
+    (S.Torus, _torus),
+    (S.Prism, _prism),
+    (S.Revolve, _revolve),
+    (S.Tube, _tube),
+    (S.Panel, _panel),
+    (S.Foliage, _foliage),
+)
+
+
+def _branching(part, rng: np.random.Generator) -> list[tuple[str, Mesh]]:
+    wood, tips = shapes.branching(
+        part.height, part.radius, rng, part.levels, part.branches, part.angle, part.length_ratio, part.start,
+        part.upward,
+    )  # fmt: skip
+    out = [(part.material, wood)]
+    if part.leaf_material and part.leaves_per_tip and len(tips):
+        count = min(len(tips) * part.leaves_per_tip, 4000)
+        spread = part.leaf_size * 1.6
+        centres = tips[rng.integers(0, len(tips), count)] + rng.normal(0, spread / 2, (count, 3))
+        out.append((part.leaf_material, shapes.leaves(centres, part.leaf_size, part.leaf_shape, rng)))
+    return out
+
+
 def _solid(part, rng: np.random.Generator) -> list[tuple[str, Mesh]]:
     """Meshes of one copy in the part's local frame as (material, mesh)."""
-    m = part.material
-    if isinstance(part, S.Box):
-        return [(m, _cut(shapes.box(part.size, part.bevel), part.cuts))]
-    if isinstance(part, S.Cylinder):
-        mesh = shapes.cylinder(part.radius, part.height, part.top_radius, part.segments)
-        return [(m, _cut(mesh.transformed(axis_rotation(part.axis)), part.cuts))]
-    if isinstance(part, S.Ellipsoid):
-        return [(m, _cut(shapes.ellipsoid(part.size), part.cuts))]
-    if isinstance(part, S.Torus):
-        return [(m, shapes.torus(part.radius, part.tube_radius).transformed(axis_rotation(part.axis)))]
-    if isinstance(part, S.Prism):
-        mesh = shapes.prism(part.points, part.depth)
-        r = _PRISM_AXES[part.axis]
-        v = mesh.vertices @ r.T
-        faces = mesh.faces[:, ::-1] if np.linalg.det(r) < 0 else mesh.faces
-        return [(m, _cut(Mesh(v, faces), part.cuts))]
-    if isinstance(part, S.Revolve):
-        return [(m, shapes.revolve(part.profile, part.segments))]
-    if isinstance(part, S.Tube):
-        return [(m, shapes.tube(part.path, part.radius, part.end_radius, smooth=part.smooth))]
-    if isinstance(part, S.Panel):
-        holes = [(o.x, o.z, o.width, o.height) for o in part.openings]
-        mesh = shapes.panel(part.width, part.height, part.thickness, holes)
-        return [(m, mesh if part.facing == "y" else mesh.transformed(rotation_matrix((0, 0, 90))))]
     if isinstance(part, S.Branching):
-        wood, tips = shapes.branching(
-            part.height, part.radius, rng, part.levels, part.branches, part.angle, part.length_ratio, part.start,
-            part.upward,
-        )  # fmt: skip
-        out = [(m, wood)]
-        if part.leaf_material and part.leaves_per_tip and len(tips):
-            count = min(len(tips) * part.leaves_per_tip, 4000)
-            spread = part.leaf_size * 1.6
-            centres = tips[rng.integers(0, len(tips), count)] + rng.normal(0, spread / 2, (count, 3))
-            out.append((part.leaf_material, shapes.leaves(centres, part.leaf_size, part.leaf_shape, rng)))
-        return out
-    if isinstance(part, S.Foliage):
-        return [(m, shapes.foliage(part.size, part.count, part.leaf_size, part.leaf_shape, rng))]
+        return _branching(part, rng)
+    for kind, build in _SINGLE_MESH:
+        if isinstance(part, kind):
+            return [(part.material, build(part, rng))]
     raise ValueError(f"unsupported shape {part.shape}")
 
 
@@ -117,9 +155,16 @@ def _deform(mesh: Mesh, taper: float, twist: float, bend: float, roughen: float,
 
 def _placements(repeat: S.Repeat | None, rng: np.random.Generator):
     """(rotation, offset, scale) per copy, plus mirrored copies as (scale vector)."""
-    identity = [(np.eye(3), np.zeros(3), np.ones(3))]
     if repeat is None:
-        return identity
+        return [(np.eye(3), np.zeros(3), np.ones(3))]
+    if repeat.kind == "mirror":
+        xs = (1, -1) if "x" in repeat.axes else (1,)
+        ys = (1, -1) if "y" in repeat.axes else (1,)
+        return [(None, np.zeros(3), np.array((sx, sy, 1.0))) for sx in xs for sy in ys]
+    return _vary(_regular_copies(repeat), repeat, rng)
+
+
+def _regular_copies(repeat: S.Repeat) -> list[tuple]:
     out = []
     if repeat.kind == "linear":
         step = np.asarray(repeat.step, float)
@@ -135,12 +180,13 @@ def _placements(repeat: S.Repeat | None, rng: np.random.Generator):
         for i in range(repeat.count):
             r = rotation_matrix((0, 0, 360 * i / repeat.count))
             out.append((r, r @ np.array((repeat.radius, 0, 0)), np.ones(3)))
-    elif repeat.kind == "mirror":
-        xs = (1, -1) if "x" in repeat.axes else (1,)
-        ys = (1, -1) if "y" in repeat.axes else (1,)
-        return [(None, np.zeros(3), np.array((sx, sy, 1.0))) for sx in xs for sy in ys]
+    return out
+
+
+def _vary(copies: list, repeat: S.Repeat, rng: np.random.Generator) -> list[tuple]:
+    """Random omissions, offsets, turns and sizes."""
     varied = []
-    for rotation, offset, scale in out:
+    for rotation, offset, scale in copies:
         if repeat.missing and rng.random() < repeat.missing and varied:
             continue
         if repeat.jitter:
@@ -165,6 +211,31 @@ def _contact(reference: tuple[np.ndarray, np.ndarray], own: tuple[np.ndarray, np
     return shift
 
 
+def _place_copies(meshes, copies, base, position) -> dict[str, list[Mesh]]:
+    """Every copy of every mesh in the component's frame, grouped by material."""
+    by_material: dict[str, list[Mesh]] = {}
+    for rotation, offset, scale in copies:
+        for mat, mesh in meshes:
+            if rotation is None:  # mirror: reflect the positioned part
+                placed = mesh.transformed(base, position).transformed(scale=scale)
+            else:
+                placed = mesh.transformed(rotation @ base, np.asarray(position) + offset, scale)
+            by_material.setdefault(mat, []).append(placed)
+    return by_material
+
+
+def _attach(part, groups: dict, whole: Mesh, boxes: dict) -> tuple[dict, Mesh]:
+    """Move the part into contact with an earlier one."""
+    if part.attach.to not in boxes:
+        raise ValueError(f"part '{part.name}': attach.to '{part.attach.to}' must name an earlier part")
+    # the contact position replaces ``position``, which stays on top of it as an offset
+    anchored = whole.bounds()
+    own = (anchored[0] - part.position, anchored[1] - part.position)
+    shift = _contact(boxes[part.attach.to], own, part.attach.side)
+    groups = {mat: m.transformed(translation=shift) for mat, m in groups.items()}
+    return groups, whole.transformed(translation=shift)
+
+
 def build_recipe(recipe: S.Recipe, seed: int = 0, max_faces: int = 60_000) -> list[BuiltPart]:
     """Parts of one component in its local frame (origin at the centre of the base)."""
     built: list[BuiltPart] = []
@@ -183,27 +254,13 @@ def build_recipe(recipe: S.Recipe, seed: int = 0, max_faces: int = 60_000) -> li
         total += faces
         if faces > MAX_REPEAT_FACES or total > max_faces:
             raise ValueError(f"part '{part.name}': {total} triangles exceed the budget of {max_faces}")
-        by_material: dict[str, list[Mesh]] = {}
-        for rotation, offset, scale in copies:
-            for mat, mesh in meshes:
-                if rotation is None:  # mirror: reflect the positioned part
-                    placed = mesh.transformed(base, part.position).transformed(scale=scale)
-                else:
-                    placed = mesh.transformed(rotation @ base, np.asarray(part.position) + offset, scale)
-                by_material.setdefault(mat, []).append(placed)
+        by_material = _place_copies(meshes, copies, base, part.position)
         groups = {mat: merge(ms) for mat, ms in by_material.items()}
         whole = merge(list(groups.values()))
         if whole.empty:
             raise ValueError(f"part '{part.name}' produced no geometry")
         if part.attach is not None:
-            if part.attach.to not in boxes:
-                raise ValueError(f"part '{part.name}': attach.to '{part.attach.to}' must name an earlier part")
-            # the contact position replaces ``position``, which stays on top of it as an offset
-            anchored = whole.bounds()
-            own = (anchored[0] - part.position, anchored[1] - part.position)
-            shift = _contact(boxes[part.attach.to], own, part.attach.side)
-            groups = {mat: m.transformed(translation=shift) for mat, m in groups.items()}
-            whole = whole.transformed(translation=shift)
+            groups, whole = _attach(part, groups, whole, boxes)
         boxes[part.name] = whole.bounds()
         for mat, mesh in groups.items():
             name = part.name if mat == part.material else f"{part.name}_{mat}"

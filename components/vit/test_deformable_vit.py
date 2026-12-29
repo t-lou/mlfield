@@ -5,11 +5,11 @@ import argparse
 import pytest
 import torch
 
+from components.distillation.teacher_models import MAETeacher
+from components.self_supervised.mae import MAE
+from components.self_supervised.mae_defs import mae_config
 from components.vit.deformable_attention import MSDeformAttn
 from components.vit.deformable_vit_encoder import DeformableVitEncoder, make_vit_encoder
-from components.vit.mae import MAE
-from components.vit.mae_defs import mae_config
-from components.vit.teacher_models import MAETeacher
 from components.vit.vit_config import (
     ViTConfig,
     ViTVariant,
@@ -228,7 +228,7 @@ def test_teacher_loads_a_deformable_mae_checkpoint(tmp_path):
 
 # ------------------------------------------------------------------ DINO
 def _dino_config(**overrides):
-    from components.vit.dino_defs import dino_config
+    from components.self_supervised.dino_defs import dino_config
 
     options = dict(
         depth=2,
@@ -245,8 +245,8 @@ def _dino_config(**overrides):
 
 
 def test_dino_deformable_multicrop_step_and_checkpoint(tmp_path):
-    from components.vit.dino_model import DINOModel
-    from components.vit.dino_session import DINOSession
+    from components.self_supervised.dino_model import DINOModel
+    from components.self_supervised.dino_session import DINOSession
 
     torch.manual_seed(0)
     config = _dino_config()
@@ -266,8 +266,8 @@ def test_dino_deformable_multicrop_step_and_checkpoint(tmp_path):
 
 
 def test_dino_default_stays_standard():
-    from components.vit.dino_defs import dino_config
-    from components.vit.dino_model import DINOModel
+    from components.self_supervised.dino_defs import dino_config
+    from components.self_supervised.dino_model import DINOModel
 
     config = dino_config("T", 16, depth=2)
     assert (config.encoder_attention, config.deformable_impl) == ("standard", "kernels")
@@ -276,7 +276,7 @@ def test_dino_default_stays_standard():
 
 # ------------------------------------------------------------------ I-JEPA
 def _jepa_config(**overrides):
-    from components.vit.i_jepa_defs import ijepa_config
+    from components.self_supervised.i_jepa_defs import ijepa_config
 
     options = dict(image_size=64, depth=2, encoder_attention="deformable", deformable_impl="torch")
     options.update(overrides)
@@ -286,7 +286,7 @@ def _jepa_config(**overrides):
 def test_ijepa_deformable_trains_and_context_does_not_see_target_pixels():
     from experiments.image_jepa.i_jepa import _compute_i_jepa_loss
 
-    from components.vit.i_jepa import I_JEPA
+    from components.self_supervised.i_jepa import I_JEPA
 
     torch.manual_seed(0)
     model = I_JEPA(_jepa_config()).train()
@@ -312,7 +312,7 @@ def test_ijepa_deformable_trains_and_context_does_not_see_target_pixels():
 
 
 def test_ijepa_default_stays_standard():
-    from components.vit.i_jepa import I_JEPA
+    from components.self_supervised.i_jepa import I_JEPA
 
     model = I_JEPA(_jepa_config(encoder_attention="standard"))
     assert type(model.context_encoder) is VitEncoder

@@ -151,50 +151,71 @@ def _show(result: dict) -> None:
     print(f"  task id: {result['task_id']}\n  report:  {result['report']}")
 
 
+def _list_tools(args, config) -> int:
+    registry = default_registry()
+    for name, tool in registry.tools.items():
+        modes = ",".join(m for m, names in MODE_TOOLS.items() if name in names) or "task tools"
+        print(f"{tool.signature()}  [{tool.permission}; {modes}]")
+    return 0
+
+
+def _print_hardware(args, config) -> int:
+    from components.llm.catalog import hardware_report
+    from components.llm.hardware import detect_hardware
+
+    print(hardware_report(detect_hardware(), args.n_ctx))
+    return 0
+
+
+def _print_status(args, config) -> int:
+    run_dir, state = reporting.load(config.state_dir, args.task_id)
+    print(f"{state['run_id']}: {state['status'] or 'running or interrupted'} {state['reason']}".rstrip())
+    for task in state["tasks"]:
+        print(f"  {task['id']} {task['status']:9} {task['goal'].splitlines()[0][:80]}")
+    print(f"  counters: {json.dumps(state['counters'])}")
+    return 0
+
+
+def _cancel(args, config) -> int:
+    run_dir, state = reporting.load(config.state_dir, args.task_id)
+    if state["status"]:
+        for task in state["tasks"]:
+            if task["status"] != "COMPLETED":
+                task["status"] = "CANCELLED"
+        state["status"], state["reason"] = "CANCELLED", "cancelled by the user"
+        (run_dir / "state.json").write_text(json.dumps(state, indent=1))
+    else:
+        (run_dir / "cancel").write_text("")
+    print(f"cancelled {args.task_id}")
+    return 0
+
+
+def _apply(args, config) -> int:
+    for name in reporting.apply_changes(config, args.task_id):
+        print(f"applied: {name}")
+    return 0
+
+
+def _rollback(args, config) -> int:
+    for name in reporting.rollback_run(config, args.task_id):
+        print(f"restored: {name}")
+    return 0
+
+
+# commands that need no configuration, and commands on a configured state directory
+_PLAIN_COMMANDS = {"tools": _list_tools, "hardware": _print_hardware}
+_RUN_COMMANDS = {"status": _print_status, "cancel": _cancel, "apply": _apply, "rollback": _rollback}
+
+
 def main(argv: list[str] | None = None, model_factory=None) -> int:
     args = _parser().parse_args(argv)
     try:
-        if args.command == "tools":
-            registry = default_registry()
-            for name, tool in registry.tools.items():
-                modes = ",".join(m for m, names in MODE_TOOLS.items() if name in names) or "task tools"
-                print(f"{tool.signature()}  [{tool.permission}; {modes}]")
-            return 0
-        if args.command == "hardware":
-            from components.llm.catalog import hardware_report
-            from components.llm.hardware import detect_hardware
-
-            print(hardware_report(detect_hardware(), args.n_ctx))
-            return 0
+        if args.command in _PLAIN_COMMANDS:
+            return _PLAIN_COMMANDS[args.command](args, None)
 
         config = load_config(args)
-        if args.command == "status":
-            run_dir, state = reporting.load(config.state_dir, args.task_id)
-            print(f"{state['run_id']}: {state['status'] or 'running or interrupted'} {state['reason']}".rstrip())
-            for task in state["tasks"]:
-                print(f"  {task['id']} {task['status']:9} {task['goal'].splitlines()[0][:80]}")
-            print(f"  counters: {json.dumps(state['counters'])}")
-            return 0
-        if args.command == "cancel":
-            run_dir, state = reporting.load(config.state_dir, args.task_id)
-            if state["status"]:
-                for task in state["tasks"]:
-                    if task["status"] != "COMPLETED":
-                        task["status"] = "CANCELLED"
-                state["status"], state["reason"] = "CANCELLED", "cancelled by the user"
-                (run_dir / "state.json").write_text(json.dumps(state, indent=1))
-            else:
-                (run_dir / "cancel").write_text("")
-            print(f"cancelled {args.task_id}")
-            return 0
-        if args.command == "apply":
-            for name in reporting.apply_changes(config, args.task_id):
-                print(f"applied: {name}")
-            return 0
-        if args.command == "rollback":
-            for name in reporting.rollback_run(config, args.task_id):
-                print(f"restored: {name}")
-            return 0
+        if args.command in _RUN_COMMANDS:
+            return _RUN_COMMANDS[args.command](args, config)
 
         if model_factory is None:
             from experiments.coder_v2.model import LlamaModel

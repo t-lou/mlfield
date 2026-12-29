@@ -74,6 +74,104 @@ class ArtifactStore:
         path.unlink()
 
 
+def _requirement_check(plan: dict, check_plan):
+    """A check for a revised plan: what the user named and the hard relations of ``plan`` have to survive."""
+    hard = {o["id"] for o in plan["objects"] if o["explicit"]}
+    original_ids = {o["id"] for o in plan["objects"]}
+    hard_relations = {(r["subject"], r["relation"], r["target"]) for r in plan["relations"] if r.get("hard", True)}
+
+    def keeps_requirements(new: S.ScenePlan):
+        check_plan(new)
+        if lost := hard - {o.id for o in new.objects}:
+            raise ValueError(f"objects named by the user were removed: {', '.join(sorted(lost))}")
+        if added := {o.id for o in new.objects} - original_ids:
+            raise ValueError(
+                f"reviewer added unsupported objects: {', '.join(sorted(added))}; revise only the existing objects"
+            )
+        revised_hard_relations = {(r.subject, r.relation, r.target) for r in new.relations if r.hard}
+        if changed := hard_relations - revised_hard_relations:
+            descriptions = [f"{subject} {relation} {target}" for subject, relation, target in changed]
+            raise ValueError(
+                f"reviewer changed existing hard placement relations: {', '.join(descriptions)}; "
+                "preserve them in the revised plan"
+            )
+
+    return keeps_requirements
+
+
+def _check_buildable(parts: list, size, organic: bool, max_faces: int) -> None:
+    """Raise with a message for the model if the parts do not make up the planned object."""
+    triangles = sum(len(p.mesh.faces) for p in parts)
+    if triangles > max_faces:
+        raise ValueError(f"{triangles} triangles are too many: use fewer copies")
+    whole = merge([p.mesh for p in parts])
+    actual = whole.size()
+    if np.any(actual < 1e-3):
+        raise ValueError("the generated geometry is empty or degenerate")
+    factors = np.asarray(size, float) / actual
+    if not organic and (np.any(factors < 0.5) or np.any(factors > 2) or factors.max() / factors.min() > 2):
+        corrections = _dimension_corrections(parts, whole, size, actual, factors)
+        raise ValueError(
+            f"generated dimensions {np.round(actual, 2).tolist()} m differ too much from planned "
+            f"{list(size)} m; {'; '.join(corrections) or 'match the planned proportions'}; "
+            "change the relevant parts or their arrangement, not the final object scale"
+        )
+
+
+def _dimension_corrections(parts: list, whole, size, actual, factors) -> list[str]:
+    axes = ("width (x)", "depth (y)", "height (z)")
+    corrections = []
+    low, high = whole.bounds()
+    centre = (low + high) / 2
+    half_wanted = np.asarray(size, float) / 2
+    for index, (axis, built_extent, wanted_extent, factor) in enumerate(zip(axes, actual, size, factors)):
+        if factor > 2:
+            corrections.append(
+                f"add or extend parts along {axis} from {built_extent:.2f} m toward {wanted_extent:.2f} m"
+            )
+        elif factor < 0.5:
+            outside = _parts_outside(parts, index, centre, half_wanted)
+            detail = f" (parts outside the envelope: {', '.join(outside[:6])})" if outside else ""
+            corrections.append(f"reduce {axis} from {built_extent:.2f} m toward {wanted_extent:.2f} m{detail}")
+    return corrections
+
+
+def _parts_outside(parts: list, index: int, centre, half_wanted) -> list[str]:
+    outside = []
+    for part in parts:
+        part_low, part_high = part.mesh.bounds()
+        if (
+            part_low[index] - centre[index] < -half_wanted[index] - 1e-3
+            or part_high[index] - centre[index] > half_wanted[index] + 1e-3
+        ):
+            outside.append(part.name)
+    return outside
+
+
+def _material_uses(plan, object_parts: dict) -> dict[str, set]:
+    """material name -> what it is used by."""
+    use: dict[str, set] = {}
+    for object_id, variants in object_parts.items():
+        for part in variants[0]:
+            use.setdefault(part.material, set()).add(object_id)
+    if plan.environment.setting != "studio":
+        use.setdefault(plan.environment.ground, set()).add("ground of the scene")
+    if plan.environment.wall_sides:
+        use.setdefault(plan.environment.walls, set()).add("walls of the room")
+    for o in plan.objects:
+        if o.kind == "ground_strip":
+            use.setdefault(o.id, set()).add(o.id)
+    return use
+
+
+def _make_see_through(found: dict, object_parts: dict) -> None:
+    """What one can look through, whatever the model said."""
+    for variants in object_parts.values():
+        for part in variants[0]:
+            if part.see_through:
+                found[part.material] = replace(found[part.material], opacity=min(found[part.material].opacity, 0.35))
+
+
 class Pipeline:
     def __init__(self, config: SceneConfig, out: Path, backend, vision_backend=None):
         self.cfg = config
@@ -105,51 +203,32 @@ class Pipeline:
         for round_no in range(1, self.cfg.rounds.plan_reviews + 1):
 
             def review(plan=current):
-                try:
-                    verdict = self.agents.ask("reviewer", prompts.reviewer(description, plan), S.Review)
-                    result = {"review": verdict.model_dump(), "plan": plan}
-                    if verdict.findings and not verdict.approved:
-                        findings = [f.model_dump() for f in verdict.findings]
-                        hard = {o["id"] for o in plan["objects"] if o["explicit"]}
-                        original_ids = {o["id"] for o in plan["objects"]}
-                        hard_relations = {
-                            (r["subject"], r["relation"], r["target"]) for r in plan["relations"] if r.get("hard", True)
-                        }
-
-                        def keeps_requirements(new: S.ScenePlan):
-                            self._check_plan(new)
-                            if lost := hard - {o.id for o in new.objects}:
-                                raise ValueError(f"objects named by the user were removed: {', '.join(sorted(lost))}")
-                            if added := {o.id for o in new.objects} - original_ids:
-                                raise ValueError(
-                                    f"reviewer added unsupported objects: {', '.join(sorted(added))}; "
-                                    "revise only the existing objects"
-                                )
-                            revised_hard_relations = {
-                                (r.subject, r.relation, r.target) for r in new.relations if r.hard
-                            }
-                            if changed := hard_relations - revised_hard_relations:
-                                descriptions = [
-                                    f"{subject} {relation} {target}" for subject, relation, target in changed
-                                ]
-                                raise ValueError(
-                                    f"reviewer changed existing hard placement relations: {', '.join(descriptions)}; "
-                                    "preserve them in the revised plan"
-                                )
-
-                        revised = self.agents.ask(
-                            "revise",
-                            prompts.revise(description, plan, findings, limit),
-                            S.ScenePlan,
-                            check=keeps_requirements,
-                        )
-                        result["plan"] = revised.model_dump()
-                    return result
-                except AgentError as e:
-                    self.note(f"plan review skipped: {e}")
-                    return {"review": None, "plan": plan}
+                return self._review_plan(description, plan, limit)
 
             current = self.store.cached(f"02_review_{round_no}", [PLAN_FORMAT, description, current], review)["plan"]
+        return self._finish_plan(description, current)
+
+    def _review_plan(self, description: str, plan: dict, limit: int) -> dict:
+        """One reviewer round: the findings and the plan, revised if the reviewer did not approve."""
+        try:
+            verdict = self.agents.ask("reviewer", prompts.reviewer(description, plan), S.Review)
+            result = {"review": verdict.model_dump(), "plan": plan}
+            if verdict.findings and not verdict.approved:
+                findings = [f.model_dump() for f in verdict.findings]
+                revised = self.agents.ask(
+                    "revise",
+                    prompts.revise(description, plan, findings, limit),
+                    S.ScenePlan,
+                    check=_requirement_check(plan, self._check_plan),
+                )
+                result["plan"] = revised.model_dump()
+            return result
+        except AgentError as e:
+            self.note(f"plan review skipped: {e}")
+            return {"review": None, "plan": plan}
+
+    def _finish_plan(self, description: str, current: dict) -> S.ScenePlan:
+        """What the code decides about the reviewed plan: setting, walls and repairs."""
         plan = S.ScenePlan.model_validate(current)
         has_strips = any(o.kind == "ground_strip" for o in plan.objects)
         env = plan.environment
@@ -211,46 +290,7 @@ class Pipeline:
         def make():
             def buildable(answer):
                 parts, _ = build(answer, self.cfg.seed)
-                triangles = sum(len(p.mesh.faces) for p in parts)
-                if triangles > self.cfg.limits.max_faces_object:
-                    raise ValueError(f"{triangles} triangles are too many: use fewer copies")
-                whole = merge([p.mesh for p in parts])
-                actual = whole.size()
-                if np.any(actual < 1e-3):
-                    raise ValueError("the generated geometry is empty or degenerate")
-                factors = np.asarray(obj.size, float) / actual
-                if not organic and (np.any(factors < 0.5) or np.any(factors > 2) or factors.max() / factors.min() > 2):
-                    axes = ("width (x)", "depth (y)", "height (z)")
-                    corrections = []
-                    low, high = whole.bounds()
-                    centre = (low + high) / 2
-                    half_wanted = np.asarray(obj.size, float) / 2
-                    for index, (axis, built_extent, wanted_extent, factor) in enumerate(
-                        zip(axes, actual, obj.size, factors)
-                    ):
-                        if factor > 2:
-                            corrections.append(
-                                f"add or extend parts along {axis} from {built_extent:.2f} m toward "
-                                f"{wanted_extent:.2f} m"
-                            )
-                        elif factor < 0.5:
-                            outside = []
-                            for part in parts:
-                                part_low, part_high = part.mesh.bounds()
-                                if (
-                                    part_low[index] - centre[index] < -half_wanted[index] - 1e-3
-                                    or part_high[index] - centre[index] > half_wanted[index] + 1e-3
-                                ):
-                                    outside.append(part.name)
-                            detail = f" (parts outside the envelope: {', '.join(outside[:6])})" if outside else ""
-                            corrections.append(
-                                f"reduce {axis} from {built_extent:.2f} m toward {wanted_extent:.2f} m{detail}"
-                            )
-                    raise ValueError(
-                        f"generated dimensions {np.round(actual, 2).tolist()} m differ too much from planned "
-                        f"{list(obj.size)} m; {'; '.join(corrections) or 'match the planned proportions'}; "
-                        "change the relevant parts or their arrangement, not the final object scale"
-                    )
+                _check_buildable(parts, obj.size, organic, self.cfg.limits.max_faces_object)
 
             text = prompt(obj.model_dump(), art.style, self.cfg.quality, findings)
             return self.agents.ask(agent, text, schema, target=obj.id, check=buildable).model_dump()
@@ -277,46 +317,34 @@ class Pipeline:
 
     # ------------------------------------------------------------------ materials
     def materials(self, plan, art, object_parts: dict) -> dict[str, Material]:
-        use: dict[str, set] = {}
-        for object_id, variants in object_parts.items():
-            for part in variants[0]:
-                use.setdefault(part.material, set()).add(object_id)
-        if plan.environment.setting != "studio":
-            use.setdefault(plan.environment.ground, set()).add("ground of the scene")
-        if plan.environment.wall_sides:
-            use.setdefault(plan.environment.walls, set()).add("walls of the room")
+        use = _material_uses(plan, object_parts)
         described = {o.id: f"{o.name}: {o.description}" for o in plan.objects}
-        for o in plan.objects:
-            if o.kind == "ground_strip":
-                use.setdefault(o.id, set()).add(o.id)
         names = sorted(use)
         context = [{"material": n, "used_by": sorted(described.get(u, u) for u in use[n])} for n in names]
 
         def make():
-            found: dict[str, dict] = {}
-            for start in range(0, len(names), 12):  # small batches fit the answer budget
-                batch = names[start : start + 12]
-
-                def complete(m: S.Materials, batch=batch):
-                    if missing := set(batch) - {x.name for x in m.materials}:
-                        raise ValueError(f"materials missing: {', '.join(sorted(missing))}")
-
-                prompt = prompts.materials(batch, context[start : start + 12], art.style, art.palette)
-                try:
-                    answer = self.agents.ask("materials", prompt, S.Materials, check=complete)
-                    found.update({m.name: m.model_dump() for m in answer.materials if m.name in batch})
-                except AgentError as e:
-                    self.note(f"materials {', '.join(batch)} are left grey: {e}")
-            return found
+            return self._ask_materials(names, context, art)
 
         data = self.store.cached("05_materials", [context, art.model_dump()], make)
         found = {n: Material(**data[n]) if n in data else Material(n) for n in names}
-        for variants in object_parts.values():  # what one can look through, whatever the model said
-            for part in variants[0]:
-                if part.see_through:
-                    found[part.material] = replace(
-                        found[part.material], opacity=min(found[part.material].opacity, 0.35)
-                    )
+        _make_see_through(found, object_parts)
+        return found
+
+    def _ask_materials(self, names: list[str], context: list[dict], art) -> dict[str, dict]:
+        found: dict[str, dict] = {}
+        for start in range(0, len(names), 12):  # small batches fit the answer budget
+            batch = names[start : start + 12]
+
+            def complete(m: S.Materials, batch=batch):
+                if missing := set(batch) - {x.name for x in m.materials}:
+                    raise ValueError(f"materials missing: {', '.join(sorted(missing))}")
+
+            prompt = prompts.materials(batch, context[start : start + 12], art.style, art.palette)
+            try:
+                answer = self.agents.ask("materials", prompt, S.Materials, check=complete)
+                found.update({m.name: m.model_dump() for m in answer.materials if m.name in batch})
+            except AgentError as e:
+                self.note(f"materials {', '.join(batch)} are left grey: {e}")
         return found
 
     # ------------------------------------------------------------------ assembly
@@ -348,15 +376,43 @@ class Pipeline:
 
     # ------------------------------------------------------------------ run
     def run(self, description: str) -> dict:
+        self._require_blender()
+        self.out.mkdir(parents=True, exist_ok=True)
+        (self.out / "description.txt").write_text(description + "\n", encoding="utf-8")
+        plan = self.plan(description)
+        art = self.art(description, plan)
+        object_parts, missing, stopped = self._build_objects(plan, art)
+        try:
+            materials = self.materials(plan, art, object_parts)
+        except BudgetExceeded as e:
+            stopped = str(e)
+            self.note(f"materials are left grey: {e}")
+            materials = {}
+        scene_view = self._render_scene(plan, art, object_parts, materials)
+        visual = None
+        if self.agents.vision_backend is not None and self.cfg.rounds.visual and not stopped:
+            visual, scene_view = self._visual_review(description, plan, art, object_parts, materials, scene_view)
+        layout, nodes, camera, light, visibility = scene_view
+        if self.cfg.render.object_previews:
+            self._object_previews(object_parts, materials, light)
+        statistics = W.write_outputs(
+            self.out, nodes, materials, camera, light, self.cfg.seed, self.cfg.limits.max_faces_scene
+        )
+        blender = self._blender()
+        self._write_scene(description, plan, art, materials, layout)
+        quality = self._quality(plan, layout, missing, object_parts, statistics, visibility, visual, blender, stopped)
+        (self.out / "quality_report.json").write_text(json.dumps(quality, indent=1), encoding="utf-8")
+        return quality
+
+    def _require_blender(self) -> None:
         if self.cfg.render.blender == "require" and find_blender() is None:  # fail before any model call
             raise RuntimeError(
                 "a .blend was requested (render.blender=require) but Blender was not found: set BLENDER_PATH, "
                 "or use a directory as --output and run the 'blender' command on it later"
             )
-        self.out.mkdir(parents=True, exist_ok=True)
-        (self.out / "description.txt").write_text(description + "\n", encoding="utf-8")
-        plan = self.plan(description)
-        art = self.art(description, plan)
+
+    def _build_objects(self, plan, art) -> tuple[dict, list[str], str | None]:
+        """(parts per object, ids that could not be built, why the run stopped early)."""
         object_parts, missing = {}, []
         stopped = None
         for obj in plan.objects:
@@ -371,47 +427,47 @@ class Pipeline:
                 stopped = str(e)
                 self.note(f"stopped while building '{obj.id}': {e}")
                 break
-        try:
-            materials = self.materials(plan, art, object_parts)
-        except BudgetExceeded as e:
-            stopped = str(e)
-            self.note(f"materials are left grey: {e}")
-            materials = {}
+        return object_parts, missing, stopped
+
+    def _render_scene(self, plan, art, object_parts: dict, materials: dict) -> tuple:
+        """(layout, nodes, camera, light, visibility) of the assembled and previewed scene."""
         layout, nodes, camera, light = self._assemble(plan, art, object_parts, materials)
         visibility = W.render_preview(
             self.out / "preview.png", nodes, materials, camera, light, self.cfg.render, self.cfg.seed
         )
-        visual = None
-        if self.agents.vision_backend is not None and self.cfg.rounds.visual and not stopped:
-            visual = []
-            for round_no in range(1, self.cfg.rounds.visual + 1):
-                prompt = prompts.visual([o.name for o in plan.objects], description)
-                try:
-                    review = self.agents.ask("vision", prompt, S.Review, images=[self.out / "preview.png"])
-                    shutil.copy(self.out / "preview.png", self.out / f"preview_before_visual_{round_no}.png")
-                    visual.append(review.model_dump())
-                    changed = False
-                    for obj in plan.objects:
-                        mine = [f for f in review.findings if S.slug(f.target) in (obj.id, S.slug(obj.name))]
-                        if review.approved or not mine or obj.id not in object_parts:
-                            continue
-                        object_parts[obj.id] = [self.build_object(obj, art, [f.model_dump() for f in mine])]
-                        changed = True
-                except (AgentError, BudgetExceeded) as e:
-                    self.note(f"visual review stopped: {e}")
-                    break
-                if not changed:
-                    break
-                layout, nodes, camera, light = self._assemble(plan, art, object_parts, materials)
-                visibility = W.render_preview(
-                    self.out / "preview.png", nodes, materials, camera, light, self.cfg.render, self.cfg.seed
-                )
-        if self.cfg.render.object_previews:
-            self._object_previews(object_parts, materials, light)
-        statistics = W.write_outputs(
-            self.out, nodes, materials, camera, light, self.cfg.seed, self.cfg.limits.max_faces_scene
-        )
-        blender = self._blender()
+        return layout, nodes, camera, light, visibility
+
+    def _visual_review(
+        self, description: str, plan, art, object_parts: dict, materials: dict, scene_view: tuple
+    ) -> tuple[list, tuple]:
+        """Rounds of looking at the preview and rebuilding what has findings (``object_parts`` is updated)."""
+        visual = []
+        for round_no in range(1, self.cfg.rounds.visual + 1):
+            prompt = prompts.visual([o.name for o in plan.objects], description)
+            try:
+                review = self.agents.ask("vision", prompt, S.Review, images=[self.out / "preview.png"])
+                shutil.copy(self.out / "preview.png", self.out / f"preview_before_visual_{round_no}.png")
+                visual.append(review.model_dump())
+                changed = self._rebuild_reviewed(plan, art, object_parts, review)
+            except (AgentError, BudgetExceeded) as e:
+                self.note(f"visual review stopped: {e}")
+                break
+            if not changed:
+                break
+            scene_view = self._render_scene(plan, art, object_parts, materials)
+        return visual, scene_view
+
+    def _rebuild_reviewed(self, plan, art, object_parts: dict, review) -> bool:
+        changed = False
+        for obj in plan.objects:
+            mine = [f for f in review.findings if S.slug(f.target) in (obj.id, S.slug(obj.name))]
+            if review.approved or not mine or obj.id not in object_parts:
+                continue
+            object_parts[obj.id] = [self.build_object(obj, art, [f.model_dump() for f in mine])]
+            changed = True
+        return changed
+
+    def _write_scene(self, description: str, plan, art, materials: dict, layout) -> None:
         scene = {
             "description": description,
             "plan": plan.model_dump(),
@@ -433,9 +489,6 @@ class Pipeline:
             },
         }
         (self.out / "scene.json").write_text(json.dumps(scene, indent=1), encoding="utf-8")
-        quality = self._quality(plan, layout, missing, object_parts, statistics, visibility, visual, blender, stopped)
-        (self.out / "quality_report.json").write_text(json.dumps(quality, indent=1), encoding="utf-8")
-        return quality
 
     def _object_previews(self, object_parts, materials, light) -> None:
         for object_id, variants in object_parts.items():

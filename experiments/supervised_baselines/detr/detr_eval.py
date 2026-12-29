@@ -17,10 +17,10 @@ import argparse
 import json
 
 import torch
+from components.semi_detr.evaluation import COCOEvaluator
 from components.semi_detr.semi_detr_defs import SemiDETRConfig
 from components.utils.device import get_device
 from components.utils.logger import configure_logger, logger
-from experiments.semi_detr.evaluation import COCOEvaluator
 from experiments.supervised_baselines.detr.evaluation import load_model
 
 

@@ -2,7 +2,7 @@
 
 A rewrite from the paper (Zhu et al., ICLR 2021, [arXiv:2010.04159](https://arxiv.org/abs/2010.04159)) and its
 [official code](https://github.com/fundamentalvision/Deformable-DETR), beside [`../detr`](../detr/) (unchanged).
-It uses nothing from the YOLO detector. Model: [`components/vit/detr_v2.py`](../../../components/vit/detr_v2.py)
+It uses nothing from the YOLO detector. Model: [`components/detection/detr_v2.py`](../../../components/detection/detr_v2.py)
 (deformable attention from `components/vit/deformable_attention.py`); [`data.py`](data.py), [`losses.py`](losses.py),
 [`detr_v2.py`](detr_v2.py).
 
@@ -19,7 +19,7 @@ It uses nothing from the YOLO detector. Model: [`components/vit/detr_v2.py`](../
 
 ## Usage
 
-From the repository root. Options are the fields of `DetrV2TrainConfig` (`components/vit/detr_train_config.py`): flags,
+From the repository root. Options are the fields of `DetrV2TrainConfig` (`components/detection/detr_train_config.py`): flags,
 or a YAML file via `--path-config` (default `experiments/supervised_baselines/detr_v2/default_detr_v2.yaml`, created
 with the defaults if missing; flags win). `--scales` is a list and only available in the YAML file; `--tasks` is a
 quoted string such as `"det seg"`.
@@ -105,4 +105,4 @@ without it. `pose` reads `person_keypoints_*2017.json`.
 * The tests in `test_detr_v2.py`.
 * Not run: COCO, a GPU, `--deformable-impl kernels`, loading the ImageNet weights.
 
-COCO AP here is pycocotools. `yolo/yolo.py` uses its own `average_precision`, so compare the two with care.
+COCO AP here is pycocotools. `yolo/yolo.py` uses `components.detection.metrics.average_precision`, so compare the two with care.

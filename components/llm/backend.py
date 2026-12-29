@@ -135,6 +135,25 @@ class LlamaCppBackend:
                 print(f"[LlamaCppBackend] Source failed: {errors[-1]}")
         raise RuntimeError(f"All sources for '{spec.key}' failed:\n  " + "\n  ".join(errors))
 
+    def _candidates(self, model_name: str) -> list[ModelSpec]:
+        """Catalog entries for ``"auto"`` (in preference order) or for one model name."""
+        if model_name == "auto":
+            return select_models(self.hardware, self.n_ctx, self.catalog)
+        wanted = model_name.lower()
+        spec = next((m for m in self.catalog if m.key == wanted), None)
+        if spec is None:  # old style names like "Phi-3-mini-4k-instruct-q4"
+            spec = next((m for m in self.catalog if any(f.lower().startswith(wanted) for _, f in m.sources)), None)
+        if spec is None:
+            raise ValueError(
+                f"Unknown model '{model_name}'. Use 'auto', a .gguf path or one of: {[m.key for m in self.catalog]}"
+            )
+        if spec.needs_at(self.n_ctx) > self.hardware.budget_gb:
+            print(
+                f"[LlamaCppBackend] WARNING: {spec.key} needs about {spec.needs_at(self.n_ctx):.1f} GB, "
+                f"only {self.hardware.budget_gb:.1f} GB usable."
+            )
+        return [spec]
+
     def _resolve_model(self, model_name: str) -> tuple[Path, str]:
         # explicit file
         if model_name.lower().endswith(".gguf"):
@@ -143,23 +162,7 @@ class LlamaCppBackend:
                 raise FileNotFoundError(f"GGUF file not found: {path}")
             return path, path.stem
 
-        if model_name == "auto":
-            candidates = select_models(self.hardware, self.n_ctx, self.catalog)
-        else:
-            wanted = model_name.lower()
-            spec = next((m for m in self.catalog if m.key == wanted), None)
-            if spec is None:  # old style names like "Phi-3-mini-4k-instruct-q4"
-                spec = next((m for m in self.catalog if any(f.lower().startswith(wanted) for _, f in m.sources)), None)
-            if spec is None:
-                raise ValueError(
-                    f"Unknown model '{model_name}'. Use 'auto', a .gguf path or one of: {[m.key for m in self.catalog]}"
-                )
-            candidates = [spec]
-            if spec.needs_at(self.n_ctx) > self.hardware.budget_gb:
-                print(
-                    f"[LlamaCppBackend] WARNING: {spec.key} needs about {spec.needs_at(self.n_ctx):.1f} GB, "
-                    f"only {self.hardware.budget_gb:.1f} GB usable."
-                )
+        candidates = self._candidates(model_name)
 
         # 1. anything already on disk wins over any download
         for spec in candidates:

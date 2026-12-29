@@ -6,13 +6,13 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import torch
-from components.cnn.yolo import YOLOv8 as SharedYOLOv8
-from components.vit.dino_defs import DINOConfig
-from components.vit.dino_model import DINOModel
-from components.vit.teacher_models import IMAGENET_MEAN, IMAGENET_STD, create_teacher_model
+from components.detection.yolo import YOLOv8 as SharedYOLOv8
+from components.detection.yolo_training import YOLOConfig, write_training_report
+from components.distillation.teacher_models import IMAGENET_MEAN, IMAGENET_STD, create_teacher_model
+from components.self_supervised.dino_defs import DINOConfig
+from components.self_supervised.dino_model import DINOModel
 from experiments.supervised_baselines.yolo.yolo import (
     YOLOArchConfig,
-    YOLOConfig,
     YOLOTrainingAugmentation,
     YOLOv8,
     YOLOVariant,
@@ -22,7 +22,6 @@ from experiments.supervised_baselines.yolo.yolo import (
     _load_teacher_model,
     _should_save_checkpoint,
     _teacher_report_metadata,
-    _write_training_report,
     decode_predictions,
 )
 from experiments.supervised_baselines.yolo.yolo_inference import YOLOInference, inference_and_draw
@@ -249,7 +248,7 @@ def test_yolo_teacher_report_metadata_and_json_export(tmp_path):
 
     report_path = tmp_path / "reports" / "training_report.json"
     report = {"metadata": {"augmentation": True}, "epochs": [{"epoch": 1, "validation": {"map": 0.25}}]}
-    _write_training_report(report_path, report)
+    write_training_report(report_path, report)
     assert json.loads(report_path.read_text(encoding="utf-8")) == report
     assert not report_path.with_name(report_path.name + ".tmp").exists()
 

@@ -3,16 +3,16 @@ from dataclasses import asdict
 import pytest
 import torch
 import torchvision
-from components.vit.deit import deit_param_groups
-from experiments.supervised_baselines.classifier import capacity, classifier
-from experiments.supervised_baselines.classifier.capacity import capacity_ratio, match_capacity, measure_capacity
-from experiments.supervised_baselines.classifier.classifier_model import (
+from components.classification.classifier_model import (
     ClassifierConfig,
     build_classifier,
     load_classifier,
 )
+from components.utils.epoch_checkpoints import epoch_checkpoint_path
+from components.vit.deit import deit_param_groups
+from experiments.supervised_baselines.classifier import capacity, classifier
+from experiments.supervised_baselines.classifier.capacity import capacity_ratio, match_capacity, measure_capacity
 from experiments.supervised_baselines.classifier.test_classifier import SIZE, _make_folder_dataset
-from experiments.supervised_baselines.training_utils import epoch_checkpoint_path
 
 
 def _transformer(**overrides):

@@ -320,21 +320,7 @@ def compute_metrics(
     return m, extras
 
 
-def build_verdict(m: dict, reference: dict | None = None) -> tuple[str, list[tuple[str, str, str, str]]]:  # noqa: C901
-    """Return (overall, [(level, check, value, hint)]). Thresholds are heuristics.
-
-    ``reference`` (metrics of a randomly initialised model with the same architecture) enables the
-    "better than random init" checks, which are far more informative than absolute thresholds: a random PTv3
-    already produces smooth, local features, so locality / coherence numbers alone cannot show learning.
-    """
-    rows: list[tuple[str, str, str, str]] = []
-
-    def add(level: str, name: str, value: str, hint: str) -> None:
-        rows.append((level, name, value, hint if level != PASS else ""))
-
-    if not m["finite"]:
-        add(FAIL, "finite logits", "NaN/Inf", "training diverged or export is broken")
-
+def _check_collapse(m: dict, add) -> None:
     # collapse is a dataset-level property: prefer the usage pooled over all clouds (per-cloud usage is biased
     # by the few thousand points per cloud when there are thousands of prototypes)
     top1 = max(
@@ -349,6 +335,8 @@ def build_verdict(m: dict, reference: dict | None = None) -> tuple[str, list[tup
         "one/few prototypes win everywhere: classic SSL collapse (check centering/temperature/Sinkhorn)",
     )
 
+
+def _check_masked_agreement(m: dict, add) -> None:
     if "st_agree_masked_lift" in m:
         lift = m["st_agree_masked_lift"]
         lvl = FAIL if lift < 0.02 else WARN if lift < 0.1 else PASS
@@ -366,6 +354,8 @@ def build_verdict(m: dict, reference: dict | None = None) -> tuple[str, list[tup
             "both exported heads see the same unmasked teacher features",
         )
 
+
+def _check_cross_view(m: dict, add) -> None:
     if m.get("cross_view_inputs_identical"):
         add(
             "INFO",
@@ -384,6 +374,8 @@ def build_verdict(m: dict, reference: dict | None = None) -> tuple[str, list[tup
             "matched points of two augmented views get different prototypes: no view invariance",
         )
 
+
+def _check_coherence(m: dict, add) -> None:
     if "proto_coherence_lift" in m:
         lift = m["proto_coherence_lift"]
         lvl = FAIL if lift < 0.05 else WARN if lift < 0.2 else PASS
@@ -394,6 +386,8 @@ def build_verdict(m: dict, reference: dict | None = None) -> tuple[str, list[tup
             "prototype ids carry no spatial structure beyond chance (noise, or a single prototype)",
         )
 
+
+def _check_sharpness(m: dict, add) -> None:
     ent = m["entropy_norm_unmask"]
     lvl = FAIL if ent > 0.95 else WARN if ent > 0.8 else PASS
     add(
@@ -403,6 +397,8 @@ def build_verdict(m: dict, reference: dict | None = None) -> tuple[str, list[tup
         "assignments near uniform: prototypes are not discriminative",
     )
 
+
+def _check_locality(m: dict, add) -> None:
     if "locality_gap" in m:
         gap = m["locality_gap"]
         auc = m.get("locality_auc", 1.0)
@@ -415,6 +411,8 @@ def build_verdict(m: dict, reference: dict | None = None) -> tuple[str, list[tup
             "(note: a random-init PTv3 is already local, this only detects total failure)",
         )
 
+
+def _check_correspondence(m: dict, reference: dict | None, add) -> None:
     for prefix, name, gate in (
         ("corr_light_", "correspondence retrieval (voxel dropout)", True),
         ("corr_", "correspondence retrieval (rotation+scale)", False),
@@ -439,6 +437,8 @@ def build_verdict(m: dict, reference: dict | None = None) -> tuple[str, list[tup
             "representation is not robust to density changes",
         )
 
+
+def _check_probe(m: dict, reference: dict | None, add) -> None:
     if "probe_r2_mean" in m:
         r2 = m["probe_r2_mean"]
         if reference and "probe_r2_mean" in reference:
@@ -459,6 +459,8 @@ def build_verdict(m: dict, reference: dict | None = None) -> tuple[str, list[tup
                 "only meaningful relative to a random-init baseline",
             )
 
+
+def _check_spread(m: dict, add) -> None:
     if "feature_spread" in m:
         sp = m["feature_spread"]
         lvl = FAIL if sp < 0.02 else WARN if sp < 0.1 else PASS
@@ -469,6 +471,8 @@ def build_verdict(m: dict, reference: dict | None = None) -> tuple[str, list[tup
             "all points map to (almost) the same vector: representation collapse",
         )
 
+
+def _check_rank(m: dict, add) -> None:
     if "effective_rank" in m:
         r = m["effective_rank"]
         lvl = FAIL if r < 3 else WARN if r < 10 else PASS
@@ -478,6 +482,33 @@ def build_verdict(m: dict, reference: dict | None = None) -> tuple[str, list[tup
             f"{r:.1f} of {m['feature_dim']:.0f} dims (top-3 PCs: {m['pca_top3_var']:.0%} var)",
             "features live in a tiny subspace: dimensional collapse",
         )
+
+
+def build_verdict(m: dict, reference: dict | None = None) -> tuple[str, list[tuple[str, str, str, str]]]:
+    """Return (overall, [(level, check, value, hint)]). Thresholds are heuristics.
+
+    ``reference`` (metrics of a randomly initialised model with the same architecture) enables the
+    "better than random init" checks, which are far more informative than absolute thresholds: a random PTv3
+    already produces smooth, local features, so locality / coherence numbers alone cannot show learning.
+    """
+    rows: list[tuple[str, str, str, str]] = []
+
+    def add(level: str, name: str, value: str, hint: str) -> None:
+        rows.append((level, name, value, hint if level != PASS else ""))
+
+    if not m["finite"]:
+        add(FAIL, "finite logits", "NaN/Inf", "training diverged or export is broken")
+
+    _check_collapse(m, add)
+    _check_masked_agreement(m, add)
+    _check_cross_view(m, add)
+    _check_coherence(m, add)
+    _check_sharpness(m, add)
+    _check_locality(m, add)
+    _check_correspondence(m, reference, add)
+    _check_probe(m, reference, add)
+    _check_spread(m, add)
+    _check_rank(m, add)
 
     overall = FAIL if any(r[0] == FAIL for r in rows) else WARN if any(r[0] == WARN for r in rows) else PASS
     return overall, rows

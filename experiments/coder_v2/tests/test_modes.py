@@ -1,5 +1,6 @@
 """The three modes end to end with a scripted model on disposable projects."""
 
+import contextlib
 import json
 from pathlib import Path
 
@@ -302,15 +303,13 @@ def test_recovery_after_interruption(start, make_project, config):
     def interrupt(call):
         raise KeyboardInterrupt
 
-    try:
+    with contextlib.suppress(KeyboardInterrupt):
         start(
             FakeModel(on_call=interrupt),
             "debug",
             source=str(root),
             issue="mean([]) crashes",
         )
-    except KeyboardInterrupt:
-        pass
     run_id = next(Path(config.state_dir).iterdir()).name
     _, state = reporting.load(config.state_dir, run_id)
     assert state["status"] is None and state["phase"] == "fix"

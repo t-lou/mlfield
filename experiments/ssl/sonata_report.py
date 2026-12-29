@@ -1,4 +1,3 @@
-# ruff: noqa: E501  (HTML templates)
 """Enrich / render a Sonata checkpoint-sweep report (output of ``eval_sonata_checkpoints.py``).
 
 Works on the saved JSON/YAML report only (no model, no torch):
@@ -228,17 +227,15 @@ def _fmt(v: float | None) -> str:
     return f"{v:.3f}".rstrip("0").rstrip(".") if abs(v) < 10 else f"{v:.1f}"
 
 
-def _chart(report: dict, key: str, title: str, better: str | None, best_step: int | None) -> str:  # noqa: C901
-    results = evaluated(report)
-    pts = [(r["step"], _value(r, key), _std(r, key)) for r in results]
-    pts = [(s, v, sd) for s, v, sd in pts if v is not None]
-    if not pts:
-        return ""
+def _baseline_mean(report: dict, key: str) -> float | None:
     base = (report.get("baseline") or {}).get("mean", {}).get(key)
     base = (
         float(base) if isinstance(base, (int, float)) and not isinstance(base, bool) and math.isfinite(base) else None
     )
-    w, h, left, right, top, bottom = 340, 190, 46, 10, 30, 28
+    return base
+
+
+def _value_range(pts: list, base: float | None) -> tuple[float, float]:
     lows = [v - sd for _, v, sd in pts] + ([base] if base is not None else [])
     highs = [v + sd for _, v, sd in pts] + ([base] if base is not None else [])
     lo, hi = min(lows), max(highs)
@@ -246,6 +243,44 @@ def _chart(report: dict, key: str, title: str, better: str | None, best_step: in
         lo, hi = lo - 0.5, hi + 0.5
     pad = 0.08 * (hi - lo)
     lo, hi = lo - pad, hi + pad
+    return lo, hi
+
+
+def _band_and_line(pts: list, px, py) -> list[str]:
+    parts = []
+    upper = " ".join(f"{px(s):.1f},{py(v + sd):.1f}" for s, v, sd in pts)
+    lower = " ".join(f"{px(s):.1f},{py(v - sd):.1f}" for s, v, sd in reversed(pts))
+    parts.append(f'<polygon points="{upper} {lower}" class="band"/>')
+    parts.append(f'<polyline points="{" ".join(f"{px(s):.1f},{py(v):.1f}" for s, v, _ in pts)}" class="line"/>')
+    return parts
+
+
+def _baseline_line(base: float, yb: float, x_start: float, x_end: float) -> list[str]:
+    return [
+        f'<line x1="{x_start}" x2="{x_end}" y1="{yb:.1f}" y2="{yb:.1f}" class="base"/>',
+        f'<text x="{x_end}" y="{yb - 3:.1f}" class="ax" text-anchor="end">random init {_fmt(base)}</text>',
+    ]
+
+
+def _point_marks(pts: list, best_step: int | None, px, py) -> list[str]:
+    parts = []
+    for s, v, _ in pts:
+        cls = "pt best" if s == best_step else "pt"
+        parts.append(
+            f'<circle cx="{px(s):.1f}" cy="{py(v):.1f}" r="{4 if s == best_step else 2.6}" class="{cls}"><title>step {s}: {_fmt(v)}</title></circle>'
+        )
+    return parts
+
+
+def _chart(report: dict, key: str, title: str, better: str | None, best_step: int | None) -> str:
+    results = evaluated(report)
+    pts = [(r["step"], _value(r, key), _std(r, key)) for r in results]
+    pts = [(s, v, sd) for s, v, sd in pts if v is not None]
+    if not pts:
+        return ""
+    base = _baseline_mean(report, key)
+    w, h, left, right, top, bottom = 340, 190, 46, 10, 30, 28
+    lo, hi = _value_range(pts, base)
     x0, x1 = pts[0][0], pts[-1][0]
 
     def px(step: float) -> float:
@@ -264,21 +299,10 @@ def _chart(report: dict, key: str, title: str, better: str | None, best_step: in
     for s, _, _ in (pts[0], pts[-1]) if len(pts) > 1 else (pts[0],):
         parts.append(f'<text x="{px(s):.1f}" y="{h - 10}" class="ax" text-anchor="middle">{s}</text>')
     if len(pts) > 1:
-        upper = " ".join(f"{px(s):.1f},{py(v + sd):.1f}" for s, v, sd in pts)
-        lower = " ".join(f"{px(s):.1f},{py(v - sd):.1f}" for s, v, sd in reversed(pts))
-        parts.append(f'<polygon points="{upper} {lower}" class="band"/>')
-        parts.append(f'<polyline points="{" ".join(f"{px(s):.1f},{py(v):.1f}" for s, v, _ in pts)}" class="line"/>')
+        parts.extend(_band_and_line(pts, px, py))
     if base is not None:
-        yb = py(base)
-        parts.append(f'<line x1="{left}" x2="{w - right}" y1="{yb:.1f}" y2="{yb:.1f}" class="base"/>')
-        parts.append(
-            f'<text x="{w - right}" y="{yb - 3:.1f}" class="ax" text-anchor="end">random init {_fmt(base)}</text>'
-        )
-    for s, v, _ in pts:
-        cls = "pt best" if s == best_step else "pt"
-        parts.append(
-            f'<circle cx="{px(s):.1f}" cy="{py(v):.1f}" r="{4 if s == best_step else 2.6}" class="{cls}"><title>step {s}: {_fmt(v)}</title></circle>'
-        )
+        parts.extend(_baseline_line(base, py(base), left, w - right))
+    parts.extend(_point_marks(pts, best_step, px, py))
     if better:
         parts.append(
             f'<text x="{(left + w - right) / 2:.0f}" y="{h - 10}" class="ax" text-anchor="middle">{better} is better</text>'
@@ -307,7 +331,160 @@ def _pill(level: str) -> str:
     return f'<span class="pill" style="background:{LEVEL_COLOR.get(level, "#546e7a")}">{html.escape(level)}</span>'
 
 
-def render_html(report: dict) -> str:  # noqa: C901
+def _recommendation_section(rec: dict | None, conv: dict, evidence: dict) -> list[str]:
+    esc = html.escape
+    out = []
+    out.append("<h2>Recommendation</h2>")
+    if rec:
+        extra = " It is also the last checkpoint." if rec.get("is_last") else " Later checkpoints scored lower."
+        margin = f", margin to runner-up {rec['margin_to_next']:.3f}" if rec.get("margin_to_next") is not None else ""
+        score = f" (composite score {rec['score']:.3f}{margin})" if rec.get("score") is not None else ""
+        out.append(
+            f"<div class='rec'><b>Step {rec['step']}</b>{score}.{extra}<br><span class='meta'>{esc(rec['reason'])}. "
+            "Heuristic: min-max scaled over this report only, not a guarantee of downstream quality.</span></div>"
+        )
+    else:
+        out.append("<div class='warn'>No usable (non-FAIL) checkpoint.</div>")
+    overall = conv.get("_overall")
+    if overall:
+        out.append(
+            f"<p>Convergence over the last checkpoints: {overall['improving']} metrics improving, {overall['slowing']} slowing, {overall['plateau']} plateaued, "
+            f"{overall['degrading']} degrading &rarr; <b>{esc(overall['suggestion'])}</b>.</p>"
+        )
+    if evidence:
+        out.append(
+            f"<p>Beats random init on <b>{evidence['passed']} of {evidence['of']}</b> learning-evidence metrics at step {evidence['step']}.</p>"
+        )
+    return out
+
+
+_COLUMNS = (
+    ("score", None, "{:.3f}"),
+    ("loss", "eval_loss_total", "{:.3f}"),
+    ("perplexity", "pooled_perplexity_unmask", "{:.1f}"),
+    ("top-1", "pooled_top1_share_unmask", "{:.0%}"),
+    ("info gain", "st_info_gain_masked", "{:.3f}"),
+    ("agree lift", "st_agree_masked_lift", "{:.3f}"),
+    ("probe R2", "probe_r2_mean", "{:.2f}"),
+    ("recall", "corr_light_recall", "{:.0%}"),
+    ("loc. AUC", "locality_auc", "{:.2f}"),
+    ("eff. rank", "effective_rank", "{:.1f}"),
+)
+
+
+def _row(cols: tuple, label: str, verdict: str, mean: dict, score, gap, bold=False) -> str:
+    cells = []
+    for name, key, fmt in cols:
+        v = score if name == "score" else mean.get(key)
+        cells.append(fmt.format(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else "-")
+    label = f"<b>{label}</b>" if bold else label
+    return (
+        f"<tr><td>{label}</td><td>{_pill(verdict)}</td>"
+        + "".join(f"<td>{c}</td>" for c in cells)
+        + f"<td>{gap}</td></tr>"
+    )
+
+
+def _checkpoint_table(report: dict, results: list, failed: list, ranking: dict, best_step) -> list[str]:
+    esc = html.escape
+    out = []
+    cols = _COLUMNS
+    scores = {row["step"]: row["score"] for row in ranking.get("table", [])}
+    out.append(
+        "<h2>Checkpoints</h2><table><tr><th>step</th><th>verdict</th>"
+        + "".join(f"<th>{c}</th>" for c, _, _ in cols)
+        + "<th>EMA gap</th></tr>"
+    )
+
+    if report.get("baseline"):
+        out.append(
+            _row(
+                cols,
+                "random init",
+                report["baseline"].get("verdict", "-"),
+                report["baseline"].get("mean", {}),
+                None,
+                "-",
+            )
+        )
+    for r in results:
+        out.append(
+            _row(
+                cols,
+                str(r["step"]),
+                r["verdict"],
+                r["mean"],
+                scores.get(r["step"]),
+                f"{r.get('ema_gap', 0):.4f}",
+                r["step"] == best_step,
+            )
+        )
+    for r in failed:
+        out.append(
+            f"<tr><td>{r['step']}</td><td>{_pill('ERROR')}</td><td class='l' colspan='{len(cols) + 1}'>{esc(str(r.get('error', '')))}</td></tr>"
+        )
+    out.append("</table>")
+    return out
+
+
+def _alert_section(alerts: list) -> list[str]:
+    esc = html.escape
+    out = []
+    if alerts:
+        out.append("<h2>Alerts (regressions between consecutive checkpoints)</h2>")
+        for a in alerts:
+            out.append(
+                f"<div class='warn'>step {a['step']}: <b>{esc(str(a['metric']))}</b> {esc(_fmt(a['previous']) if isinstance(a['previous'], (int, float)) else str(a['previous']))} "
+                f"&rarr; {esc(_fmt(a['current']) if isinstance(a['current'], (int, float)) else str(a['current']))}</div>"
+            )
+    return out
+
+
+def _convergence_table(conv: dict) -> list[str]:
+    esc = html.escape
+    out = []
+    out.append(
+        "<h2>Convergence per metric</h2><table><tr><th>metric</th><th>status</th><th>relative change (last window)</th></tr>"
+    )
+    for key, info in conv.items():
+        if key.startswith("_"):
+            continue
+        color = {"improving": "#2e7d32", "slowing": "#ef6c00", "degrading": "#c62828"}.get(info["status"], "#546e7a")
+        out.append(
+            f"<tr><td>{esc(key)}</td><td style='color:{color}'>{info['status']}</td><td>{info['relative_change']:+.3f}</td></tr>"
+        )
+    out.append("</table>")
+    return out
+
+
+def _last_checkpoint_section(results: list) -> list[str]:
+    """Checks (and per-cloud verdicts) of the last checkpoint."""
+    esc = html.escape
+    out = []
+    last = results[-1]
+    out.append(
+        f"<h2>Checks of the last checkpoint (step {last['step']})</h2><table><tr><th>check</th><th>level</th><th class='l'>value</th></tr>"
+    )
+    for chk in last.get("checks", []):
+        out.append(
+            f"<tr><td>{esc(chk['check'])}</td><td>{_pill(chk['level'])}</td><td class='l'>{esc(str(chk['value']))}</td></tr>"
+        )
+    out.append("</table>")
+    if any(r.get("per_cloud") for r in results):
+        out.append(
+            "<h2>Per-cloud verdicts (last checkpoint)</h2><table><tr><th>cloud</th><th>verdict</th><th>top-1</th><th>info gain</th><th>agree lift</th><th>loc. AUC</th></tr>"
+        )
+        for pc in last.get("per_cloud", []):
+            met = pc.get("metrics", {})
+            out.append(
+                f"<tr><td>{esc(Path(pc['cloud']).name)}</td><td>{_pill(pc.get('verdict', 'ERROR'))}</td>"
+                f"<td>{_fmt(met.get('top1_share_unmask'))}</td><td>{_fmt(met.get('st_info_gain_masked'))}</td><td>{_fmt(met.get('st_agree_masked_lift'))}</td><td>{_fmt(met.get('locality_auc'))}</td></tr>"
+            )
+        out.append("</table>")
+    return out
+
+
+def render_html(report: dict) -> str:
     esc = html.escape
     meta = report.get("meta", {})
     results = evaluated(report)
@@ -326,89 +503,11 @@ def render_html(report: dict) -> str:  # noqa: C901
         f"{meta.get('points_per_cloud', '?')} points/cloud, created {esc(str(meta.get('created', '')))}</div>"
     )
 
-    out.append("<h2>Recommendation</h2>")
-    if rec:
-        extra = " It is also the last checkpoint." if rec.get("is_last") else " Later checkpoints scored lower."
-        margin = f", margin to runner-up {rec['margin_to_next']:.3f}" if rec.get("margin_to_next") is not None else ""
-        score = f" (composite score {rec['score']:.3f}{margin})" if rec.get("score") is not None else ""
-        out.append(
-            f"<div class='rec'><b>Step {rec['step']}</b>{score}.{extra}<br><span class='meta'>{esc(rec['reason'])}. "
-            "Heuristic: min-max scaled over this report only, not a guarantee of downstream quality.</span></div>"
-        )
-    else:
-        out.append("<div class='warn'>No usable (non-FAIL) checkpoint.</div>")
-    overall = conv.get("_overall")
-    if overall:
-        out.append(
-            f"<p>Convergence over the last checkpoints: {overall['improving']} metrics improving, {overall['slowing']} slowing, {overall['plateau']} plateaued, "
-            f"{overall['degrading']} degrading &rarr; <b>{esc(overall['suggestion'])}</b>.</p>"
-        )
-    evidence = report.get("learning_evidence") or {}
-    if evidence:
-        out.append(
-            f"<p>Beats random init on <b>{evidence['passed']} of {evidence['of']}</b> learning-evidence metrics at step {evidence['step']}.</p>"
-        )
+    out.extend(_recommendation_section(rec, conv, report.get("learning_evidence") or {}))
 
-    cols = (
-        ("score", None, "{:.3f}"),
-        ("loss", "eval_loss_total", "{:.3f}"),
-        ("perplexity", "pooled_perplexity_unmask", "{:.1f}"),
-        ("top-1", "pooled_top1_share_unmask", "{:.0%}"),
-        ("info gain", "st_info_gain_masked", "{:.3f}"),
-        ("agree lift", "st_agree_masked_lift", "{:.3f}"),
-        ("probe R2", "probe_r2_mean", "{:.2f}"),
-        ("recall", "corr_light_recall", "{:.0%}"),
-        ("loc. AUC", "locality_auc", "{:.2f}"),
-        ("eff. rank", "effective_rank", "{:.1f}"),
-    )
-    scores = {row["step"]: row["score"] for row in ranking.get("table", [])}
-    out.append(
-        "<h2>Checkpoints</h2><table><tr><th>step</th><th>verdict</th>"
-        + "".join(f"<th>{c}</th>" for c, _, _ in cols)
-        + "<th>EMA gap</th></tr>"
-    )
+    out.extend(_checkpoint_table(report, results, failed, ranking, best_step))
 
-    def row(label: str, verdict: str, mean: dict, score, gap, bold=False) -> str:
-        cells = []
-        for name, key, fmt in cols:
-            v = score if name == "score" else mean.get(key)
-            cells.append(fmt.format(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else "-")
-        label = f"<b>{label}</b>" if bold else label
-        return (
-            f"<tr><td>{label}</td><td>{_pill(verdict)}</td>"
-            + "".join(f"<td>{c}</td>" for c in cells)
-            + f"<td>{gap}</td></tr>"
-        )
-
-    if report.get("baseline"):
-        out.append(
-            row("random init", report["baseline"].get("verdict", "-"), report["baseline"].get("mean", {}), None, "-")
-        )
-    for r in results:
-        out.append(
-            row(
-                str(r["step"]),
-                r["verdict"],
-                r["mean"],
-                scores.get(r["step"]),
-                f"{r.get('ema_gap', 0):.4f}",
-                r["step"] == best_step,
-            )
-        )
-    for r in failed:
-        out.append(
-            f"<tr><td>{r['step']}</td><td>{_pill('ERROR')}</td><td class='l' colspan='{len(cols) + 1}'>{esc(str(r.get('error', '')))}</td></tr>"
-        )
-    out.append("</table>")
-
-    alerts = report.get("alerts") or []
-    if alerts:
-        out.append("<h2>Alerts (regressions between consecutive checkpoints)</h2>")
-        for a in alerts:
-            out.append(
-                f"<div class='warn'>step {a['step']}: <b>{esc(str(a['metric']))}</b> {esc(_fmt(a['previous']) if isinstance(a['previous'], (int, float)) else str(a['previous']))} "
-                f"&rarr; {esc(_fmt(a['current']) if isinstance(a['current'], (int, float)) else str(a['current']))}</div>"
-            )
+    out.extend(_alert_section(report.get("alerts") or []))
 
     out.append("<h2>Trends</h2><div class='grid-charts'>")
     out.extend(_chart(report, key, title, better, best_step) for key, title, better in CHARTS)
@@ -417,41 +516,10 @@ def render_html(report: dict) -> str:  # noqa: C901
     )
 
     if conv:
-        out.append(
-            "<h2>Convergence per metric</h2><table><tr><th>metric</th><th>status</th><th>relative change (last window)</th></tr>"
-        )
-        for key, info in conv.items():
-            if key.startswith("_"):
-                continue
-            color = {"improving": "#2e7d32", "slowing": "#ef6c00", "degrading": "#c62828"}.get(
-                info["status"], "#546e7a"
-            )
-            out.append(
-                f"<tr><td>{esc(key)}</td><td style='color:{color}'>{info['status']}</td><td>{info['relative_change']:+.3f}</td></tr>"
-            )
-        out.append("</table>")
+        out.extend(_convergence_table(conv))
 
     if results:
-        last = results[-1]
-        out.append(
-            f"<h2>Checks of the last checkpoint (step {last['step']})</h2><table><tr><th>check</th><th>level</th><th class='l'>value</th></tr>"
-        )
-        for chk in last.get("checks", []):
-            out.append(
-                f"<tr><td>{esc(chk['check'])}</td><td>{_pill(chk['level'])}</td><td class='l'>{esc(str(chk['value']))}</td></tr>"
-            )
-        out.append("</table>")
-        if any(r.get("per_cloud") for r in results):
-            out.append(
-                "<h2>Per-cloud verdicts (last checkpoint)</h2><table><tr><th>cloud</th><th>verdict</th><th>top-1</th><th>info gain</th><th>agree lift</th><th>loc. AUC</th></tr>"
-            )
-            for pc in last.get("per_cloud", []):
-                met = pc.get("metrics", {})
-                out.append(
-                    f"<tr><td>{esc(Path(pc['cloud']).name)}</td><td>{_pill(pc.get('verdict', 'ERROR'))}</td>"
-                    f"<td>{_fmt(met.get('top1_share_unmask'))}</td><td>{_fmt(met.get('st_info_gain_masked'))}</td><td>{_fmt(met.get('st_agree_masked_lift'))}</td><td>{_fmt(met.get('locality_auc'))}</td></tr>"
-                )
-            out.append("</table>")
+        out.extend(_last_checkpoint_section(results))
     out.append(f"<p class='meta'>{esc(str(meta.get('note', '')))}</p></body></html>")
     return "".join(out)
 

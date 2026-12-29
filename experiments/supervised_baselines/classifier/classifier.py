@@ -33,28 +33,29 @@ from dataclasses import asdict
 
 import torch
 import torch.nn.functional as F
-from components.cnn.baseline_train_config import ClassifierTrainConfig
-from components.dataset.cached_image_batches import CachedImageBatches, cache_uint8_images
-from components.dataset.classifier_dataset import make_classifier_datasets
-from components.utils.checkpoint_io import load_checkpoint, save_checkpoint
-from components.utils.config import parse_config_args
-from components.utils.device import get_device, resolve_num_workers
-from components.utils.logger import logger
-from components.utils.run import setup_run
-from components.utils.train_utils import build_amp, seed_everything, warmup_cosine
-from components.vit.deit import deit_param_groups, soft_target_cross_entropy
-from components.vit.deit_recipe import MixupCutmix, ModelEMA
-from experiments.supervised_baselines.classifier.capacity import capacity_ratio, match_capacity, measure_capacity
-from experiments.supervised_baselines.classifier.classifier_model import (
+from components.classification.classifier_model import (
     ClassifierConfig,
     build_classifier,
     preprocess,
 )
-from experiments.supervised_baselines.training_utils import (
+from components.classification.evaluate import evaluate
+from components.dataset.cached_image_batches import CachedImageBatches, cache_uint8_images
+from components.dataset.classifier_dataset import make_classifier_datasets
+from components.definitions.baseline_train_config import ClassifierTrainConfig
+from components.utils.checkpoint_io import load_checkpoint, save_checkpoint
+from components.utils.config import parse_config_args
+from components.utils.device import get_device, resolve_num_workers
+from components.utils.epoch_checkpoints import (
     epoch_checkpoint_path,
     latest_epoch_checkpoint,
     refuse_to_overwrite,
 )
+from components.utils.logger import logger
+from components.utils.run import setup_run
+from components.utils.train_utils import backward_step, build_amp, seed_everything, warmup_cosine
+from components.vit.deit import deit_param_groups, soft_target_cross_entropy
+from components.vit.deit_recipe import MixupCutmix, ModelEMA
+from experiments.supervised_baselines.classifier.capacity import capacity_ratio, match_capacity, measure_capacity
 from torch.utils.data import DataLoader
 from torchvision.transforms import v2
 
@@ -135,24 +136,6 @@ def _create_loaders(data_root, batch_size, num_workers, seed, image_size, device
     return train_loader, DataLoader(val_dataset, shuffle=False, **common), train_dataset.classes
 
 
-@torch.inference_mode()
-def evaluate(model, loader, device, max_batches: int = -1) -> dict[str, float]:
-    """Top-1 / top-5 accuracy (fractions) over ``loader`` (top-5 is top-k with k = min(5, number of classes))."""
-    model.eval()
-    correct1 = correct5 = total = 0
-    for step, (images, labels) in enumerate(loader):
-        if 0 <= max_batches <= step:
-            break
-        logits = model(preprocess(images.to(device, non_blocking=True)))
-        labels = labels.to(device)
-        top = logits.topk(min(5, logits.shape[1]), dim=1).indices
-        hits = top == labels[:, None]
-        correct1 += int(hits[:, 0].sum())
-        correct5 += int(hits.any(dim=1).sum())
-        total += len(labels)
-    return {"top1": correct1 / max(1, total), "top5": correct5 / max(1, total)}
-
-
 def _build_optimizer(model, name: str, learning_rate: float, weight_decay: float):
     groups = deit_param_groups(model, weight_decay)
     if name == "adamw":
@@ -160,7 +143,97 @@ def _build_optimizer(model, name: str, learning_rate: float, weight_decay: float
     return torch.optim.SGD(groups, lr=learning_rate, momentum=0.9, nesterov=True)
 
 
-def train(  # noqa: C901
+def _optimizer_defaults(name: str, batch_size: int, learning_rate: float | None, weight_decay: float | None):
+    """(learning rate, weight decay), each defaulting per optimizer; the rate scales with the batch size."""
+    default_lr, default_decay = (1e-3 * batch_size / 1024, 0.05) if name == "adamw" else (0.1 * batch_size / 256, 5e-5)
+    return (
+        default_lr if learning_rate is None else learning_rate,
+        default_decay if weight_decay is None else weight_decay,
+    )
+
+
+def _match_reference(cfg: ClassifierConfig, match_capacity_of: str, metric: str, patch_size: int) -> ClassifierConfig:
+    """``cfg`` sized to the capacity of the ``match_capacity_of`` architecture."""
+    reference = ClassifierConfig(
+        arch=match_capacity_of, num_classes=cfg.num_classes, image_size=cfg.image_size, patch_size=patch_size
+    )
+    matched = match_capacity(cfg, reference, metric)
+    ratio = capacity_ratio(matched, reference)
+    logger.info(
+        "%s sized to %s: width_mult %.4f, %.3fx parameters, %.3fx FLOPs",
+        matched.arch, match_capacity_of, matched.width_mult, ratio["params"], ratio["flops"],
+    )  # fmt: skip
+    return matched
+
+
+def _resume(path: Path, cfg: ClassifierConfig, model, optimizer) -> dict:
+    """Load the weights and optimizer state of ``path``; returns the checkpoint."""
+    state = load_checkpoint(path)
+    if asdict(ClassifierConfig(**state["config"])) != asdict(cfg):  # older checkpoints lack the newer fields
+        raise ValueError(f"{path} was trained with a different model config: {state['config']}")
+    model.load_state_dict(state["model"])
+    optimizer.load_state_dict(state["optimizer"])
+    return state
+
+
+def _batch_loss(model, images, labels, mixer, amp_context, label_smoothing: float) -> torch.Tensor:
+    if mixer is not None:
+        images, targets = mixer(images, labels)
+    with amp_context:
+        logits = model(images)
+    if mixer is not None:
+        return soft_target_cross_entropy(logits, targets)
+    return F.cross_entropy(logits.float(), labels, label_smoothing=label_smoothing)
+
+
+def _train_epoch(
+    model,
+    loader,
+    optimizer,
+    scaler,
+    amp_context,
+    device,
+    epoch: int,
+    *,
+    epochs: int,
+    steps_per_epoch: int,
+    warmup_epochs: int,
+    learning_rate: float,
+    label_smoothing: float,
+    grad_clip: float,
+    mixer,
+    ema,
+) -> float:
+    """One training epoch; returns the mean loss."""
+    model.train()
+    running, steps_done = torch.zeros((), device=device), 0
+    for step, (images, labels) in enumerate(loader):
+        if step >= steps_per_epoch:
+            break
+        global_step = epoch * steps_per_epoch + step
+        scale = warmup_cosine(global_step, warmup_epochs * steps_per_epoch, epochs * steps_per_epoch, min_ratio=0.01)
+        for group in optimizer.param_groups:
+            group["lr"] = learning_rate * scale
+
+        images = preprocess(images.to(device, non_blocking=True)).contiguous(memory_format=torch.channels_last)
+        labels = labels.to(device, non_blocking=True)
+        loss = _batch_loss(model, images, labels, mixer, amp_context, label_smoothing)
+
+        optimizer.zero_grad(set_to_none=True)
+        backward_step(loss, optimizer, scaler, model.parameters(), grad_clip)
+        if ema is not None:
+            ema.update(model)
+        running += loss.detach()  # no per-step host sync: the GPU keeps running ahead of the Python loop
+        steps_done += 1
+        if steps_done % _FINITE_CHECK_INTERVAL == 0 and not torch.isfinite(running):
+            raise FloatingPointError(f"non-finite loss before step {global_step + 1}")
+
+    if not torch.isfinite(running):
+        raise FloatingPointError(f"non-finite loss in epoch {epoch + 1}")
+    return running.item() / max(1, steps_done)
+
+
+def train(
     data_root: str,
     save_dir: str,
     arch: str = "resnet50",
@@ -206,12 +279,7 @@ def train(  # noqa: C901
         refuse_to_overwrite(save_path)
     seed_everything(seed)
     device = get_device()
-    if optimizer_name == "adamw":
-        learning_rate = 1e-3 * batch_size / 1024 if learning_rate is None else learning_rate
-        weight_decay = 0.05 if weight_decay is None else weight_decay
-    else:
-        learning_rate = 0.1 * batch_size / 256 if learning_rate is None else learning_rate
-        weight_decay = 5e-5 if weight_decay is None else weight_decay
+    learning_rate, weight_decay = _optimizer_defaults(optimizer_name, batch_size, learning_rate, weight_decay)
     latest = latest_epoch_checkpoint(save_path) if resume else None
     # a resumed run must not replay the shuffling (and augmentation randomness) of the epochs it already did
     train_loader, val_loader, classes = _create_loaders(
@@ -228,15 +296,7 @@ def train(  # noqa: C901
         width_mult=width_mult,
     )
     if match_capacity_of:
-        reference = ClassifierConfig(
-            arch=match_capacity_of, num_classes=len(classes), image_size=image_size, patch_size=reference_patch_size
-        )
-        cfg = match_capacity(cfg, reference, match_metric)
-        ratio = capacity_ratio(cfg, reference)
-        logger.info(
-            "%s sized to %s: width_mult %.4f, %.3fx parameters, %.3fx FLOPs",
-            arch, match_capacity_of, cfg.width_mult, ratio["params"], ratio["flops"],
-        )  # fmt: skip
+        cfg = _match_reference(cfg, match_capacity_of, match_metric, reference_patch_size)
     model = build_classifier(cfg).to(device)
     if device.type == "cuda":  # faster convolutions under AMP; a no-op for the 4D handling of ViTs
         model = model.to(memory_format=torch.channels_last)
@@ -248,15 +308,10 @@ def train(  # noqa: C901
     logger.info("%s: %.2fM parameters, %.3f GFLOPs per image", cfg.arch, capacity.params / 1e6, capacity.flops / 1e9)
 
     steps_per_epoch = len(train_loader) if max_steps < 0 else min(max_steps, len(train_loader))
-    total_steps = epochs * steps_per_epoch
     start_epoch = 0
     if latest is not None:
         start_epoch, path = latest
-        state = load_checkpoint(path)
-        if asdict(ClassifierConfig(**state["config"])) != asdict(cfg):  # older checkpoints lack the newer fields
-            raise ValueError(f"{path} was trained with a different model config: {state['config']}")
-        model.load_state_dict(state["model"])
-        optimizer.load_state_dict(state["optimizer"])
+        state = _resume(path, cfg, model, optimizer)
         logger.info("Resumed from %s (epoch %d)", path, start_epoch)
     if ema_decay > 0:
         ema = ModelEMA(model, decay=ema_decay)
@@ -264,50 +319,24 @@ def train(  # noqa: C901
             ema.load_state_dict(state["ema"])
 
     for epoch in range(start_epoch, epochs):
-        model.train()
-        started, running, steps_done = time.time(), torch.zeros((), device=device), 0
-        for step, (images, labels) in enumerate(train_loader):
-            if step >= steps_per_epoch:
-                break
-            global_step = epoch * steps_per_epoch + step
-            scale = warmup_cosine(global_step, warmup_epochs * steps_per_epoch, total_steps, min_ratio=0.01)
-            for group in optimizer.param_groups:
-                group["lr"] = learning_rate * scale
-
-            images = preprocess(images.to(device, non_blocking=True)).contiguous(memory_format=torch.channels_last)
-            labels = labels.to(device, non_blocking=True)
-            if mixer is not None:
-                images, targets = mixer(images, labels)
-            with amp_context:
-                logits = model(images)
-            if mixer is not None:
-                loss = soft_target_cross_entropy(logits, targets)
-            else:
-                loss = F.cross_entropy(logits.float(), labels, label_smoothing=label_smoothing)
-
-            optimizer.zero_grad(set_to_none=True)
-            if scaler is not None:
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-            else:
-                loss.backward()
-            if grad_clip > 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-            if scaler is not None:
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                optimizer.step()
-            if ema is not None:
-                ema.update(model)
-            running += loss.detach()  # no per-step host sync: the GPU keeps running ahead of the Python loop
-            steps_done += 1
-            if steps_done % _FINITE_CHECK_INTERVAL == 0 and not torch.isfinite(running):
-                raise FloatingPointError(f"non-finite loss before step {global_step + 1}")
-
-        if not torch.isfinite(running):
-            raise FloatingPointError(f"non-finite loss in epoch {epoch + 1}")
-        mean_loss = running.item() / max(1, steps_done)
+        started = time.time()
+        mean_loss = _train_epoch(
+            model,
+            train_loader,
+            optimizer,
+            scaler,
+            amp_context,
+            device,
+            epoch,
+            epochs=epochs,
+            steps_per_epoch=steps_per_epoch,
+            warmup_epochs=warmup_epochs,
+            learning_rate=learning_rate,
+            label_smoothing=label_smoothing,
+            grad_clip=grad_clip,
+            mixer=mixer,
+            ema=ema,
+        )
         metrics = evaluate(ema.module if ema is not None else model, val_loader, device, max_batches=max_steps)
         logger.info(
             "epoch %d/%d loss %.4f val top1 %.4f top5 %.4f (%.0fs)",

@@ -22,38 +22,35 @@ import time
 from dataclasses import asdict
 
 import torch
-from components.augmentation.cnn_augmentations import gpu_color_jitter
 from components.augmentation.detr import DETRTrainingAugmentation
-from components.cnn.baseline_train_config import FastRCNNTrainConfig
 from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset, Mode
-from components.utils.checkpoint_io import load_checkpoint, save_checkpoint
-from components.utils.config import parse_config_args
-from components.utils.device import get_device, resolve_num_workers
-from components.utils.logger import logger
-from components.utils.run import setup_run
-from components.utils.train_utils import build_amp, seed_everything, warmup_cosine
-from experiments.supervised_baselines.fast_rcnn.fast_rcnn_model import (
+from components.definitions.baseline_train_config import FastRCNNTrainConfig
+from components.detection.fast_rcnn import (
     RESNET_BACKBONES,
     FastRCNNConfig,
     build_fast_rcnn,
-    predict,
     to_torchvision_targets,
 )
-from experiments.supervised_baselines.training_utils import (
+from components.detection.fast_rcnn_training import (
+    build_sgd_optimizer,
+    collate_detection_batch,
+    evaluate,
+    images_to_float,
+)
+from components.utils.checkpoint_io import load_checkpoint, save_checkpoint
+from components.utils.config import parse_config_args
+from components.utils.device import get_device, resolve_num_workers
+from components.utils.epoch_checkpoints import (
     epoch_checkpoint_path,
     latest_epoch_checkpoint,
     refuse_to_overwrite,
 )
-from experiments.supervised_baselines.yolo.yolo import average_precision
+from components.utils.logger import logger
+from components.utils.run import setup_run
+from components.utils.train_utils import backward_step, build_amp, seed_everything, warmup_cosine
 from torch.utils.data import DataLoader
 
 _FINITE_CHECK_INTERVAL = 50  # steps between the (synchronizing) checks for a diverged loss
-
-
-def _collate(batch):
-    """uint8 images stacked, targets kept as a list of dicts (their box counts differ)."""
-    images, targets, image_ids = zip(*batch)
-    return torch.stack(images, dim=0), list(targets), list(image_ids)
 
 
 def _create_detection_loaders(data_root, batch_size, num_workers, seed, image_size, augment=False):
@@ -70,7 +67,7 @@ def _create_detection_loaders(data_root, batch_size, num_workers, seed, image_si
         data_root, split="val", image_size=image_size, mode=Mode.DETR, return_uint8=True
     )
     workers = resolve_num_workers(num_workers)
-    common = {"batch_size": batch_size, "pin_memory": torch.cuda.is_available(), "collate_fn": _collate}
+    common = {"batch_size": batch_size, "pin_memory": torch.cuda.is_available(), "collate_fn": collate_detection_batch}
     if workers > 0:
         common.update({"num_workers": workers, "prefetch_factor": 2, "persistent_workers": True})
     train_loader = DataLoader(
@@ -79,41 +76,60 @@ def _create_detection_loaders(data_root, batch_size, num_workers, seed, image_si
     return train_loader, DataLoader(val_dataset, shuffle=False, **common)
 
 
-def _to_float(images: torch.Tensor, device: torch.device, color_jitter: bool = False) -> list[torch.Tensor]:
-    """uint8 batch to a list of float images in [0, 1] (what the detector expects), optionally color-jittered.
-
-    The photometric part of the augmentation runs here on the device: on the CPU workers the hue jitter alone costs
-    tens of milliseconds per image.
-    """
-    batch = images.to(device, non_blocking=True).float().div_(255)
-    return list(gpu_color_jitter(batch) if color_jitter else batch)
+def _resume(path: Path, cfg: FastRCNNConfig, model, optimizer) -> None:
+    state = load_checkpoint(path)
+    if state["config"] != asdict(cfg):
+        raise ValueError(f"{path} was trained with a different model config: {state['config']}")
+    model.load_state_dict(state["model"])
+    optimizer.load_state_dict(state["optimizer"])
 
 
-@torch.inference_mode()
-def evaluate(model, loader, device, image_size: int, num_classes: int, max_batches: int = -1) -> dict[str, float]:
-    """COCO-style AP / AP50 (fractions) on ``loader``; crowd regions are not part of the ground truth."""
-    model.eval()
-    detections, ground_truths = [], []
+def _train_epoch(
+    model,
+    loader,
+    optimizer,
+    scaler,
+    amp_context,
+    device,
+    epoch: int,
+    *,
+    total_steps: int,
+    steps_per_epoch: int,
+    warmup_iters: int,
+    learning_rate: float,
+    grad_clip: float,
+    augment: bool,
+) -> float:
+    """One training epoch; returns the mean loss."""
+    model.train()
+    running, steps_done = torch.zeros((), device=device), 0
     for step, (images, targets, _) in enumerate(loader):
-        if 0 <= max_batches <= step:
+        if step >= steps_per_epoch:
             break
-        for boxes, scores, labels in predict(model, _to_float(images, device)):
-            detections.append((boxes.cpu() / image_size, scores.cpu(), labels.cpu()))
-        for target in to_torchvision_targets(targets):
-            ground_truths.append((target["boxes"] / image_size, target["labels"] - 1))
-    return average_precision(detections, ground_truths, num_classes=num_classes)
+        global_step = epoch * steps_per_epoch + step
+        scale = warmup_cosine(global_step, warmup_iters, total_steps, min_ratio=0.0)
+        for group in optimizer.param_groups:
+            group["lr"] = learning_rate * scale
+
+        with amp_context:
+            losses = model(
+                images_to_float(images, device, color_jitter=augment), to_torchvision_targets(targets, device)
+            )
+        loss = sum(losses.values())
+
+        optimizer.zero_grad(set_to_none=True)
+        backward_step(loss, optimizer, scaler, model.parameters(), grad_clip)
+        running += loss.detach()  # no per-step host sync: the GPU keeps running ahead of the Python loop
+        steps_done += 1
+        if steps_done % _FINITE_CHECK_INTERVAL == 0 and not torch.isfinite(running):
+            raise FloatingPointError(f"non-finite loss before step {global_step + 1}")
+
+    if not torch.isfinite(running):
+        raise FloatingPointError(f"non-finite loss in epoch {epoch + 1}")
+    return running.item() / max(1, steps_done)
 
 
-def _build_optimizer(model, learning_rate: float, momentum: float, weight_decay: float):
-    params = [p for p in model.parameters() if p.requires_grad]
-    groups = [  # no weight decay on biases and normalization parameters
-        {"params": [p for p in params if p.ndim > 1], "weight_decay": weight_decay},
-        {"params": [p for p in params if p.ndim <= 1], "weight_decay": 0.0},
-    ]
-    return torch.optim.SGD(groups, lr=learning_rate, momentum=momentum)
-
-
-def train(  # noqa: C901
+def train(
     data_root: str,
     save_dir: str,
     cfg: FastRCNNConfig,
@@ -148,7 +164,7 @@ def train(  # noqa: C901
     if len(train_loader) == 0:
         raise ValueError(f"fewer training images than one batch of {batch_size}")
     model = build_fast_rcnn(cfg).to(device)
-    optimizer = _build_optimizer(model, learning_rate, momentum, weight_decay)
+    optimizer = build_sgd_optimizer(model, learning_rate, momentum, weight_decay)
     amp_context, scaler = build_amp(device, use_amp, amp_dtype)
 
     steps_per_epoch = len(train_loader) if max_steps < 0 else min(max_steps, len(train_loader))
@@ -156,49 +172,26 @@ def train(  # noqa: C901
     start_epoch = 0
     if latest is not None:
         start_epoch, path = latest
-        state = load_checkpoint(path)
-        if state["config"] != asdict(cfg):
-            raise ValueError(f"{path} was trained with a different model config: {state['config']}")
-        model.load_state_dict(state["model"])
-        optimizer.load_state_dict(state["optimizer"])
+        _resume(path, cfg, model, optimizer)
         logger.info("Resumed from %s (epoch %d)", path, start_epoch)
 
     for epoch in range(start_epoch, epochs):
-        model.train()
-        started, running, steps_done = time.time(), torch.zeros((), device=device), 0
-        for step, (images, targets, _) in enumerate(train_loader):
-            if step >= steps_per_epoch:
-                break
-            global_step = epoch * steps_per_epoch + step
-            scale = warmup_cosine(global_step, warmup_iters, total_steps, min_ratio=0.0)
-            for group in optimizer.param_groups:
-                group["lr"] = learning_rate * scale
-
-            with amp_context:
-                losses = model(_to_float(images, device, color_jitter=augment), to_torchvision_targets(targets, device))
-            loss = sum(losses.values())
-
-            optimizer.zero_grad(set_to_none=True)
-            if scaler is not None:
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-            else:
-                loss.backward()
-            if grad_clip > 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-            if scaler is not None:
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                optimizer.step()
-            running += loss.detach()  # no per-step host sync: the GPU keeps running ahead of the Python loop
-            steps_done += 1
-            if steps_done % _FINITE_CHECK_INTERVAL == 0 and not torch.isfinite(running):
-                raise FloatingPointError(f"non-finite loss before step {global_step + 1}")
-
-        if not torch.isfinite(running):
-            raise FloatingPointError(f"non-finite loss in epoch {epoch + 1}")
-        mean_loss = running.item() / max(1, steps_done)
+        started = time.time()
+        mean_loss = _train_epoch(
+            model,
+            train_loader,
+            optimizer,
+            scaler,
+            amp_context,
+            device,
+            epoch,
+            total_steps=total_steps,
+            steps_per_epoch=steps_per_epoch,
+            warmup_iters=warmup_iters,
+            learning_rate=learning_rate,
+            grad_clip=grad_clip,
+            augment=augment,
+        )
         message = f"epoch {epoch + 1}/{epochs} loss {mean_loss:.4f} ({time.time() - started:.0f}s)"
         if eval_ap_interval > 0 and ((epoch + 1) % eval_ap_interval == 0 or epoch + 1 == epochs):
             metrics = evaluate(model, val_loader, device, cfg.image_size, cfg.num_classes, max_batches=max_steps)

@@ -3,7 +3,7 @@ import random
 
 import pytest
 import torch
-from components.vit.detr_v2 import DetrV2, DetrV2Config, decode_detr_v2, position_embedding
+from components.detection.detr_v2 import DetrV2, DetrV2Config, decode_detr_v2, position_embedding
 from experiments.supervised_baselines.detr_v2 import detr_v2 as trainer
 from experiments.supervised_baselines.detr_v2.data import (
     AspectGroupedBatchSampler,

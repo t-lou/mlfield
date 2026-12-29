@@ -44,6 +44,11 @@ def _decode(source, transform: Callable | None):
     return transform(data) if transform else data
 
 
+def _open_binary(path: str | Path) -> io.BufferedReader:
+    """Open a file whose handle is cached by the caller (no context manager)."""
+    return open(path, "rb")
+
+
 class _ThreadedBatchMixin:
     """Add threaded batch loading to a dataset implementing ``_load_one``.
 
@@ -85,7 +90,7 @@ class _ThreadedBatchMixin:
         if handles is None:
             handles = local.handles = {}
         if archive_idx not in handles:
-            handles[archive_idx] = open(self._archives[archive_idx], "rb")  # noqa: SIM115
+            handles[archive_idx] = _open_binary(self._archives[archive_idx])
         return handles[archive_idx]
 
     def __getstate__(self):

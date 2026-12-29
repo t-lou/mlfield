@@ -96,21 +96,25 @@ def _offsets(part: S.Part, parent: np.ndarray, child: np.ndarray, normal: int, r
         if axis != wanted:  # a pair along the face normal makes no sense: use the other direction of the face
             key, axis = "u", u
         return [at(**{key: sign * room[axis]}) for sign in (-1, 1)]
-    count = max(part.count, 1)
-    if part.arrange == "row":
+    if part.arrange in ("row", "ring"):
+        count = max(part.count, 1)
+        if part.arrange == "ring":
+            radius = max(min(parent[u] - child[u], parent[v] - child[v]) / 2, 0)
+            angles = 2 * np.pi * np.arange(count) / count
+            return [at(u=radius * np.cos(a), v=radius * np.sin(a)) for a in angles]
         key, axis = ("u", u) if parent[u] >= parent[v] else ("v", v)
         spread = np.linspace(-room[axis], room[axis], count) if count > 1 else [0.0]
         return [at(**{key: float(x)}) for x in spread]
-    if part.arrange == "ring":
-        radius = max(min(parent[u] - child[u], parent[v] - child[v]) / 2, 0)
-        angles = 2 * np.pi * np.arange(count) / count
-        return [at(u=radius * np.cos(a), v=radius * np.sin(a)) for a in angles]
+    return [_aligned(part.align, room, normal)]
+
+
+def _aligned(align: str, room: np.ndarray, normal: int) -> np.ndarray:
     offset = np.zeros(3)
-    if part.align != "center":
-        axis, sign = ALIGN[part.align]
+    if align != "center":
+        axis, sign = ALIGN[align]
         if axis != normal:
             offset[axis] = sign * room[axis]
-    return [offset]
+    return offset
 
 
 def _repair(blueprint: S.Blueprint) -> tuple[list[S.Part], list[str]]:
@@ -195,24 +199,24 @@ def build_blueprint(blueprint: S.Blueprint, seed: int = 0) -> tuple[list[BuiltPa
     return built, notes
 
 
-def build_figure(figure: S.Figure, seed: int = 0) -> tuple[list[BuiltPart], list[str]]:
-    """A body from a skeleton. ``front`` is towards the viewer (-Y); mirrored entries are repeated on the -X side."""
-    notes: list[str] = []
-    joints: dict[str, np.ndarray] = {j.name: np.array([j.side, -j.front, j.up], float) for j in figure.joints}
-    flip = np.array([-1.0, 1.0, 1.0])
+_FLIP_X = np.array([-1.0, 1.0, 1.0])
 
-    def joint(name: str) -> np.ndarray:
-        if name not in joints:
-            raise ValueError(f"joint '{name}' is used but not listed in joints")
-        return joints[name]
 
-    bones = []  # (name, material, start point, end point, start radius, end radius)
+def _bones(figure: S.Figure, joint) -> list[tuple]:
+    """(name, material, start point, end point, start radius, end radius) per limb and mirrored limb."""
+    bones = []
     for index, limb in enumerate(figure.limbs):
         a, b = joint(limb.start), joint(limb.end)
         name = f"limb_{index + 1}_{limb.start}_{limb.end}"
         bones.append((name, limb.material, a, b, limb.start_radius, limb.end_radius))
         if limb.mirror and (abs(a[0]) > 1e-3 or abs(b[0]) > 1e-3):
-            bones.append((f"{name}_mirrored", limb.material, a * flip, b * flip, limb.start_radius, limb.end_radius))
+            mirrored = (f"{name}_mirrored", limb.material, a * _FLIP_X, b * _FLIP_X)
+            bones.append((*mirrored, limb.start_radius, limb.end_radius))
+    return bones
+
+
+def _blobs(figure: S.Figure, joint) -> list[tuple]:
+    """(name, blob, centre, size) per blob and mirrored blob."""
     blobs = []
     for index, blob in enumerate(figure.blobs):
         centre = joint(blob.at)
@@ -220,7 +224,22 @@ def build_figure(figure: S.Figure, seed: int = 0) -> tuple[list[BuiltPart], list
         name = f"blob_{index + 1}_{blob.at}"
         blobs.append((name, blob, centre, size))
         if blob.mirror and abs(centre[0]) > 1e-3:
-            blobs.append((f"{name}_mirrored", blob, centre * flip, size))
+            blobs.append((f"{name}_mirrored", blob, centre * _FLIP_X, size))
+    return blobs
+
+
+def build_figure(figure: S.Figure, seed: int = 0) -> tuple[list[BuiltPart], list[str]]:
+    """A body from a skeleton. ``front`` is towards the viewer (-Y); mirrored entries are repeated on the -X side."""
+    notes: list[str] = []
+    joints: dict[str, np.ndarray] = {j.name: np.array([j.side, -j.front, j.up], float) for j in figure.joints}
+
+    def joint(name: str) -> np.ndarray:
+        if name not in joints:
+            raise ValueError(f"joint '{name}' is used but not listed in joints")
+        return joints[name]
+
+    bones = _bones(figure, joint)
+    blobs = _blobs(figure, joint)
 
     built = []
     for name, material, a, b, ra, rb in bones:

@@ -3,10 +3,10 @@ import json
 
 import pytest
 import torch
-from components.cnn.yolo import YOLOv8
-from components.cnn.yolo_multitask import MultiTaskYOLO, decode_keypoint_scale
-from components.cnn.yolo_multitask_config import YOLOMultiTaskConfig
 from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset, Mode
+from components.detection.yolo import YOLOv8
+from components.detection.yolo_multitask import MultiTaskYOLO, decode_keypoint_scale
+from components.detection.yolo_multitask_config import YOLOMultiTaskConfig
 from components.utils.config import parse_config_args
 from experiments.supervised_baselines.yolo_multitask.losses import multitask_loss
 from experiments.supervised_baselines.yolo_multitask.train import build_dataset, collate_multitask, train

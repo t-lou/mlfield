@@ -1,8 +1,8 @@
 import torch
 from torchvision import transforms
 
+from components.self_supervised.dino_defs import DINOConfig
 from components.utils.logger import logger
-from components.vit.dino_defs import DINOConfig
 
 
 def _blur(res: int, p: float):

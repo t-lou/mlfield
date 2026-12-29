@@ -326,8 +326,8 @@ def test_ablations_cli_lists_and_prints_commands():
 
 
 def test_real_teacher_wrapper_gradient_path(tmp_path):
-    from components.vit.dino_defs import DINOConfig
-    from components.vit.dino_model import DINOModel
+    from components.self_supervised.dino_defs import DINOConfig
+    from components.self_supervised.dino_model import DINOModel
 
     from .config import SemanticConfig
     from .teacher import SemanticTeacher
@@ -433,8 +433,8 @@ def test_colorize_cli_runs_v1_and_v2_checkpoints(tmp_path):
 
 def test_trainer_with_real_teacher_class_and_semantic_losses(tmp_path):
     """No stub: SemanticTeacher + create_teacher_model + a tiny in-house DINO checkpoint."""
-    from components.vit.dino_defs import DINOConfig
-    from components.vit.dino_model import DINOModel
+    from components.self_supervised.dino_defs import DINOConfig
+    from components.self_supervised.dino_model import DINOModel
 
     dino = DINOConfig(
         embed_dim=192, depth=1, num_heads=3, teacher_base_res=32, out_dim=4, hidden_dim=8, bottleneck_dim=4
@@ -457,8 +457,8 @@ def test_trainer_with_real_teacher_class_and_semantic_losses(tmp_path):
 
 
 def test_teacher_recompute_grad_gives_the_same_gradients(tmp_path):
-    from components.vit.dino_defs import DINOConfig
-    from components.vit.dino_model import DINOModel
+    from components.self_supervised.dino_defs import DINOConfig
+    from components.self_supervised.dino_model import DINOModel
 
     from .config import SemanticConfig
     from .teacher import SemanticTeacher

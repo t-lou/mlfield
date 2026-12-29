@@ -64,24 +64,24 @@ from dataclasses import dataclass
 
 import numpy as np
 import torch
-from components.semi_detr.checkpoint import read_run_config, validate_resume_architecture
-from components.semi_detr.detr_adapter import DeTrAdapter
-from components.semi_detr.semi_detr_data import LabeledDataset, UnlabeledDataset
-from components.semi_detr.semi_detr_defs import SemiDETRConfig, Stage
-from components.semi_detr.semi_detr_transform import SemiTransform
-from components.utils.config import parse_config_args
-from components.utils.logger import logger
-from components.utils.run import setup_run
-from experiments.mixed_pl.model import MeanTeacher, MixedPseudoLabels
-from experiments.semi_detr.semi_detr_trainer import SemiDETRTrainer
-from experiments.semi_detr.train import (
-    _COCOLabeledBase,
+from components.semi_detr.builders import (
+    COCOLabeledBase,
     build_datasets,
     build_detr,
     build_evaluator,
     build_labeled_base,
     configure_detr_loss,
 )
+from components.semi_detr.checkpoint import read_run_config, validate_resume_architecture
+from components.semi_detr.detr_adapter import DeTrAdapter
+from components.semi_detr.semi_detr_data import LabeledDataset, UnlabeledDataset
+from components.semi_detr.semi_detr_defs import SemiDETRConfig, Stage
+from components.semi_detr.semi_detr_transform import SemiTransform
+from components.semi_detr.trainer import SemiDETRTrainer
+from components.utils.config import parse_config_args
+from components.utils.logger import logger
+from components.utils.run import setup_run
+from experiments.mixed_pl.model import MeanTeacher, MixedPseudoLabels
 from torch.utils.data import Dataset, Subset, WeightedRandomSampler
 
 
@@ -109,7 +109,7 @@ def labeled_repeat_factors(dataset: Dataset, power: float) -> torch.Tensor:
     if power == 0:
         return torch.ones(len(dataset), dtype=torch.float64)
     base = dataset.dataset if isinstance(dataset, Subset) else dataset
-    if not isinstance(base, _COCOLabeledBase):
+    if not isinstance(base, COCOLabeledBase):
         raise TypeError("Expected a COCO labeled dataset to compute repeat factors")
     indices = dataset.indices if isinstance(dataset, Subset) else range(len(dataset))
     categories = [base.dataset.get_category_indices(int(i)) for i in indices]

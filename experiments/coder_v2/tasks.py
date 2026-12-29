@@ -131,6 +131,15 @@ class TaskManager:
         task = self.get(task_id)
         if status == task.status:
             return task
+        self._check_transition(task, status, evidence)
+        if status == COMPLETED:
+            task.verification = evidence
+        task.history.append({"from": task.status, "to": status, "reason": reason, "time": time.time()})
+        task.status, task.updated = status, time.time()
+        self._propagate(task, status, reason)
+        return task
+
+    def _check_transition(self, task: Task, status: str, evidence: list[dict] | None) -> None:
         if status not in TRANSITIONS:
             raise TaskError(f"unknown status {status}")
         if status not in TRANSITIONS[task.status]:
@@ -138,16 +147,16 @@ class TaskManager:
         if status == COMPLETED:
             if not evidence or not all(e.get("ok") for e in evidence):
                 raise TaskError("completion needs passing verification evidence of this task")
-            if any(c.status not in (COMPLETED, CANCELLED) for c in self.children(task_id)):
+            if any(c.status not in (COMPLETED, CANCELLED) for c in self.children(task.id)):
                 raise TaskError("subtasks are still open")
-            task.verification = evidence
-        task.history.append({"from": task.status, "to": status, "reason": reason, "time": time.time()})
-        task.status, task.updated = status, time.time()
+
+    def _propagate(self, task: Task, status: str, reason: str) -> None:
+        """What a new status means for the task itself and for others."""
         if status == FAILED:
             task.error = reason
             task.retries += 1
         if status == CANCELLED:
-            for child in self.children(task_id):
+            for child in self.children(task.id):
                 if child.status not in (COMPLETED, CANCELLED):
                     self.update(child.id, CANCELLED, "parent cancelled")
         if status == COMPLETED:  # tasks that waited only for this one can start
@@ -155,7 +164,6 @@ class TaskManager:
                 if other.status == PENDING and other.dependencies and all(
                         self.get(d).status == COMPLETED for d in other.dependencies):  # fmt: skip
                     self.update(other.id, READY, "dependencies completed")
-        return task
 
     def next_ready(self) -> Task | None:
         """The open task to work on: dependencies done, no open children; priority, then age."""

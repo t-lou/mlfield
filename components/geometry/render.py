@@ -141,7 +141,7 @@ def render(
             alpha = np.ones(len(hit))
             part = owner[face]
             visible[hit] = part
-            for i, (mesh, material) in enumerate(parts):
+            for i, (_, material) in enumerate(parts):
                 sel = part == i
                 if not sel.any():
                     continue

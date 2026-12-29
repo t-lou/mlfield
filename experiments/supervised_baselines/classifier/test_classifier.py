@@ -3,16 +3,16 @@ from dataclasses import asdict
 import pytest
 import torch
 import torch.nn as nn
-from components.dataset.classifier_dataset import make_classifier_datasets
-from experiments.supervised_baselines.classifier import classifier
-from experiments.supervised_baselines.classifier.classifier_model import (
+from components.classification.classifier_model import (
     ClassifierConfig,
     _replace_last_linear,
     build_classifier,
     load_classifier,
     preprocess,
 )
-from experiments.supervised_baselines.training_utils import epoch_checkpoint_path, latest_epoch_checkpoint
+from components.dataset.classifier_dataset import make_classifier_datasets
+from components.utils.epoch_checkpoints import epoch_checkpoint_path, latest_epoch_checkpoint
+from experiments.supervised_baselines.classifier import classifier
 from PIL import Image
 
 SIZE = 32

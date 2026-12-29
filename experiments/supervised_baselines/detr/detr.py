@@ -21,12 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # project root -> 
 import argparse
 
 import torch
-from components.utils.config import parse_config_args
-from components.utils.device import get_device
-from components.utils.logger import logger
-from components.utils.run import setup_run
-from components.utils.sampler import EPOCH_SEED_STEP
-from components.vit.detr import (
+from components.detection.detr import (
     DeTr,
     DetrArchConfig,
     DetrVariant,
@@ -38,11 +33,17 @@ from components.vit.detr import (
     _resolve_training_recipe,
     _restore_training_state,
 )
-from components.vit.detr import (
+from components.detection.detr import (
     _load_teacher_model as _component_load_teacher_model,
 )
-from components.vit.detr_train_config import DetrTrainConfig
-from components.vit.teacher_models import create_teacher_model
+from components.detection.detr_train_config import DetrTrainConfig
+from components.distillation.teacher_models import create_teacher_model
+from components.utils.config import parse_config_args
+from components.utils.device import get_device
+from components.utils.logger import logger
+from components.utils.run import setup_run
+from components.utils.sampler import EPOCH_SEED_STEP
+from components.utils.train_utils import backward_step
 from experiments.supervised_baselines.detr.evaluation import EvaluationDetector, build_evaluator
 
 
@@ -57,7 +58,123 @@ def _load_teacher_model(teacher_model_name, teacher_checkpoint_path, teacher_var
     )
 
 
-def train(  # noqa: C901
+_VARIANTS = {"s": DetrVariant.S, "m": DetrVariant.M, "l": DetrVariant.L, "xl": DetrVariant.XL}
+
+
+def _validate_run(learning_rate, eval_map_every: int, epochs: int, start_epoch: int, batch_size: int) -> None:
+    if learning_rate is not None and not 0 < learning_rate < float("inf"):
+        raise ValueError("learning_rate must be finite and positive")
+    if eval_map_every < 0:
+        raise ValueError("eval_map_every must be non-negative")
+    if epochs < 1 or start_epoch < 0 or batch_size < 1:
+        raise ValueError("epochs and batch_size must be positive; start_epoch must be non-negative")
+
+
+def _validate_model(variant: str, distill_weight: float, teacher_input_size, image_size: int) -> DetrVariant:
+    """Check the model settings and return the variant."""
+    if not 0 <= distill_weight < float("inf"):
+        raise ValueError("distill_weight must be finite and non-negative")
+    if teacher_input_size is not None and teacher_input_size < 1:
+        raise ValueError("teacher_input_size must be positive")
+    if variant.lower() not in _VARIANTS:
+        raise ValueError(f"Invalid variant '{variant}'. Choices: {list(_VARIANTS.keys())}")
+    if image_size < 16 or image_size % 16:
+        raise ValueError("image_size must be a positive multiple of 16")
+    return _VARIANTS[variant.lower()]
+
+
+def _log_setup(variant: str, teacher_model, arch: DetrArchConfig, recipe: str, optimizer) -> None:
+    if teacher_model is None:
+        logger.info(f"Training DETR-{variant} (no teacher) - baseline")
+    else:
+        logger.info(f"Training DETR-{variant} with {teacher_model.model_name} teacher")
+        logger.info("  Distillation enabled; compare against the no-teacher baseline to measure its benefit")
+
+    if arch.deformable:
+        logger.info(
+            "Deformable attention: %d levels, %d points, box_refine=%s, aux_loss=%s",
+            arch.deformable_levels,
+            arch.deformable_points,
+            arch.box_refine,
+            arch.aux_loss,
+        )
+    logger.info("Training recipe: %s; learning rate: %.2g", recipe, optimizer.param_groups[0]["lr"])
+    if recipe == "legacy":
+        logger.warning(
+            "Legacy DETR uses SGD, background weight 1 and coordinate-mean L1; "
+            "a low loss can hide foreground collapse. Prefer a fresh --recipe improved run."
+        )
+
+
+def _train_epoch(
+    model,
+    loader,
+    criterion,
+    optimizer,
+    scaler,
+    device,
+    *,
+    image_size: int,
+    amp_enabled: bool,
+    amp_dtype: torch.dtype,
+    clip: bool,
+    distill_weight: float,
+) -> torch.Tensor:
+    """One epoch; returns the summed (total, detection, distillation) losses."""
+    totals = torch.zeros(3, device=device)
+    for images, targets, _ in loader:
+        images = images.to(device, non_blocking=True)
+        targets = [_criterion_targets(t, image_size, device) for t in targets]
+
+        optimizer.zero_grad(set_to_none=True)
+
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
+            predictions, distill_loss = model(images)
+
+        # Matching (Hungarian assignment) and GIoU are precision-sensitive, so run
+        # the loss computation in fp32 even though the model forward ran under AMP.
+        predictions_fp32 = _outputs_to_float(predictions)
+        detection_loss = criterion(predictions_fp32, targets)["loss"]
+        loss = detection_loss + distill_weight * distill_loss.float()
+
+        backward_step(loss, optimizer, scaler, model.parameters(), 0.1 if clip else 0.0)
+        totals += torch.stack((loss.detach(), detection_loss.detach(), distill_loss.detach()))
+    return totals
+
+
+def _log_epoch(epoch: int, epochs: int, train_losses, val_losses, metrics, diagnostics) -> None:
+    train_loss, train_detection_loss, train_distill_loss = train_losses
+    val_loss, val_detection_loss, val_distill_loss, val_match_rate = val_losses
+    ap_text = f" | AP50={metrics['map50']:.4f} AP={metrics['map']:.4f}" if metrics is not None else ""
+    logger.info(
+        f"Epoch {epoch + 1}/{epochs} | "
+        f"train_loss={train_loss:.4f} (det={train_detection_loss:.4f}, dist={train_distill_loss:.4f}) | "
+        f"val_loss={val_loss:.4f} (det={val_detection_loss:.4f}, dist={val_distill_loss:.4f}) | "
+        f"val_foreground_rate_proxy={val_match_rate:.4f}{ap_text}"
+    )
+    _log_diagnostics(diagnostics)
+
+
+def _log_diagnostics(diagnostics: dict) -> None:
+    logger.info(
+        "Validation components | CE=%.4f L1=%.4f GIoU=%.4f | "
+        "foreground_CE=%.4f background_CE=%.4f matched_accuracy=%.4f",
+        diagnostics["ce"],
+        diagnostics["bbox"],
+        diagnostics["giou"],
+        diagnostics["foreground_ce"],
+        diagnostics["background_ce"],
+        diagnostics["matched_accuracy"],
+    )
+
+
+def _save_atomically(state: dict, path: Path) -> None:
+    temporary = path.with_name(path.name + ".tmp")
+    torch.save(state, temporary)
+    temporary.replace(path)
+
+
+def train(
     data_root: str = "./data/kaggle/coco/coco2017/",
     variant: str = "s",
     teacher_model_name: str = "none",
@@ -138,31 +255,10 @@ def train(  # noqa: C901
     """
 
     torch.manual_seed(seed)
-    if learning_rate is not None and not 0 < learning_rate < float("inf"):
-        raise ValueError("learning_rate must be finite and positive")
-    if eval_map_every < 0:
-        raise ValueError("eval_map_every must be non-negative")
-    if epochs < 1 or start_epoch < 0 or batch_size < 1:
-        raise ValueError("epochs and batch_size must be positive; start_epoch must be non-negative")
+    _validate_run(learning_rate, eval_map_every, epochs, start_epoch, batch_size)
     recipe = _resolve_training_recipe(recipe, save_dir, start_epoch)
-    if not 0 <= distill_weight < float("inf"):
-        raise ValueError("distill_weight must be finite and non-negative")
-    if teacher_input_size is not None and teacher_input_size < 1:
-        raise ValueError("teacher_input_size must be positive")
+    detr_variant = _validate_model(variant, distill_weight, teacher_input_size, image_size)
 
-    # Map variant string to DetrVariant enum
-    variant_map = {
-        "s": DetrVariant.S,
-        "m": DetrVariant.M,
-        "l": DetrVariant.L,
-        "xl": DetrVariant.XL,
-    }
-    if variant.lower() not in variant_map:
-        raise ValueError(f"Invalid variant '{variant}'. Choices: {list(variant_map.keys())}")
-    detr_variant = variant_map[variant.lower()]
-
-    if image_size < 16 or image_size % 16:
-        raise ValueError("image_size must be a positive multiple of 16")
     num_classes = 80
     device = get_device()
 
@@ -224,26 +320,7 @@ def train(  # noqa: C901
         )
         eval_model = EvaluationDetector(model)
 
-    if teacher_model is None:
-        logger.info(f"Training DETR-{variant} (no teacher) - baseline")
-    else:
-        logger.info(f"Training DETR-{variant} with {teacher_model.model_name} teacher")
-        logger.info("  Distillation enabled; compare against the no-teacher baseline to measure its benefit")
-
-    if arch.deformable:
-        logger.info(
-            "Deformable attention: %d levels, %d points, box_refine=%s, aux_loss=%s",
-            deformable_levels,
-            deformable_points,
-            box_refine,
-            aux_loss,
-        )
-    logger.info("Training recipe: %s; learning rate: %.2g", recipe, optimizer.param_groups[0]["lr"])
-    if recipe == "legacy":
-        logger.warning(
-            "Legacy DETR uses SGD, background weight 1 and coordinate-mean L1; "
-            "a low loss can hide foreground collapse. Prefer a fresh --recipe improved run."
-        )
+    _log_setup(variant, teacher_model, arch, recipe, optimizer)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=start_epoch + epochs)
     _restore_training_state(model, optimizer, scaler, save_dir, start_epoch, device, scheduler)
     if start_epoch + epochs > scheduler.T_max:
@@ -261,30 +338,19 @@ def train(  # noqa: C901
         model.train()
         if set_epoch is not None:
             set_epoch(epoch)
-        totals = torch.zeros(3, device=device)
-
-        for images, targets, _ in train_loader:
-            images = images.to(device, non_blocking=True)
-            targets = [_criterion_targets(t, image_size, device) for t in targets]
-
-            optimizer.zero_grad(set_to_none=True)
-
-            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
-                predictions, distill_loss = model(images)
-
-            # Matching (Hungarian assignment) and GIoU are precision-sensitive, so run
-            # the loss computation in fp32 even though the model forward ran under AMP.
-            predictions_fp32 = _outputs_to_float(predictions)
-            detection_loss = criterion(predictions_fp32, targets)["loss"]
-            loss = detection_loss + distill_weight * distill_loss.float()
-
-            scaler.scale(loss).backward()
-            if recipe == "improved":
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 0.1)
-            scaler.step(optimizer)
-            scaler.update()
-            totals += torch.stack((loss.detach(), detection_loss.detach(), distill_loss.detach()))
+        totals = _train_epoch(
+            model,
+            train_loader,
+            criterion,
+            optimizer,
+            scaler,
+            device,
+            image_size=image_size,
+            amp_enabled=amp_enabled,
+            amp_dtype=amp_dtype,
+            clip=recipe == "improved",
+            distill_weight=distill_weight,
+        )
 
         if len(train_loader) == 0:
             raise RuntimeError("Training loader produced no batches")
@@ -307,27 +373,17 @@ def train(  # noqa: C901
         if evaluator is not None and ((epoch + 1) % eval_map_every == 0 or epoch_rel + 1 == epochs):
             eval_model.eval()
             metrics = evaluator(eval_model)
-        ap_text = f" | AP50={metrics['map50']:.4f} AP={metrics['map']:.4f}" if metrics is not None else ""
-        logger.info(
-            f"Epoch {epoch + 1}/{epochs} | "
-            f"train_loss={train_loss:.4f} (det={train_detection_loss:.4f}, dist={train_distill_loss:.4f}) | "
-            f"val_loss={val_loss:.4f} (det={val_detection_loss:.4f}, dist={val_distill_loss:.4f}) | "
-            f"val_foreground_rate_proxy={val_match_rate:.4f}{ap_text}"
-        )
-        logger.info(
-            "Validation components | CE=%.4f L1=%.4f GIoU=%.4f | "
-            "foreground_CE=%.4f background_CE=%.4f matched_accuracy=%.4f",
-            diagnostics["ce"],
-            diagnostics["bbox"],
-            diagnostics["giou"],
-            diagnostics["foreground_ce"],
-            diagnostics["background_ce"],
-            diagnostics["matched_accuracy"],
+        _log_epoch(
+            epoch,
+            epochs,
+            (train_loss, train_detection_loss, train_distill_loss),
+            (val_loss, val_detection_loss, val_distill_loss, val_match_rate),
+            metrics,
+            diagnostics,
         )
 
         checkpoint_path = Path(save_dir) / f"epoch_{epoch + 1:03d}.pth"
-        temporary_path = checkpoint_path.with_name(checkpoint_path.name + ".tmp")
-        torch.save(
+        _save_atomically(
             {
                 "epoch": epoch + 1,
                 "model_state_dict": model.state_dict(),
@@ -358,9 +414,8 @@ def train(  # noqa: C901
                     "category_ids": train_loader.dataset.category_ids,
                 },
             },
-            temporary_path,
+            checkpoint_path,
         )
-        temporary_path.replace(checkpoint_path)
 
 
 def main():

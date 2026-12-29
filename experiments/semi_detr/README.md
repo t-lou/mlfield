@@ -1,15 +1,17 @@
 # Semi-DETR
 
 Semi-supervised DETR with an EMA teacher and pseudo labels (`components/semi_detr`), using the fixed-resolution DETR of
-`components/vit/detr.py`. Run from the repository root.
+`components/detection/detr.py`. Run from the repository root.
 
 | Entry point | Purpose |
 | --- | --- |
 | `train.py` | training with burn-in, EMA teacher and COCO val2017 mAP (`--eval-interval`, `--eval-batch-size`) |
 | `eval_semi_detr_pseudo.py` | quality of the teacher's pseudo labels against ground truth (`--score-thr`, `--sweep`) |
 | `export_semi_detr.py` | export a checkpoint |
-| `semi_detr_trainer.py`, `evaluation.py` | trainer and COCO evaluation used by `train.py` |
 | `smoke_test.py` | quick end-to-end check on small inputs |
+
+The trainer, COCO evaluation and model / dataset builders are in `components/semi_detr` (`trainer.py`, `evaluation.py`,
+`builders.py`), shared with `mixed_pl` and `efficient_teacher`.
 
 ```bash
 python experiments/semi_detr/train.py --data-root ./data/coco --labeled-ratio 0.1

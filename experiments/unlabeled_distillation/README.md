@@ -105,7 +105,7 @@ These show whether the student tracks the teacher; they do not replace k-NN / li
 ## Tests
 
 ```bash
-python -m pytest -q experiments/unlabeled_distillation components/vit/test_teacher_tokens.py
+python -m pytest -q experiments/unlabeled_distillation components/distillation/test_teacher_tokens.py
 ```
 
 They run on CPU with a fake teacher (including a complete 2-epoch training run with resume, and a 2-process DDP check). They

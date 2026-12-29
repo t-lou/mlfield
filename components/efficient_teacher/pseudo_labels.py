@@ -1,6 +1,6 @@
 """Teacher predictions -> pseudo boxes (the NMS step in front of the Pseudo Label Assigner).
 
-``components.cnn.yolo.decode_predictions`` returns only the product score, on the CPU; the assigner also needs the
+``components.detection.yolo.decode_predictions`` returns only the product score, on the CPU; the assigner also needs the
 objectness of every kept box, and the loss wants the result on the device.
 """
 
@@ -10,7 +10,7 @@ import torch
 from torch import Tensor
 from torchvision.ops import nms
 
-from components.cnn.yolo import _decode_scale, _reshape_yolo_prediction
+from components.detection.yolo import _decode_scale, _reshape_yolo_prediction
 
 
 @torch.no_grad()

@@ -126,35 +126,70 @@ def load_config(path: str | None = None, preset: str | None = None, overrides: l
     return cfg
 
 
+def _rules(cfg: ColorizationConfigV3):
+    """(violated, message) per rule, evaluated one after the other."""
+    yield (
+        cfg.model.patch_size != 1,
+        "v3 needs model.patch_size=1: upsampled outputs cannot represent per-pixel velocity",
+    )
+    yield (
+        cfg.loss.kind not in LOSS_KINDS,
+        f"loss.kind must be one of {LOSS_KINDS}, got {cfg.loss.kind!r}",
+    )
+    yield (
+        cfg.loss.bin_stride not in (1, 2, 4, 8),
+        "loss.bin_stride must be 1, 2, 4 or 8",
+    )
+    yield (
+        not 0 <= cfg.flow.bin_guidance <= 1,
+        "flow.bin_guidance must be in [0, 1]",
+    )
+    yield (
+        cfg.loss.perceptual_weight > 0 and cfg.semantic.teacher == "none",
+        "loss.perceptual_weight > 0 needs semantic.teacher (and .checkpoint)",
+    )
+    yield (
+        cfg.flow.prediction not in ("v", "x"),
+        "flow.prediction must be 'v' or 'x'",
+    )
+    yield (
+        not 0 < cfg.flow.x_floor < 1,
+        "flow.x_floor must be in (0, 1)",
+    )
+    yield (
+        not 0 <= cfg.flow.cond_dropout < 1,
+        "flow.cond_dropout must be in [0, 1)",
+    )
+    yield (
+        cfg.flow.guidance_scale < 0 or (cfg.flow.guidance_scale != 1 and cfg.flow.cond_dropout == 0),
+        "flow.guidance_scale != 1 needs a network trained with flow.cond_dropout > 0",
+    )
+    yield (
+        cfg.model.semantic_input and cfg.semantic.teacher == "none",
+        "model.semantic_input needs semantic.teacher (and .checkpoint)",
+    )
+    yield (
+        cfg.loss.repa_weight > 0 and cfg.semantic.teacher == "none",
+        "loss.repa_weight > 0 needs semantic.teacher (and .checkpoint)",
+    )
+    yield (
+        cfg.loss.repa_weight < 0 or cfg.loss.colorfulness_weight < 0 or cfg.loss.repa_stop_step < 0,
+        "loss.repa_weight, loss.colorfulness_weight and loss.repa_stop_step must be >= 0",
+    )
+    yield (
+        cfg.loss.colorfulness_mode not in ("deficit", "absolute"),
+        "loss.colorfulness_mode must be 'deficit' or 'absolute'",
+    )
+    yield (
+        cfg.flow.num_samples < 1 or min(cfg.flow.sample_steps, cfg.flow.val_sample_steps) < 1,
+        "flow.num_samples, flow.sample_steps and flow.val_sample_steps must be >= 1",
+    )
+
+
 def validate(cfg: ColorizationConfigV3):
-    if cfg.model.patch_size != 1:
-        raise ValueError("v3 needs model.patch_size=1: upsampled outputs cannot represent per-pixel velocity")
-    if cfg.loss.kind not in LOSS_KINDS:
-        raise ValueError(f"loss.kind must be one of {LOSS_KINDS}, got {cfg.loss.kind!r}")
-    if cfg.loss.bin_stride not in (1, 2, 4, 8):
-        raise ValueError("loss.bin_stride must be 1, 2, 4 or 8")
-    if not 0 <= cfg.flow.bin_guidance <= 1:
-        raise ValueError("flow.bin_guidance must be in [0, 1]")
-    if cfg.loss.perceptual_weight > 0 and cfg.semantic.teacher == "none":
-        raise ValueError("loss.perceptual_weight > 0 needs semantic.teacher (and .checkpoint)")
-    if cfg.flow.prediction not in ("v", "x"):
-        raise ValueError("flow.prediction must be 'v' or 'x'")
-    if not 0 < cfg.flow.x_floor < 1:
-        raise ValueError("flow.x_floor must be in (0, 1)")
-    if not 0 <= cfg.flow.cond_dropout < 1:
-        raise ValueError("flow.cond_dropout must be in [0, 1)")
-    if cfg.flow.guidance_scale < 0 or (cfg.flow.guidance_scale != 1 and cfg.flow.cond_dropout == 0):
-        raise ValueError("flow.guidance_scale != 1 needs a network trained with flow.cond_dropout > 0")
-    if cfg.model.semantic_input and cfg.semantic.teacher == "none":
-        raise ValueError("model.semantic_input needs semantic.teacher (and .checkpoint)")
-    if cfg.loss.repa_weight > 0 and cfg.semantic.teacher == "none":
-        raise ValueError("loss.repa_weight > 0 needs semantic.teacher (and .checkpoint)")
-    if cfg.loss.repa_weight < 0 or cfg.loss.colorfulness_weight < 0 or cfg.loss.repa_stop_step < 0:
-        raise ValueError("loss.repa_weight, loss.colorfulness_weight and loss.repa_stop_step must be >= 0")
-    if cfg.loss.colorfulness_mode not in ("deficit", "absolute"):
-        raise ValueError("loss.colorfulness_mode must be 'deficit' or 'absolute'")
-    if cfg.flow.num_samples < 1 or min(cfg.flow.sample_steps, cfg.flow.val_sample_steps) < 1:
-        raise ValueError("flow.num_samples, flow.sample_steps and flow.val_sample_steps must be >= 1")
+    for violated, message in _rules(cfg):
+        if violated:
+            raise ValueError(message)
 
 
 save_config = dump_yaml  # creates the parent directory

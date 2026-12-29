@@ -473,6 +473,25 @@ def _smoke_test_invalid_inputs(model, teacher, imgs, labels):
         pass
 
 
+def ln(z, n):
+    return F.layer_norm(z, (z.shape[-1],), n.weight, n.bias, 1e-6)
+
+
+def _reference_forward(m, x):
+    """Independent plain-torch reference of the architecture (explicit softmax attention, LayerNorm eps 1e-6)."""
+    b = x.shape[0]
+    t = m.patch_embed.proj(x).flatten(2).transpose(1, 2)
+    t = torch.cat([m.cls_token.expand(b, -1, -1), m.dist_token.expand(b, -1, -1), t], 1) + m.pos_embed
+    for blk in m.blocks:
+        h = ln(t, blk.norm1)
+        q, k, v = blk.qkv(h).reshape(b, -1, 3, blk.num_heads, blk.head_dim).permute(2, 0, 3, 1, 4)
+        a = ((q @ k.transpose(-2, -1)) * blk.head_dim**-0.5).softmax(-1)
+        t = t + blk.proj((a @ v).transpose(1, 2).reshape(b, -1, m.embed_dim))
+        t = t + blk.mlp[3](F.gelu(blk.mlp[0](ln(t, blk.norm2))))
+    t = ln(t, m.norm)
+    return (m.head(t[:, 0]) + m.head_dist(t[:, 1])) / 2
+
+
 def _smoke_test():
     torch.manual_seed(0)
 
@@ -609,24 +628,9 @@ def _smoke_test():
     assert sum(len(g["params"]) for g in groups) == len(list(ref.parameters()))
     assert all(p.ndim >= 2 for p in groups[0]["params"]) and any(q is ref.pos_embed for q in groups[1]["params"])
 
-    # independent plain-torch reference of the architecture (explicit softmax attention, LayerNorm eps 1e-6)
-    def reference(m, x):
-        b = x.shape[0]
-        t = m.patch_embed.proj(x).flatten(2).transpose(1, 2)
-        t = torch.cat([m.cls_token.expand(b, -1, -1), m.dist_token.expand(b, -1, -1), t], 1) + m.pos_embed
-        ln = lambda z, n: F.layer_norm(z, (z.shape[-1],), n.weight, n.bias, 1e-6)  # noqa: E731
-        for blk in m.blocks:
-            h = ln(t, blk.norm1)
-            q, k, v = blk.qkv(h).reshape(b, -1, 3, blk.num_heads, blk.head_dim).permute(2, 0, 3, 1, 4)
-            a = ((q @ k.transpose(-2, -1)) * blk.head_dim**-0.5).softmax(-1)
-            t = t + blk.proj((a @ v).transpose(1, 2).reshape(b, -1, m.embed_dim))
-            t = t + blk.mlp[3](F.gelu(blk.mlp[0](ln(t, blk.norm2))))
-        t = ln(t, m.norm)
-        return (m.head(t[:, 0]) + m.head_dist(t[:, 1])) / 2
-
     ref_model = deit_tiny(num_classes=10).eval()
     with torch.no_grad():
-        assert torch.allclose(ref_model(imgs), reference(ref_model, imgs), atol=1e-4, rtol=1e-4)
+        assert torch.allclose(ref_model(imgs), _reference_forward(ref_model, imgs), atol=1e-4, rtol=1e-4)
 
     # timm-style key names convert to ours
     timm_like = {

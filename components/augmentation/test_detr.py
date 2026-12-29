@@ -6,7 +6,7 @@ from PIL import Image
 from torchvision.transforms import v2
 
 from components.augmentation.detr import DETRTrainingAugmentation
-from components.vit.detr import _create_detection_loaders
+from components.detection.detr import _create_detection_loaders
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.uint8])

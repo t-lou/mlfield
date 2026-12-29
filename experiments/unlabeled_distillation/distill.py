@@ -25,10 +25,10 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from components.distillation.teacher_models import create_teacher_model
 from components.utils.logger import logger
 from components.utils.run import setup_run
 from components.vit.deit import deit_base, deit_small, deit_tiny
-from components.vit.teacher_models import create_teacher_model
 
 from .common import (
     build_loader,
@@ -211,7 +211,7 @@ def _export_student(model: DistillationModel, cfg: DistillationConfig, path: Pat
     save_atomic({"student": model.student.state_dict(), "config": asdict(cfg), "epoch": epoch}, path)
 
 
-def train(cfg: DistillationConfig):  # noqa: C901
+def train(cfg: DistillationConfig):
     ctx = setup_distributed()
     seed = cfg.seed + ctx.rank  # different augmentation streams per rank
     torch.manual_seed(seed)

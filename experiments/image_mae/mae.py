@@ -32,15 +32,15 @@ import torch
 from components.augmentation.image_transforms import center_crop_transform, random_crop_transform
 from components.dataset.image_only_dataset import ImageOnlyDataset
 from components.definitions.train_config import TrainConfig
+from components.self_supervised.mae import MAE
+from components.self_supervised.mae_defs import MAE_MINI_CONFIG, MAEConfig
 from components.utils.config import load_yaml
 from components.utils.fps_logger import FpsLogger
 from components.utils.logger import logger
 from components.utils.onnx_export import export_onnx
 from components.utils.run import setup_run
-from components.utils.train_utils import build_adamw, build_amp
+from components.utils.train_utils import backward_step, build_adamw, build_amp
 from components.vit.deformable_attention import set_deformable_impl
-from components.vit.mae import MAE
-from components.vit.mae_defs import MAE_MINI_CONFIG, MAEConfig
 from components.vit.vit_config import add_encoder_attention_args, apply_encoder_attention_args
 from torch.utils.data import DataLoader
 from torchvision import datasets, transforms
@@ -287,7 +287,81 @@ def _load_optimizer_state(checkpoint_path: Path, optimizer: torch.optim.Optimize
     return True
 
 
-def train(  # noqa: C901
+def _build_loader(config: MAEConfig, data_root: str, mini: bool):
+    if mini:
+        return make_cifar10_dataloader(
+            root="./data/cifar10",
+            train_config=config.train_config,
+        )
+    else:
+        dataset_specs = getattr(config, "datasets", None) or []
+        if dataset_specs:
+            return make_dataloader_from_dataset_specs(
+                dataset_specs=list(dataset_specs),
+                train_config=config.train_config,
+                image_size=config.image_size,
+            )
+        else:
+            return make_dataloader_from_classification_dataset(
+                data_dirs=[data_root],
+                train_config=config.train_config,
+                image_size=config.image_size,
+            )
+
+
+def _steps_per_epoch(loader, steps: int) -> int:
+    try:
+        steps_per_epoch = len(loader)
+    except TypeError:
+        steps_per_epoch = max(steps, 1)
+    return min(steps_per_epoch, steps) if steps >= 0 else steps_per_epoch
+
+
+def _train_epoch(
+    model: MAE,
+    loader,
+    optimizer: torch.optim.Optimizer,
+    scaler,
+    amp_context,
+    device,
+    config: MAEConfig,
+    *,
+    steps: int,
+    global_step: int,
+    total_steps: int,
+    warmup_steps: int,
+    warmup: bool,
+    fps_logger: FpsLogger,
+):
+    """One epoch of at most ``steps`` batches; returns (loss sum, steps run, last lr, last pred, last target)."""
+    pred = target = None
+    loss_sum = torch.zeros((), device=device)
+    num_steps = 0
+    lr = config.learning_rate
+
+    for step, batch in enumerate(loader, start=1):
+        imgs = batch[0] if isinstance(batch, (tuple, list)) else batch
+        imgs = imgs.to(device, non_blocking=True)
+
+        lr = lr_at_step(global_step + num_steps, total_steps, warmup_steps, config, warmup=warmup)
+        for group in optimizer.param_groups:
+            group["lr"] = lr
+
+        optimizer.zero_grad(set_to_none=True)
+        with amp_context:
+            loss, pred, target, mask = model(imgs)
+        backward_step(loss, optimizer, scaler, model.parameters(), config.grad_clip)
+
+        fps_logger.tick()
+        loss_sum += loss.detach().float()  # no host sync inside the loop
+        num_steps += 1
+
+        if steps >= 0 and step >= steps:
+            break
+    return loss_sum, num_steps, lr, pred, target
+
+
+def train(
     model: MAE,
     config: MAEConfig,
     steps: int = -1,
@@ -317,25 +391,7 @@ def train(  # noqa: C901
     device = config.train_config.get_device()
     model = model.to(device)
 
-    if mini:
-        loader = make_cifar10_dataloader(
-            root="./data/cifar10",
-            train_config=config.train_config,
-        )
-    else:
-        dataset_specs = getattr(config, "datasets", None) or []
-        if dataset_specs:
-            loader = make_dataloader_from_dataset_specs(
-                dataset_specs=list(dataset_specs),
-                train_config=config.train_config,
-                image_size=config.image_size,
-            )
-        else:
-            loader = make_dataloader_from_classification_dataset(
-                data_dirs=[data_root],
-                train_config=config.train_config,
-                image_size=config.image_size,
-            )
+    loader = _build_loader(config, data_root, mini)
 
     optimizer = build_adamw(model, config.learning_rate, config.weight_decay, betas=(0.9, 0.95))
     amp_context, scaler = build_amp(device, use_amp, amp_dtype)
@@ -344,12 +400,7 @@ def train(  # noqa: C901
         previous = get_checkpoint_path(start_epoch - 1, dir_ckpts=config.train_config.dir_ckpts)
         _load_optimizer_state(previous, optimizer, scaler, device)
 
-    try:
-        steps_per_epoch = len(loader)
-    except TypeError:
-        steps_per_epoch = max(steps, 1)
-    if steps >= 0:
-        steps_per_epoch = min(steps_per_epoch, steps)
+    steps_per_epoch = _steps_per_epoch(loader, steps)
     total_steps = max(1, steps_per_epoch * config.train_config.num_epoch)
     warmup_steps = int(config.warmup_epochs * steps_per_epoch) if start_epoch == 0 else 0
     fps_logger = FpsLogger(batch_size=config.train_config.batch_size)
@@ -365,42 +416,22 @@ def train(  # noqa: C901
         logger.info(f"Starting epoch {epoch}")
 
         model.train()
-        loss_sum = torch.zeros((), device=device)
-        num_steps = 0
-        lr = config.learning_rate
-
-        for step, batch in enumerate(loader, start=1):
-            imgs = batch[0] if isinstance(batch, (tuple, list)) else batch
-            imgs = imgs.to(device, non_blocking=True)
-
-            lr = lr_at_step(global_step, total_steps, warmup_steps, config, warmup=start_epoch == 0)
-            for group in optimizer.param_groups:
-                group["lr"] = lr
-
-            optimizer.zero_grad(set_to_none=True)
-            with amp_context:
-                loss, pred, target, mask = model(imgs)
-
-            if scaler is not None:
-                scaler.scale(loss).backward()
-                if config.grad_clip > 0:
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), config.grad_clip)
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                loss.backward()
-                if config.grad_clip > 0:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), config.grad_clip)
-                optimizer.step()
-
-            fps_logger.tick()
-            loss_sum += loss.detach().float()  # no host sync inside the loop
-            num_steps += 1
-            global_step += 1
-
-            if steps >= 0 and step >= steps:
-                break
+        loss_sum, num_steps, lr, pred, target = _train_epoch(
+            model,
+            loader,
+            optimizer,
+            scaler,
+            amp_context,
+            device,
+            config,
+            steps=steps,
+            global_step=global_step,
+            total_steps=total_steps,
+            warmup_steps=warmup_steps,
+            warmup=start_epoch == 0,
+            fps_logger=fps_logger,
+        )
+        global_step += num_steps
 
         if num_steps == 0:
             raise RuntimeError("The data loader produced no batches (dataset smaller than batch_size?)")

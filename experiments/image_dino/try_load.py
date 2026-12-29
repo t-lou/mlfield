@@ -2,10 +2,10 @@ import argparse
 from pathlib import Path
 
 import torch
+from components.self_supervised.dino_defs import DINOConfig
+from components.self_supervised.dino_session import DINOSession
 from components.utils.config import load_yaml
 from components.utils.device import get_device
-from components.vit.dino_defs import DINOConfig
-from components.vit.dino_session import DINOSession
 
 
 def load_checkpoint(config: DINOConfig, ckpt_path: Path, device: torch.device) -> None:

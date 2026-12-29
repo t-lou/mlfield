@@ -156,151 +156,182 @@ class Solver:
             self.out.strips.append(strip)
 
     # ------------------------------------------------------------------ solids
+    def _turn(self, obj: S.ObjectPlan, spread: float) -> float:
+        return self._jitter(spread) if obj.vary else 0.0  # manufactured things stand straight
+
+    def _jitter(self, spread: float) -> float:
+        return self.rng.uniform(-spread, spread)
+
     def _place(self, obj: S.ObjectPlan, inst: Instance, number: int, count: int) -> None:
-        rng = self.rng
-        half = np.array(self.extent) / 2
         relations = self._relations_of(obj.id)
         rel = relations[0] if relations else None
-        jitter = lambda s: rng.uniform(-s, s)
-        turn = lambda s: jitter(s) if obj.vary else 0.0  # manufactured things stand straight
 
         if rel and rel.relation == "on_wall" or (self.indoor and rel and rel.target in ("left", "right", "back")):
             self._on_wall(inst, rel.target if rel.target in ("left", "right", "back") else "back", number, count)
             return
         if rel and rel.target in self.strips:
-            strip = self.strips[rel.target]
-            # towards the camera, so that the main object beside the path does not hide what spans it
-            front = -self.extent[1] * 0.2 if rel.relation == "across" else 0.0
-            y = front + jitter(self.extent[1] * 0.06) + (number - (count - 1) / 2) * inst.size[1] * 1.5
-            if rel.relation in ("across", "on", "above"):
-                slope = (strip.x_at(y + 0.2) - strip.x_at(y - 0.2)) / 0.4
-                needed = strip.width * 1.4
-                if inst.size[0] < needed:
-                    factor = needed / inst.size[0]
-                    inst.scale[0] *= factor
-                    inst.size[0] *= factor
-                    self.out.warnings.append(f"'{inst.id}' stretched by {factor:.2f} to span '{rel.target}'")
-                inst.position = np.array([strip.x_at(y), y, 0.0])
-                inst.yaw = float(-np.degrees(np.arctan(slope)))
-                return
-            # beside the strip: the middle of the scene is preferred
-            side = -1.0 if strip.points[:, 0].mean() > 0 else 1.0
-
-            def beside(attempt):
-                yy = jitter(self.extent[1] * (0.1 + attempt / 200)) if attempt or count > 1 else 0.0
-                gap = strip.width / 2 + inst.size[0] / 2 + 0.6 + rng.uniform(0, 0.05 * attempt)
-                return np.array([strip.x_at(yy) + side * gap, yy, 0.0]), turn(12)
-
-            self._best(inst, beside)
+            self._place_at_strip(rel, inst, number, count)
             return
 
         targets = self.placed.get(rel.target, []) if rel else []
         if not targets:  # no relation: anchor in the middle, then free space
-
-            def free(attempt):
-                if attempt == 0 and not self.fixed:
-                    return np.zeros(3), turn(8)
-                if count == 1 and not obj.vary and self.fixed:
-                    anchor = self.fixed[0]
-                    d = np.array([(1, 0), (-1, 0), (0, -1), (0, 1)][attempt % 4], float)
-                    dist = contact_distance(anchor.half_extent(), inst.size[:2] / 2, d) + 0.1 + 0.05 * attempt
-                    return np.array([*(anchor.position[:2] + d * dist), 0.0]), turn(8)
-                reach = min(1.0, 0.25 + attempt / 50)
-                p = np.array([jitter(half[0] * reach), jitter(half[1] * reach), 0.0])
-                return p, float(rng.uniform(0, 360)) if obj.vary and count > 2 else turn(15)
-
-            self._best(inst, free)
+            self._place_free(obj, inst, count)
             return
 
         if not rel:
             raise AssertionError("unreachable: without relations there are no targets")
         target = targets[number % len(targets)]
-        t_half, own = target.half_extent(), inst.size[:2] / 2
         if rel.relation in ("on", "above"):
-
-            def on_top(attempt):
-                room = np.clip(t_half - own, 0, None) * 0.8
-                offset = np.zeros(2) if attempt == 0 and count == 1 else rng.uniform(-1, 1, 2) * room
-                return np.array([*(target.position[:2] + offset), 0.0]), turn(10)
-
-            self._best(inst, on_top, ignore={o.object_id for o in self.fixed} - {obj.id}, avoid_strips=False)
-            z = self.height_at(target, inst.position[:2]) if self.height_at else None
-            z = target.position[2] + target.size[2] if z is None else z
-            inst.position[2] = z + (0.5 if rel.relation == "above" else 0.0)
+            self._place_on(obj, rel, inst, target, count)
         elif rel.relation == "inside":
-            inst.position = target.position.copy()
-            inst.position[2] += max((target.size[2] - inst.size[2]) / 2, 0)
-            inst.yaw = turn(10)
-            # several things inside one container share its length instead of standing in each other
-            inside = [r.subject for r in self.plan.relations if r.relation == "inside" and r.target == rel.target]
-            total = sum(self.objects[s].quantity for s in inside)
-            slot = sum(self.objects[s].quantity for s in inside[: inside.index(obj.id)]) + number
-            if total > 1:
-                axis = int(np.argmax(t_half))
-                room = max(t_half[axis] - own[axis], 0) * 0.9
-                inst.position[axis] += (slot / (total - 1) * 2 - 1) * min(room, t_half[axis] * 0.45)
+            self._place_inside(obj, rel, inst, target, number)
         elif rel.relation == "under":
             inst.position = np.array([target.position[0], target.position[1], 0.0])
-            inst.yaw = turn(10)
+            inst.yaw = self._turn(obj, 10)
         elif rel.relation == "around":
-            ring = float(np.linalg.norm(t_half)) + float(own.max())
-            tall = inst.size[2] > max(1.5, 0.8 * target.size[2])  # could hide the target
-            # leave the camera side open for tall things, so they do not hide the object in the middle
-            arc = (np.radians(-35), np.radians(215)) if tall else (0.0, 2 * np.pi)
-            gap = 0.8 if tall else 0.05
-            seats = count <= 6 and not tall  # a small set may tuck under the edge of its target
-
-            def facing_target(p):  # the front (-Y) towards what it surrounds
-                if obj.vary:
-                    return float(rng.uniform(0, 360))
-                d = target.position[:2] - p
-                return float(np.degrees(np.arctan2(d[0], -d[1])))
-
-            def around(attempt):
-                if seats and count == 1:  # one companion: at the front, or else another side, at the edge
-                    normal = np.array([(0, -1), (1, 0), (-1, 0), (0, 1)][attempt % 4], float)
-                    turned = own[::-1] if normal[0] else own
-                    tuck = min(0.3 * inst.size[1], 0.12) if inst.size[2] < 0.85 * target.size[2] else -0.04
-                    dist = contact_distance(t_half, turned, normal) - tuck
-                    yaw = float(np.degrees(np.arctan2(-normal[0], normal[1])))
-                    return np.array([*(target.position[:2] + normal * dist), 0.0]), yaw
-                if seats:
-                    angle = 2 * np.pi * number / count + (jitter(0.1) if attempt else 0)
-                    if count == 4:  # one per side reads best
-                        side = number
-                        normal = np.array([(0, -1), (1, 0), (0, 1), (-1, 0)][side], float)
-                        along = np.abs(normal[::-1])
-                        # a seat turned towards the target shows it its depth
-                        dist = abs(normal @ t_half) + inst.size[1] / 2 * 1.05 - min(0.12, own.min() * 0.5)
-                        p = target.position[:2] + normal * (dist + attempt * 0.02) + along * jitter(0.05)
-                        return np.array([*p, 0.0]), float(np.degrees(np.arctan2(-normal[0], normal[1])))
-                else:
-                    span = arc[1] - arc[0]
-                    angle = arc[0] + span * (number + 0.5) / count + jitter(span / count * 0.45)
-                radius = ring + gap + rng.uniform(0, 0.4 + attempt * 0.05) * (1 if tall else 0.2)
-                p = target.position[:2] + radius * np.array([np.cos(angle), np.sin(angle)])
-                return np.array([*p, 0.0]), facing_target(p)
-
-            self._best(inst, around, ignore={rel.target} if seats else set())
+            self._place_around(obj, rel, inst, target, number, count)
         else:
-            direction = {"left_of": (-1, 0), "right_of": (1, 0), "in_front_of": (0, -1), "behind": (0, 1)}.get(
-                rel.relation
-            )
+            self._place_beside(obj, rel, inst, target, number, count)
 
-            def beside(attempt):
-                if direction:
-                    d = np.array(direction, float)
-                else:  # next_to, along: either side, then front / back
-                    d = np.array([(1, 0), (-1, 0), (0, 1), (0, -1)][(attempt // 4) % 4], float)
-                across = np.abs(d[::-1])
-                # close by: "next to" means within reach, not somewhere in that direction
-                dist = contact_distance(t_half, own, d) + 0.08 + rng.uniform(0, attempt * 0.04)
-                slide = (
-                    across * jitter(0.2 + attempt * 0.03) + across * (number - (count - 1) / 2) * 1.2 * own.max() * 2
-                )
-                return np.array([*(target.position[:2] + d * dist + slide), 0.0]), turn(10)
+    def _place_at_strip(self, rel: S.Relation, inst: Instance, number: int, count: int) -> None:
+        """Across / on a path or river, or else beside it."""
+        rng, jitter = self.rng, self._jitter
+        strip = self.strips[rel.target]
+        # towards the camera, so that the main object beside the path does not hide what spans it
+        front = -self.extent[1] * 0.2 if rel.relation == "across" else 0.0
+        y = front + jitter(self.extent[1] * 0.06) + (number - (count - 1) / 2) * inst.size[1] * 1.5
+        if rel.relation in ("across", "on", "above"):
+            slope = (strip.x_at(y + 0.2) - strip.x_at(y - 0.2)) / 0.4
+            needed = strip.width * 1.4
+            if inst.size[0] < needed:
+                factor = needed / inst.size[0]
+                inst.scale[0] *= factor
+                inst.size[0] *= factor
+                self.out.warnings.append(f"'{inst.id}' stretched by {factor:.2f} to span '{rel.target}'")
+            inst.position = np.array([strip.x_at(y), y, 0.0])
+            inst.yaw = float(-np.degrees(np.arctan(slope)))
+            return
+        # beside the strip: the middle of the scene is preferred
+        side = -1.0 if strip.points[:, 0].mean() > 0 else 1.0
+        obj = self.objects[inst.object_id]
 
-            self._best(inst, beside)
+        def beside(attempt):
+            yy = jitter(self.extent[1] * (0.1 + attempt / 200)) if attempt or count > 1 else 0.0
+            gap = strip.width / 2 + inst.size[0] / 2 + 0.6 + rng.uniform(0, 0.05 * attempt)
+            return np.array([strip.x_at(yy) + side * gap, yy, 0.0]), self._turn(obj, 12)
+
+        self._best(inst, beside)
+
+    def _place_free(self, obj: S.ObjectPlan, inst: Instance, count: int) -> None:
+        rng, jitter = self.rng, self._jitter
+        half = np.array(self.extent) / 2
+
+        def free(attempt):
+            if attempt == 0 and not self.fixed:
+                return np.zeros(3), self._turn(obj, 8)
+            if count == 1 and not obj.vary and self.fixed:
+                anchor = self.fixed[0]
+                d = np.array([(1, 0), (-1, 0), (0, -1), (0, 1)][attempt % 4], float)
+                dist = contact_distance(anchor.half_extent(), inst.size[:2] / 2, d) + 0.1 + 0.05 * attempt
+                return np.array([*(anchor.position[:2] + d * dist), 0.0]), self._turn(obj, 8)
+            reach = min(1.0, 0.25 + attempt / 50)
+            p = np.array([jitter(half[0] * reach), jitter(half[1] * reach), 0.0])
+            return p, float(rng.uniform(0, 360)) if obj.vary and count > 2 else self._turn(obj, 15)
+
+        self._best(inst, free)
+
+    def _place_on(self, obj: S.ObjectPlan, rel: S.Relation, inst: Instance, target: Instance, count: int) -> None:
+        rng = self.rng
+        t_half, own = target.half_extent(), inst.size[:2] / 2
+
+        def on_top(attempt):
+            room = np.clip(t_half - own, 0, None) * 0.8
+            offset = np.zeros(2) if attempt == 0 and count == 1 else rng.uniform(-1, 1, 2) * room
+            return np.array([*(target.position[:2] + offset), 0.0]), self._turn(obj, 10)
+
+        self._best(inst, on_top, ignore={o.object_id for o in self.fixed} - {obj.id}, avoid_strips=False)
+        z = self.height_at(target, inst.position[:2]) if self.height_at else None
+        z = target.position[2] + target.size[2] if z is None else z
+        inst.position[2] = z + (0.5 if rel.relation == "above" else 0.0)
+
+    def _place_inside(self, obj: S.ObjectPlan, rel: S.Relation, inst: Instance, target: Instance, number: int) -> None:
+        t_half, own = target.half_extent(), inst.size[:2] / 2
+        inst.position = target.position.copy()
+        inst.position[2] += max((target.size[2] - inst.size[2]) / 2, 0)
+        inst.yaw = self._turn(obj, 10)
+        # several things inside one container share its length instead of standing in each other
+        inside = [r.subject for r in self.plan.relations if r.relation == "inside" and r.target == rel.target]
+        total = sum(self.objects[s].quantity for s in inside)
+        slot = sum(self.objects[s].quantity for s in inside[: inside.index(obj.id)]) + number
+        if total > 1:
+            axis = int(np.argmax(t_half))
+            room = max(t_half[axis] - own[axis], 0) * 0.9
+            inst.position[axis] += (slot / (total - 1) * 2 - 1) * min(room, t_half[axis] * 0.45)
+
+    def _place_around(
+        self, obj: S.ObjectPlan, rel: S.Relation, inst: Instance, target: Instance, number: int, count: int
+    ) -> None:
+        rng, jitter = self.rng, self._jitter
+        t_half, own = target.half_extent(), inst.size[:2] / 2
+        ring = float(np.linalg.norm(t_half)) + float(own.max())
+        tall = inst.size[2] > max(1.5, 0.8 * target.size[2])  # could hide the target
+        # leave the camera side open for tall things, so they do not hide the object in the middle
+        arc = (np.radians(-35), np.radians(215)) if tall else (0.0, 2 * np.pi)
+        gap = 0.8 if tall else 0.05
+        seats = count <= 6 and not tall  # a small set may tuck under the edge of its target
+
+        def facing_target(p):  # the front (-Y) towards what it surrounds
+            if obj.vary:
+                return float(rng.uniform(0, 360))
+            d = target.position[:2] - p
+            return float(np.degrees(np.arctan2(d[0], -d[1])))
+
+        def around(attempt):
+            if seats and count == 1:  # one companion: at the front, or else another side, at the edge
+                normal = np.array([(0, -1), (1, 0), (-1, 0), (0, 1)][attempt % 4], float)
+                turned = own[::-1] if normal[0] else own
+                tuck = min(0.3 * inst.size[1], 0.12) if inst.size[2] < 0.85 * target.size[2] else -0.04
+                dist = contact_distance(t_half, turned, normal) - tuck
+                yaw = float(np.degrees(np.arctan2(-normal[0], normal[1])))
+                return np.array([*(target.position[:2] + normal * dist), 0.0]), yaw
+            if seats:
+                angle = 2 * np.pi * number / count + (jitter(0.1) if attempt else 0)
+                if count == 4:  # one per side reads best
+                    side = number
+                    normal = np.array([(0, -1), (1, 0), (0, 1), (-1, 0)][side], float)
+                    along = np.abs(normal[::-1])
+                    # a seat turned towards the target shows it its depth
+                    dist = abs(normal @ t_half) + inst.size[1] / 2 * 1.05 - min(0.12, own.min() * 0.5)
+                    p = target.position[:2] + normal * (dist + attempt * 0.02) + along * jitter(0.05)
+                    return np.array([*p, 0.0]), float(np.degrees(np.arctan2(-normal[0], normal[1])))
+            else:
+                span = arc[1] - arc[0]
+                angle = arc[0] + span * (number + 0.5) / count + jitter(span / count * 0.45)
+            radius = ring + gap + rng.uniform(0, 0.4 + attempt * 0.05) * (1 if tall else 0.2)
+            p = target.position[:2] + radius * np.array([np.cos(angle), np.sin(angle)])
+            return np.array([*p, 0.0]), facing_target(p)
+
+        self._best(inst, around, ignore={rel.target} if seats else set())
+
+    def _place_beside(
+        self, obj: S.ObjectPlan, rel: S.Relation, inst: Instance, target: Instance, number: int, count: int
+    ) -> None:
+        rng, jitter = self.rng, self._jitter
+        t_half, own = target.half_extent(), inst.size[:2] / 2
+        direction = {"left_of": (-1, 0), "right_of": (1, 0), "in_front_of": (0, -1), "behind": (0, 1)}.get(rel.relation)
+
+        def beside(attempt):
+            if direction:
+                d = np.array(direction, float)
+            else:  # next_to, along: either side, then front / back
+                d = np.array([(1, 0), (-1, 0), (0, 1), (0, -1)][(attempt // 4) % 4], float)
+            across = np.abs(d[::-1])
+            # close by: "next to" means within reach, not somewhere in that direction
+            dist = contact_distance(t_half, own, d) + 0.08 + rng.uniform(0, attempt * 0.04)
+            slide = across * jitter(0.2 + attempt * 0.03) + across * (number - (count - 1) / 2) * 1.2 * own.max() * 2
+            return np.array([*(target.position[:2] + d * dist + slide), 0.0]), self._turn(obj, 10)
+
+        self._best(inst, beside)
 
     def _on_wall(self, inst: Instance, wall: str, number: int, count: int) -> None:
         w, d = self.extent
@@ -353,61 +384,72 @@ class Solver:
         subjects = self.placed.get(r.subject, [])
         satisfied = None
         if r.relation == "on_wall" and r.target in ("left", "right", "back"):
-            axis, sign = {"left": (0, -1), "right": (0, 1), "back": (1, 1)}[r.target]
-            satisfied = bool(subjects) and all(
-                sign * s.position[axis] > self.extent[axis] / 2 - s.size[1] - WALL_THICKNESS for s in subjects
-            )
+            satisfied = self._on_wall_holds(r.target, subjects)
         elif r.target in self.strips and subjects:
-            strip = self.strips[r.target]
-            if r.relation in ("across", "on", "above"):
-                satisfied = all(
-                    strip.distance(s.position) < strip.width / 4 and s.size[0] >= strip.width for s in subjects
-                )
-            else:
-                satisfied = all(strip.distance(s.position) >= strip.width / 2 for s in subjects)
+            satisfied = self._strip_holds(r, subjects)
         elif r.target in ("ground", "floor") and subjects and r.relation == "on":
             satisfied = all(abs(s.position[2]) <= 1e-6 for s in subjects)
         elif subjects and self.placed.get(r.target):
-            targets = self.placed[r.target]
-
-            def holds(s):
-                t = min(targets, key=lambda t: np.linalg.norm(t.position[:2] - s.position[:2]))
-                d, reach = s.position - t.position, s.half_extent() + t.half_extent()
-                if r.relation == "on":
-                    return bool(np.all(np.abs(d[:2]) <= t.half_extent() + 1e-6) and d[2] > 0)
-                if r.relation == "above":
-                    return d[2] > 0
-                if r.relation == "inside":
-                    return bool(
-                        np.all(np.abs(d[:2]) + s.half_extent() <= t.half_extent() + 1e-6)
-                        and s.position[2] >= t.position[2] - 1e-6
-                        and s.position[2] + s.size[2] <= t.position[2] + t.size[2] + 1e-6
-                    )
-                if r.relation == "under":
-                    return bool(d[2] <= 1e-6 and np.all(np.abs(d[:2]) <= s.half_extent() + t.half_extent() + 1e-6))
-                if r.relation == "left_of":
-                    return d[0] < 0
-                if r.relation == "right_of":
-                    return d[0] > 0
-                if r.relation == "in_front_of":
-                    return d[1] < 0
-                if r.relation == "behind":
-                    return d[1] > 0
-                if r.relation in ("around", "next_to", "along"):
-                    return bool(np.linalg.norm(d[:2]) <= np.linalg.norm(reach) + 3.0)
-                return None
-
-            results = [holds(s) for s in subjects]
+            results = [_relation_holds(r.relation, s, _nearest(self.placed[r.target], s)) for s in subjects]
             satisfied = None if results[0] is None else bool(all(results))
         elif r.relation != "facing":
             satisfied = False
         if r.relation == "facing" and subjects and self.placed.get(r.target):
             for s in subjects:  # turn the front (-Y) towards the nearest target
-                t = min(self.placed[r.target], key=lambda t: np.linalg.norm(t.position[:2] - s.position[:2]))
-                d = t.position[:2] - s.position[:2]
+                d = _nearest(self.placed[r.target], s).position[:2] - s.position[:2]
                 s.yaw = float(np.degrees(np.arctan2(d[0], -d[1])))
             satisfied = True
         return {**r.model_dump(), "satisfied": satisfied}
+
+    def _on_wall_holds(self, wall: str, subjects: list) -> bool:
+        axis, sign = {"left": (0, -1), "right": (0, 1), "back": (1, 1)}[wall]
+        return bool(subjects) and all(
+            sign * s.position[axis] > self.extent[axis] / 2 - s.size[1] - WALL_THICKNESS for s in subjects
+        )
+
+    def _strip_holds(self, r: S.Relation, subjects: list) -> bool:
+        strip = self.strips[r.target]
+        if r.relation in ("across", "on", "above"):
+            return all(strip.distance(s.position) < strip.width / 4 and s.size[0] >= strip.width for s in subjects)
+        return all(strip.distance(s.position) >= strip.width / 2 for s in subjects)
+
+
+def _nearest(targets: list, subject: Instance) -> Instance:
+    return min(targets, key=lambda t: np.linalg.norm(t.position[:2] - subject.position[:2]))
+
+
+def _inside(s: Instance, t: Instance, d: np.ndarray) -> bool:
+    return bool(
+        np.all(np.abs(d[:2]) + s.half_extent() <= t.half_extent() + 1e-6)
+        and s.position[2] >= t.position[2] - 1e-6
+        and s.position[2] + s.size[2] <= t.position[2] + t.size[2] + 1e-6
+    )
+
+
+def _near(s: Instance, t: Instance, d: np.ndarray) -> bool:
+    return bool(np.linalg.norm(d[:2]) <= np.linalg.norm(s.half_extent() + t.half_extent()) + 3.0)
+
+
+# relation -> test on (subject, target, offset from target to subject)
+_RELATION_TESTS = {
+    "on": lambda s, t, d: bool(np.all(np.abs(d[:2]) <= t.half_extent() + 1e-6) and d[2] > 0),
+    "above": lambda s, t, d: d[2] > 0,
+    "inside": _inside,
+    "under": lambda s, t, d: bool(d[2] <= 1e-6 and np.all(np.abs(d[:2]) <= s.half_extent() + t.half_extent() + 1e-6)),
+    "left_of": lambda s, t, d: d[0] < 0,
+    "right_of": lambda s, t, d: d[0] > 0,
+    "in_front_of": lambda s, t, d: d[1] < 0,
+    "behind": lambda s, t, d: d[1] > 0,
+    "around": _near,
+    "next_to": _near,
+    "along": _near,
+}
+
+
+def _relation_holds(relation: str, s: Instance, t: Instance):
+    """True / False, or None for a relation without a test."""
+    test = _RELATION_TESTS.get(relation)
+    return None if test is None else test(s, t, s.position - t.position)
 
 
 def solve(plan: S.ScenePlan, seed: int = 0, max_instances: int = 40, height_at=None) -> Layout:

@@ -28,9 +28,16 @@ import argparse
 
 import torch
 from components.augmentation.detr import DETRTrainingAugmentation
-from components.cnn.yolo import YOLOv8, YOLOVariant
 from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset, Mode
 from components.dataset.image_only_dataset import ImageOnlyFolderDataset
+from components.detection.fast_rcnn import (
+    FastRCNNConfig,
+    build_fast_rcnn,
+    to_torchvision_targets,
+)
+from components.detection.fast_rcnn_training import build_sgd_optimizer, collate_detection_batch, images_to_float
+from components.detection.yolo import YOLOv8, YOLOVariant
+from components.detection.yolo_loss import assign_cells, compute_yolo_loss
 from components.efficient_teacher.efficient_teacher import EfficientTeacher
 from components.efficient_teacher.efficient_teacher_defs import EfficientTeacherConfig
 from components.efficient_teacher.epoch_adaptor import check_supported
@@ -39,6 +46,7 @@ from components.efficient_teacher.two_stage import EfficientTeacherRCNN
 from components.semi_detr.split import split_indices
 from components.utils.checkpoint_io import load_checkpoint
 from components.utils.config import parse_config_args
+from components.utils.cpu import effective_cpu_count
 from components.utils.logger import logger
 from components.utils.run import setup_run
 from torch import nn
@@ -47,18 +55,7 @@ from torchvision.transforms import Compose, PILToTensor, Resize
 
 from experiments.efficient_teacher.efficient_teacher_trainer import EfficientTeacherTrainer
 from experiments.efficient_teacher.evaluation import APEvaluator, RCNNEvaluator
-from experiments.supervised_baselines.fast_rcnn import fast_rcnn
-from experiments.supervised_baselines.fast_rcnn.fast_rcnn_model import (
-    FastRCNNConfig,
-    build_fast_rcnn,
-    to_torchvision_targets,
-)
-from experiments.supervised_baselines.yolo.yolo import (
-    YOLOTrainingAugmentation,
-    _assign_cells,
-    _effective_cpu_count,
-    compute_yolo_loss,
-)
+from experiments.supervised_baselines.yolo.yolo import YOLOTrainingAugmentation
 
 
 class _COCOImages(Dataset):
@@ -145,7 +142,7 @@ def build_model(cfg: EfficientTeacherConfig) -> TeacherStudent:
         student = YOLOv8.from_variant(YOLOVariant[cfg.variant.upper()], num_classes=cfg.num_classes)
         if cfg.init_checkpoint:
             load_initial_weights(student, cfg.init_checkpoint)
-        return EfficientTeacher(student, cfg, compute_yolo_loss, _assign_cells)
+        return EfficientTeacher(student, cfg, compute_yolo_loss, assign_cells)
     rcnn_cfg = frcnn_config(cfg)
     student = build_fast_rcnn(rcnn_cfg, load_pretrained=not cfg.init_checkpoint)
     if cfg.init_checkpoint:
@@ -161,7 +158,7 @@ def build_trainer(
 
     def prepare(images, targets):
         device = next(model.student.parameters()).device
-        return fast_rcnn._to_float(images, device, color_jitter=True), to_torchvision_targets(targets, device)
+        return images_to_float(images, device, color_jitter=True), to_torchvision_targets(targets, device)
 
     return EfficientTeacherTrainer(
         model,
@@ -169,9 +166,9 @@ def build_trainer(
         labeled,
         unlabeled,
         evaluator=RCNNEvaluator(cfg),
-        collate_fn=fast_rcnn._collate,
+        collate_fn=collate_detection_batch,
         prepare=prepare,
-        build_optimizer=lambda student, c: fast_rcnn._build_optimizer(student, c.learning_rate, 0.9, c.weight_decay),
+        build_optimizer=lambda student, c: build_sgd_optimizer(student, c.learning_rate, 0.9, c.weight_decay),
         channels_last=False,
     )
 
@@ -191,7 +188,7 @@ def main() -> None:
     if not 0 < cfg.tau_low <= cfg.tau_high <= 1:
         raise ValueError("thresholds must satisfy 0 < tau_low <= tau_high <= 1")
     torch.manual_seed(cfg.seed)
-    cpu_count = _effective_cpu_count()
+    cpu_count = effective_cpu_count()
     if cfg.num_workers < 0:
         cfg.num_workers = max(1, min(cpu_count - 1, 16))
     # PyTorch sizes its thread pool by the host's cores, which oversubscribes a container's CPU quota

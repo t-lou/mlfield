@@ -5,8 +5,8 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import torch
-from components.vit.dino_defs import DINOConfig
-from components.vit.dino_model import DINOModel, ViTBackbone
+from components.self_supervised.dino_defs import DINOConfig
+from components.self_supervised.dino_model import DINOModel, ViTBackbone
 from experiments.image_dino.compare_with_official import (
     aligned_patches,
     class_split,
@@ -177,7 +177,7 @@ def test_cli_loads_checkpoint_and_compares_patches_and_cls(tmp_path, monkeypatch
     assert len(report["images"]) == 4
     assert report["images"][0]["patch_comparison"]["samples"] == 4
     assert report["knn_evaluation"]["inhouse"]["query_images"] == 2
-    from components.vit.dino_inf import preprocess_image
+    from components.self_supervised.dino_inf import preprocess_image
 
     first_image, _ = preprocess_image(Path(report["images"][0]["image"]), 32)
     torch.testing.assert_close(

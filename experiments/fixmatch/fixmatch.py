@@ -36,7 +36,7 @@ from functools import partial
 import torch
 import torch.nn.functional as F
 from components.augmentation.fixmatch import CTAugment, RandAugment, weak_augment
-from components.cnn.baseline_train_config import FixMatchTrainConfig
+from components.classification.classifier_model import ClassifierConfig, build_classifier, preprocess
 from components.dataset.classifier_dataset import (
     ImageArrays,
     InfiniteSampler,
@@ -46,23 +46,23 @@ from components.dataset.classifier_dataset import (
     labeled_split,
     make_classifier_datasets,
 )
+from components.definitions.baseline_train_config import FixMatchTrainConfig
 from components.utils.checkpoint_io import load_checkpoint, save_checkpoint
 from components.utils.config import parse_config_args
 from components.utils.device import get_device, resolve_num_workers
+from components.utils.epoch_checkpoints import (
+    epoch_checkpoint_path,
+    latest_epoch_checkpoint,
+    refuse_to_overwrite,
+)
 from components.utils.logger import logger
 from components.utils.run import setup_run
-from components.utils.train_utils import build_amp, seed_everything
+from components.utils.train_utils import backward_step, build_amp, seed_everything
 from components.vit.deit import deit_param_groups
 from components.vit.deit_recipe import ModelEMA
 from torch.utils.data import DataLoader, Dataset
 
 from experiments.supervised_baselines.classifier.classifier import evaluate
-from experiments.supervised_baselines.classifier.classifier_model import ClassifierConfig, build_classifier, preprocess
-from experiments.supervised_baselines.training_utils import (
-    epoch_checkpoint_path,
-    latest_epoch_checkpoint,
-    refuse_to_overwrite,
-)
 
 _LOG_INTERVAL_PARTS = 8  # progress lines per evaluation interval
 
@@ -173,7 +173,136 @@ def _data(cfg: FixMatchTrainConfig, cta: CTAugment | None, start_step: int):
     return *loaders, val_loader, train_set.classes, labeled
 
 
-def train(cfg: FixMatchTrainConfig) -> dict:  # noqa: C901
+class _DelayedCTAUpdate:
+    """Applies a step's probe results one step later: reading them at once would wait for the device."""
+
+    def __init__(self, cta: CTAugment | None):
+        self.cta = cta
+        self.pending = None
+
+    def push(self, policies, closeness: torch.Tensor) -> None:
+        self.flush()
+        self.pending = (policies, closeness)
+
+    def flush(self) -> None:
+        if self.pending is not None:
+            self.cta.update(*self.pending)
+            self.pending = None
+
+
+def _restore_cta(cta: CTAugment, state: dict, path: Path) -> None:
+    if state.get("cta_rates") is None:
+        raise ValueError(f"{path} has no CTAugment state: it was not trained with --strong-augment cta")
+    cta.rates.copy_(state["cta_rates"])
+
+
+def _build_model(model_cfg: ClassifierConfig, device):
+    model = build_classifier(model_cfg).to(device)
+    if device.type == "cuda":
+        model = model.to(memory_format=torch.channels_last)
+    return model
+
+
+def _build_optimizer(model, cfg: FixMatchTrainConfig, device) -> torch.optim.Optimizer:
+    return torch.optim.SGD(
+        deit_param_groups(model, cfg.weight_decay),  # no decay on biases and normalization
+        lr=cfg.learning_rate,
+        momentum=cfg.momentum,
+        nesterov=cfg.nesterov and cfg.momentum > 0,
+        fused=device.type == "cuda",
+    )
+
+
+def _restore(state, path, cfg, model_cfg, labeled, model, optimizer, ema, scaler) -> list:
+    """Load a checkpoint's weights and optimizer state; returns its evaluation history."""
+    if state["config"] != asdict(model_cfg) or state["labeled"] != labeled:
+        raise ValueError(f"{path} was trained with another model or another labeled split")
+    model.load_state_dict(state["model"])
+    optimizer.load_state_dict(state["optimizer"])
+    ema.load_state_dict(state["ema"])
+    if scaler is not None and state.get("scaler"):
+        scaler.load_state_dict(state["scaler"])
+    if state["total_steps"] != cfg.steps:
+        logger.warning("--steps changed from %d to %d: so does the learning rate", state["total_steps"], cfg.steps)
+    logger.info("Resumed from %s (step %d)", path, state["step"])
+    return list(state["history"])
+
+
+def _forward_losses(model, images, labels, unlabeled_batch, amp_context, device, threshold: float):
+    """(supervised loss, unsupervised loss, pseudo labels, confidence mask, true labels of the unlabeled part)."""
+    views, truth = [images], None
+    if unlabeled_batch is not None:
+        weak, strong, truth = unlabeled_batch
+        views += [weak, strong]
+    # one forward pass for all views: BatchNorm sees labeled and unlabeled, weak and strong images together.
+    # Each part is moved while it is still in pinned memory, and joined on the device.
+    inputs = torch.cat([view.to(device, non_blocking=True) for view in views])
+    inputs = preprocess(inputs).contiguous(memory_format=torch.channels_last)
+    with amp_context:
+        logits = model(inputs)
+    logits = logits.float()
+    count = len(labels)
+    logits_weak, logits_strong = logits[count:].chunk(2) if truth is not None else (logits[:0], logits[:0])
+    supervised, unsupervised, pseudo, mask = fixmatch_loss(
+        logits[:count], labels, logits_weak, logits_strong, threshold
+    )
+    return supervised, unsupervised, pseudo, mask, truth
+
+
+def _probe_closeness(ema, amp_context, probes, labels, num_classes: int, device) -> torch.Tensor:
+    """How close the averaged model's predictions on the CTAugment probes are to the labels."""
+    with torch.inference_mode(), amp_context:
+        probe_logits = ema.module(preprocess(probes.to(device, non_blocking=True)))
+    probabilities = probe_logits.float().softmax(dim=1)
+    return 1 - 0.5 * (probabilities - F.one_hot(labels, num_classes)).abs().sum(dim=1)
+
+
+@torch.no_grad()
+def _accumulate(totals, supervised, unsupervised, mask, pseudo, truth, device) -> None:
+    """Add the step's losses and pseudo-label statistics to the running sums, without a host sync."""
+    if truth is None:
+        totals[0] += supervised
+        return
+    truth = truth.to(device, non_blocking=True)
+    correct = (mask & (pseudo == truth)).sum()
+    known = (mask & (truth >= 0)).sum()
+    totals += torch.stack([supervised, unsupervised, mask.float().mean(), correct, known])
+
+
+def _log_progress(totals, steps_done: int, started: float, done: int, total_steps: int, lr: float) -> dict:
+    """Log the averages since the last report and return them as a metrics record."""
+    l_s, l_u, masked, correct, known = totals.tolist()
+    if not math.isfinite(l_s + l_u):
+        raise FloatingPointError(f"non-finite loss before step {done}")
+    logger.info(
+        "step %d/%d l_s %.4f l_u %.4f above threshold %.3f pseudo-label accuracy %s lr %.5f (%.1f steps/s)",
+        done,
+        total_steps,
+        l_s / steps_done,
+        l_u / steps_done,
+        masked / steps_done,
+        f"{correct / known:.3f}" if known else "-",
+        lr,
+        steps_done / max(1e-9, time.time() - started),
+    )
+    record = {"l_s": l_s / steps_done, "l_u": l_u / steps_done, "mask_rate": masked / steps_done}
+    record["pseudo_accuracy"] = correct / known if known else None
+    return record
+
+
+def _record_evaluation(history: list, done: int, metrics: dict, record: dict, save_dir: Path) -> None:
+    """Append the evaluation to ``history`` and ``metrics.jsonl``."""
+    median = statistics.median([*(h["top1"] for h in history[-19:]), metrics["top1"]])
+    history.append({"step": done, **metrics, "median_top1": median, **record})
+    logger.info(
+        "step %d: EMA top1 %.4f top5 %.4f, median top1 of the last %d evaluations %.4f",
+        done, metrics["top1"], metrics["top5"], min(20, len(history)), median,
+    )  # fmt: skip
+    with (save_dir / "metrics.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(history[-1]) + "\n")
+
+
+def train(cfg: FixMatchTrainConfig) -> dict:
     """Run FixMatch and return the last evaluation: ``step``, ``top1``, ``top5`` and ``median_top1`` (last 20)."""
     save_dir = Path(cfg.output_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
@@ -187,37 +316,17 @@ def train(cfg: FixMatchTrainConfig) -> dict:  # noqa: C901
 
     cta = CTAugment() if cfg.strong_augment == "cta" and cfg.mu else None
     if state and cta is not None:
-        if state.get("cta_rates") is None:
-            raise ValueError(f"{latest[1]} has no CTAugment state: it was not trained with --strong-augment cta")
-        cta.rates.copy_(state["cta_rates"])
+        _restore_cta(cta, state, latest[1])
     labeled_loader, unlabeled_loader, val_loader, classes, labeled = _data(cfg, cta, start_step)
 
     model_cfg = ClassifierConfig(arch=cfg.arch, num_classes=len(classes), image_size=cfg.image_size)
-    model = build_classifier(model_cfg).to(device)
-    if device.type == "cuda":
-        model = model.to(memory_format=torch.channels_last)
-    optimizer = torch.optim.SGD(
-        deit_param_groups(model, cfg.weight_decay),  # no decay on biases and normalization
-        lr=cfg.learning_rate,
-        momentum=cfg.momentum,
-        nesterov=cfg.nesterov and cfg.momentum > 0,
-        fused=device.type == "cuda",
-    )
+    model = _build_model(model_cfg, device)
+    optimizer = _build_optimizer(model, cfg, device)
     ema = AveragedModel(model, cfg.ema_decay)
     amp_context, scaler = build_amp(device, cfg.amp, cfg.amp_dtype)
     history = []
     if state:
-        if state["config"] != asdict(model_cfg) or state["labeled"] != labeled:
-            raise ValueError(f"{latest[1]} was trained with another model or another labeled split")
-        model.load_state_dict(state["model"])
-        optimizer.load_state_dict(state["optimizer"])
-        ema.load_state_dict(state["ema"])
-        if scaler is not None and state.get("scaler"):
-            scaler.load_state_dict(state["scaler"])
-        history = list(state["history"])
-        if state["total_steps"] != cfg.steps:
-            logger.warning("--steps changed from %d to %d: so does the learning rate", state["total_steps"], cfg.steps)
-        logger.info("Resumed from %s (step %d)", latest[1], start_step)
+        history = _restore(state, latest[1], cfg, model_cfg, labeled, model, optimizer, ema, scaler)
         state = None  # the loaded copies of the weights are not needed any more
     parameters = sum(p.numel() for p in model.parameters())
     logger.info("%s: %.2fM parameters on %s", cfg.arch, parameters / 1e6, device)
@@ -231,7 +340,7 @@ def train(cfg: FixMatchTrainConfig) -> dict:  # noqa: C901
     # summed on the device and read only when logged: no synchronization per step
     totals, steps_done, started = torch.zeros(5, device=device), 0, time.time()
     model.train()
-    pending = None  # CTAugment: probe results of the previous step, not yet applied
+    probes_of_step = _DelayedCTAUpdate(cta)
 
     for step in range(start_step, cfg.steps):
         for group in optimizer.param_groups:
@@ -239,91 +348,34 @@ def train(cfg: FixMatchTrainConfig) -> dict:  # noqa: C901
         batch = next(labeled_batches)
         images, labels = batch[0], batch[1].to(device, non_blocking=True)
         probes, policies = (batch[2], batch[3]) if cta is not None else (None, None)
-        views = [images]
-        truth = None
-        if unlabeled_batches is not None:
-            weak, strong, truth = next(unlabeled_batches)
-            views += [weak, strong]
-        # one forward pass for all views: BatchNorm sees labeled and unlabeled, weak and strong images together.
-        # Each part is moved while it is still in pinned memory, and joined on the device.
-        inputs = torch.cat([view.to(device, non_blocking=True) for view in views])
-        inputs = preprocess(inputs).contiguous(memory_format=torch.channels_last)
-        with amp_context:
-            logits = model(inputs)
-        logits = logits.float()
-        count = len(labels)
-        logits_weak, logits_strong = logits[count:].chunk(2) if truth is not None else (logits[:0], logits[:0])
-        supervised, unsupervised, pseudo, mask = fixmatch_loss(
-            logits[:count], labels, logits_weak, logits_strong, cfg.threshold
+        unlabeled_batch = next(unlabeled_batches) if unlabeled_batches is not None else None
+        supervised, unsupervised, pseudo, mask, truth = _forward_losses(
+            model, images, labels, unlabeled_batch, amp_context, device, cfg.threshold
         )
         loss = supervised + cfg.lambda_u * unsupervised
 
         optimizer.zero_grad(set_to_none=True)
-        if scaler is not None:
-            scaler.scale(loss).backward()
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            loss.backward()
-            optimizer.step()
+        backward_step(loss, optimizer, scaler)
         ema.update(model)
 
-        if cta is not None:  # measure the probe policies with the averaged model
-            with torch.inference_mode(), amp_context:
-                probe_logits = ema.module(preprocess(probes.to(device, non_blocking=True)))
-            probabilities = probe_logits.float().softmax(dim=1)
-            closeness = 1 - 0.5 * (probabilities - F.one_hot(labels, len(classes))).abs().sum(dim=1)
-            # applied one step later: reading this step's result now would wait for the device to finish it
-            if pending is not None:
-                cta.update(*pending)
-            pending = (policies, closeness)
+        if cta is not None:
+            probes_of_step.push(policies, _probe_closeness(ema, amp_context, probes, labels, len(classes), device))
 
-        with torch.no_grad():
-            if truth is not None:
-                truth = truth.to(device, non_blocking=True)
-                correct = (mask & (pseudo == truth)).sum()
-                known = (mask & (truth >= 0)).sum()
-                totals += torch.stack([supervised, unsupervised, mask.float().mean(), correct, known])
-            else:
-                totals[0] += supervised
+        _accumulate(totals, supervised, unsupervised, mask, pseudo, truth, device)
         steps_done += 1
 
         done = step + 1
         evaluate_now = done % cfg.eval_interval == 0 or done == cfg.steps
         if done % log_every == 0 or evaluate_now:
-            l_s, l_u, masked, correct, known = totals.tolist()
-            if not math.isfinite(l_s + l_u):
-                raise FloatingPointError(f"non-finite loss before step {done}")
-            logger.info(
-                "step %d/%d l_s %.4f l_u %.4f above threshold %.3f pseudo-label accuracy %s lr %.5f (%.1f steps/s)",
-                done,
-                cfg.steps,
-                l_s / steps_done,
-                l_u / steps_done,
-                masked / steps_done,
-                f"{correct / known:.3f}" if known else "-",
-                optimizer.param_groups[0]["lr"],
-                steps_done / max(1e-9, time.time() - started),
-            )
-            record = {"l_s": l_s / steps_done, "l_u": l_u / steps_done, "mask_rate": masked / steps_done}
-            record["pseudo_accuracy"] = correct / known if known else None
+            record = _log_progress(totals, steps_done, started, done, cfg.steps, optimizer.param_groups[0]["lr"])
             totals.zero_()
             steps_done, started = 0, time.time()
 
         if evaluate_now:
-            if pending is not None:  # the checkpoint holds every measurement, so a resumed run continues the same way
-                cta.update(*pending)
-                pending = None
+            probes_of_step.flush()  # the checkpoint holds every measurement, so a resumed run continues the same way
             with amp_context:
                 metrics = evaluate(ema.module, val_loader, device)
-            median = statistics.median([*(h["top1"] for h in history[-19:]), metrics["top1"]])
-            history.append({"step": done, **metrics, "median_top1": median, **record})
-            logger.info(
-                "step %d: EMA top1 %.4f top5 %.4f, median top1 of the last %d evaluations %.4f",
-                done, metrics["top1"], metrics["top5"], min(20, len(history)), median,
-            )  # fmt: skip
-            with (save_dir / "metrics.jsonl").open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps(history[-1]) + "\n")
+            _record_evaluation(history, done, metrics, record, save_dir)
             number = len(history)  # grows across resumes, also if --eval-interval changed
             save_checkpoint(
                 epoch_checkpoint_path(save_dir, number),

@@ -76,6 +76,39 @@ def face_areas(mesh: Mesh) -> np.ndarray:
     return 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
 
 
+def _split_faces(f: np.ndarray, mid: np.ndarray, count: np.ndarray) -> np.ndarray:
+    """Triangles after splitting. ``mid`` holds per face the new vertex on edge 01, 12, 20 (or -1), ``count``
+    the number of split edges."""
+    out = [f[count == 0]]
+    # rotate every face so that the pattern of split edges is canonical
+    for n, pattern in ((1, (True, False, False)), (2, (True, True, False)), (3, (True, True, True))):
+        sel = count == n
+        if not sel.any():
+            continue
+        ff, mm = f[sel], mid[sel]
+        done = np.zeros(len(ff), dtype=bool)  # all three rotations match a fully split face
+        for shift in range(3):
+            rolled = np.roll(mm, -shift, axis=1)
+            match = np.all((rolled >= 0) == np.array(pattern), axis=1) & ~done
+            done |= match
+            if not match.any():
+                continue
+            corners = np.roll(ff[match], -shift, axis=1).T
+            out += [np.stack(t, axis=1) for t in _split_pattern(n, corners, rolled[match].T)]
+    return np.concatenate(out)
+
+
+def _split_pattern(n: int, corners: np.ndarray, mids: np.ndarray) -> list[tuple]:
+    """Children of faces with ``n`` split edges, rotated so that the split edges come first."""
+    a, b, c = corners
+    ab, bc, ca = mids
+    if n == 1:
+        return [(a, ab, c), (ab, b, c)]
+    if n == 2:
+        return [(ab, b, bc), (a, ab, bc), (a, bc, c)]
+    return [(a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca)]
+
+
 def subdivide(mesh: Mesh, max_edge: float, max_faces: int) -> Mesh:
     """Split edges longer than ``max_edge`` (crack-free), stopping before ``max_faces`` is exceeded."""
     v, f = mesh.vertices, mesh.faces
@@ -94,28 +127,5 @@ def subdivide(mesh: Mesh, max_edge: float, max_faces: int) -> Mesh:
         if count.sum() + len(f) > max_faces:
             break
         v = np.concatenate([v, (v[unique[long, 0]] + v[unique[long, 1]]) / 2])
-        out = [f[count == 0]]
-        # rotate every face so that the pattern of split edges is canonical
-        for n, pattern in ((1, (True, False, False)), (2, (True, True, False)), (3, (True, True, True))):
-            sel = count == n
-            if not sel.any():
-                continue
-            ff, mm = f[sel], mid[sel]
-            done = np.zeros(len(ff), dtype=bool)  # all three rotations match a fully split face
-            for shift in range(3):
-                rolled = np.roll(mm, -shift, axis=1)
-                match = np.all((rolled >= 0) == np.array(pattern), axis=1) & ~done
-                done |= match
-                if not match.any():
-                    continue
-                a, b, c = np.roll(ff[match], -shift, axis=1).T
-                ab, bc, ca = rolled[match].T
-                if n == 1:
-                    tris = [(a, ab, c), (ab, b, c)]
-                elif n == 2:
-                    tris = [(ab, b, bc), (a, ab, bc), (a, bc, c)]
-                else:
-                    tris = [(a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca)]
-                out += [np.stack(t, axis=1) for t in tris]
-        f = np.concatenate(out)
+        f = _split_faces(f, mid, count)
     return Mesh(v, f)

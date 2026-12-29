@@ -26,6 +26,27 @@ _IMPLICIT = {*dir(builtins), "__file__", "__name__", "__doc__", "__package__", "
              "__module__", "__qualname__", "__class__", "__annotations__", "__path__", "__cached__"}  # fmt: skip
 
 
+def _names_bound_by(node: ast.AST):
+    """The names a node other than a plain name binds; None for ``import *``, after which nothing can be told."""
+    if isinstance(node, ast.Import | ast.ImportFrom):
+        if any(a.name == "*" for a in node.names):
+            return None
+        return {(a.asname or a.name).split(".")[0] for a in node.names}
+    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+        return {node.name}
+    if isinstance(node, ast.arg):
+        return {node.arg}
+    if isinstance(node, ast.ExceptHandler | ast.MatchAs | ast.MatchStar) and node.name:
+        return {node.name}
+    if isinstance(node, ast.MatchMapping) and node.rest:
+        return {node.rest}
+    if isinstance(node, ast.Global | ast.Nonlocal):
+        return set(node.names)
+    if type(node).__name__ in ("TypeVar", "ParamSpec", "TypeVarTuple"):
+        return {node.name}
+    return set()
+
+
 def undefined_names(source: str) -> dict[str, int]:
     """name -> first line of use. Scopes are ignored (a name bound anywhere counts), so there are no false alarms."""
     try:
@@ -39,22 +60,11 @@ def undefined_names(source: str) -> dict[str, int]:
                 used[node.id] = min(node.lineno, used.get(node.id, node.lineno))
             else:
                 bound.add(node.id)
-        elif isinstance(node, ast.Import | ast.ImportFrom):
-            if any(a.name == "*" for a in node.names):
-                return {}
-            bound |= {(a.asname or a.name).split(".")[0] for a in node.names}
-        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-            bound.add(node.name)
-        elif isinstance(node, ast.arg):
-            bound.add(node.arg)
-        elif isinstance(node, ast.ExceptHandler | ast.MatchAs | ast.MatchStar) and node.name:
-            bound.add(node.name)
-        elif isinstance(node, ast.MatchMapping) and node.rest:
-            bound.add(node.rest)
-        elif isinstance(node, ast.Global | ast.Nonlocal):
-            bound |= set(node.names)
-        elif type(node).__name__ in ("TypeVar", "ParamSpec", "TypeVarTuple"):
-            bound.add(node.name)
+            continue
+        names = _names_bound_by(node)
+        if names is None:
+            return {}
+        bound |= names
     return {name: line for name, line in sorted(used.items(), key=lambda i: i[1]) if name not in bound | _IMPLICIT}
 
 

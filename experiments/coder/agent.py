@@ -205,6 +205,61 @@ def smoke_tests(req: str, interface: str) -> str:
     return f"from module import {', '.join(names)}\n\n\n" + "\n\n".join(tests)
 
 
+def _calls_any(value: ast.AST, names: set[str]) -> bool:
+    return any(
+        isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in names
+        for call in ast.walk(value)
+    )
+
+
+def _controls_time_or_random(test: ast.AST) -> bool:
+    """Whether the test patches, mocks or freezes the source of the varying value."""
+    return any(
+        isinstance(node, ast.Name)
+        and node.id in {"monkeypatch", "mocker", "freezegun", "freeze_time"}
+        or isinstance(node, ast.Attribute)
+        and (
+            node.attr in {"patch", "freeze_time"}
+            or node.attr in {"now", "today", "utcnow", "random", "choice", "randint", "shuffle"}
+            and isinstance(node.ctx, ast.Store)
+        )
+        or isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "setattr"
+        and any(
+            isinstance(arg, ast.Constant)
+            and arg.value in {"now", "today", "utcnow", "random", "choice", "randint", "shuffle"}
+            for arg in node.args
+        )
+        for node in ast.walk(test)
+    )
+
+
+def _has_fixed_date(test: ast.AST) -> bool:
+    return any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"date", "datetime"}
+        and node.args
+        and all(isinstance(arg, ast.Constant) for arg in node.args)
+        for node in ast.walk(test)
+    )
+
+
+def _compares_fragments(node: ast.Compare, req: str, api_names: set[str]) -> bool:
+    """``result in ["Hello", ...]`` although the result also has to hold a name and a date."""
+    return any(
+        isinstance(op, ast.In)
+        and _calls_any(node.left, api_names)
+        and isinstance(value, ast.List | ast.Tuple | ast.Set)
+        and all(isinstance(item, ast.Constant) and isinstance(item.value, str) for item in value.elts)
+        and re.search(r"\bname\b", req, re.IGNORECASE)
+        and re.search(r"\b(?:date|time)\b", req, re.IGNORECASE)
+        and not any(re.search(r"\d|today|date", item.value, re.IGNORECASE) for item in value.elts)
+        for op, value in zip(node.ops, node.comparators)
+    )
+
+
 def _dynamic_output_issues(req: str, tests_src: str) -> list[str]:
     """Reject exact output checks when the requirement makes the result time- or random-dependent."""
     if not re.search(
@@ -232,12 +287,6 @@ def _dynamic_output_issues(req: str, tests_src: str) -> list[str]:
     example_strings = {text for text in example_strings if len(text.split()) > 1}
     issues = []
 
-    def calls_api(value: ast.AST) -> bool:
-        return any(
-            isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in api_names
-            for call in ast.walk(value)
-        )
-
     for test in ast.walk(tree):
         if not isinstance(test, ast.FunctionDef | ast.AsyncFunctionDef) or not test.name.startswith("test"):
             continue
@@ -245,52 +294,17 @@ def _dynamic_output_issues(req: str, tests_src: str) -> list[str]:
             isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in example_strings
             for node in ast.walk(test)
         )
-        controlled = any(
-            isinstance(node, ast.Name)
-            and node.id in {"monkeypatch", "mocker", "freezegun", "freeze_time"}
-            or isinstance(node, ast.Attribute)
-            and (
-                node.attr in {"patch", "freeze_time"}
-                or node.attr in {"now", "today", "utcnow", "random", "choice", "randint", "shuffle"}
-                and isinstance(node.ctx, ast.Store)
-            )
-            or isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "setattr"
-            and any(
-                isinstance(arg, ast.Constant)
-                and arg.value in {"now", "today", "utcnow", "random", "choice", "randint", "shuffle"}
-                for arg in node.args
-            )
-            for node in ast.walk(test)
-        )
-        test_nodes = list(ast.walk(test))
-        fixed_date = any(
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id in {"date", "datetime"}
-            and node.args
-            and all(isinstance(arg, ast.Constant) for arg in node.args)
-            for node in test_nodes
-        )
-        if calls_api(test) and fixed_date and not controlled:
+        controlled = _controls_time_or_random(test)
+        fixed_date = _has_fixed_date(test)
+        if _calls_any(test, api_names) and fixed_date and not controlled:
             issues.append(f"{test.name} supplies a fixed date instead of deriving or controlling the current date")
         for node in ast.walk(test):
             if not isinstance(node, ast.Compare):
                 continue
             exact_check = any(isinstance(op, ast.Eq) for op in node.ops) and any(
-                calls_api(value) for value in (node.left, *node.comparators)
+                _calls_any(value, api_names) for value in (node.left, *node.comparators)
             )
-            fragments = any(
-                isinstance(op, ast.In)
-                and calls_api(node.left)
-                and isinstance(value, ast.List | ast.Tuple | ast.Set)
-                and all(isinstance(item, ast.Constant) and isinstance(item.value, str) for item in value.elts)
-                and re.search(r"\bname\b", req, re.IGNORECASE)
-                and re.search(r"\b(?:date|time)\b", req, re.IGNORECASE)
-                and not any(re.search(r"\d|today|date", item.value, re.IGNORECASE) for item in value.elts)
-                for op, value in zip(node.ops, node.comparators)
-            )
+            fragments = _compares_fragments(node, req, api_names)
             if exact_check and (not controlled or copies_example):
                 issues.append(
                     f"{test.name} asserts an illustrative example as an exact output"

@@ -10,11 +10,7 @@ _SUPPORT_WORDS = re.compile(r"\b(?:on|onto|upon|atop|above|over|top|stacked|moun
 _BESIDE = ("next_to", "left_of", "right_of", "in_front_of", "behind", "around")
 
 
-def tidy(plan: S.ScenePlan, description: str, shell_names: list[str] = ()) -> tuple[S.ScenePlan, list[str]]:
-    plan = plan.model_copy(deep=True)
-    notes: list[str] = []
-    _drop_extras(plan, notes)
-    _merge_identical(plan, notes)
+def _fix_shapes(plan: S.ScenePlan, description: str, shell_names: list[str], notes: list[str]) -> None:
     for o in plan.objects:
         width, depth, height = o.size
         if depth > height >= width and re.search(r"\b(?:tall|standing|upright)\b", o.description, re.IGNORECASE):
@@ -22,7 +18,6 @@ def tidy(plan: S.ScenePlan, description: str, shell_names: list[str] = ()) -> tu
             notes.append(f"'{o.id}' is described as tall: depth and height were swapped")
         if o.build == "shell" and height < 0.05 * max(width, depth):
             o.build = "assembled"  # a flat thing has no outline to loft
-    objects = {o.id: o for o in plan.objects}
     wanted = {S.slug(n) for n in shell_names}
     for o in plan.objects:
         if any(w in o.id or w in S.slug(o.name) for w in wanted):  # "car" also finds "car_1"
@@ -30,6 +25,10 @@ def tidy(plan: S.ScenePlan, description: str, shell_names: list[str] = ()) -> tu
         if o.build == "shell" and o.size[1] > o.size[0]:  # the long side faces the viewer
             o.size = (o.size[1], o.size[0], o.size[2])
 
+
+def _fix_relations(plan: S.ScenePlan, description: str, notes: list[str]) -> list[S.Relation]:
+    """The relations without contradictions; some are reworded or turned around."""
+    objects = {o.id: o for o in plan.objects}
     beside = {frozenset((r.subject, r.target)) for r in plan.relations if r.relation in _BESIDE}
     kept: list[S.Relation] = []
     for r in plan.relations:
@@ -38,18 +37,33 @@ def tidy(plan: S.ScenePlan, description: str, shell_names: list[str] = ()) -> tu
             if frozenset((r.subject, r.target)) in beside:
                 notes.append(f"'{r.subject} {r.relation} {r.target}' contradicts another relation and was dropped")
                 continue
-            bulky = subject.size[2] > 0.4 * target.size[2] and (
-                subject.size[0] * subject.size[1] > 0.12 * target.size[0] * target.size[1]
-            )
-            if bulky and not _SUPPORT_WORDS.search(description):
-                r.relation = "next_to"
-                notes.append(f"the text does not put '{r.subject}' on '{r.target}': placed next to it")
+            _check_support(r, subject, target, description, notes)
         elif r.relation in ("around", "next_to") and subject and target:
             single = subject.quantity == 1 and target.quantity == 1
             area = subject.size[0] * subject.size[1], target.size[0] * target.size[1]
             if single and area[0] > 1.5 * area[1]:  # the larger thing stays put, the smaller one goes to it
                 r.subject, r.target = r.target, r.subject
         kept.append(r)
+    return kept
+
+
+def _check_support(r: S.Relation, subject, target, description: str, notes: list[str]) -> None:
+    """A bulky object is only put on another one if the text says so."""
+    bulky = subject.size[2] > 0.4 * target.size[2] and (
+        subject.size[0] * subject.size[1] > 0.12 * target.size[0] * target.size[1]
+    )
+    if bulky and not _SUPPORT_WORDS.search(description):
+        r.relation = "next_to"
+        notes.append(f"the text does not put '{r.subject}' on '{r.target}': placed next to it")
+
+
+def tidy(plan: S.ScenePlan, description: str, shell_names: list[str] = ()) -> tuple[S.ScenePlan, list[str]]:
+    plan = plan.model_copy(deep=True)
+    notes: list[str] = []
+    _drop_extras(plan, notes)
+    _merge_identical(plan, notes)
+    _fix_shapes(plan, description, shell_names, notes)
+    kept = _fix_relations(plan, description, notes)
     unique = {}
     for r in kept:  # one placement per pair; a swap can create a second one
         unique.setdefault(frozenset((r.subject, r.target)), r)

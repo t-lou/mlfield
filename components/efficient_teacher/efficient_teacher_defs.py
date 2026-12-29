@@ -28,8 +28,8 @@ class EfficientTeacherConfig:
     num_classes: int = 80
     # supervised checkpoint of the chosen model (fast_rcnn/fast_rcnn.py or yolo/yolo.py) to start from
     init_checkpoint: str | None = None
-    variant: str = "s"  # yolo: components.cnn.yolo.YOLOVariant: s / m / l / xl
-    # fast_rcnn: ResNet-FPN Faster R-CNN, see experiments/supervised_baselines/fast_rcnn/fast_rcnn_model.py
+    variant: str = "s"  # yolo: components.detection.yolo.YOLOVariant: s / m / l / xl
+    # fast_rcnn: ResNet-FPN Faster R-CNN, see components/detection/fast_rcnn.py
     backbone: str = "resnet50"
     pretrained_backbone: bool = True  # ImageNet weights (downloaded by torchvision); ignored by init_checkpoint
     backbone_checkpoint: str = ""  # alternatively a classifier.py checkpoint of the same ResNet

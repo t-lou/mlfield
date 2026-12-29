@@ -232,7 +232,66 @@ def _as_K(x) -> Tensor | None:
     return None
 
 
-def calib_from_sensor_calibration(  # noqa: C901
+def _view_transform(calibration, axes: str, reference) -> tuple[object, str] | None:
+    """(transform from the sensor to the frame of the points, axes convention), or None (with a warning)."""
+    pose = _lookup(calibration, ["pose"])
+    T = _lookup(pose, ["vehicle_from_sensor"]) if pose is not None else None
+    if T is None:
+        warnings.warn(
+            "calibration has no pose.vehicle_from_sensor; camera geometry disabled for this camera", stacklevel=3
+        )
+        return None
+    if axes == "auto":
+        axes = _lookup(pose, ["axes"]) or "opencv"
+    if reference is not None:
+        ref_pose = _lookup(_lookup(reference, ["pose"]), ["vehicle_from_sensor"])
+        if ref_pose is None:
+            warnings.warn("reference calibration has no pose; camera geometry disabled for this camera", stacklevel=3)
+            return None
+        T = torch.linalg.inv(_orthonormal_pose(ref_pose)) @ _orthonormal_pose(T)
+    return T, axes
+
+
+def _find_intrinsics(calibration, intrinsics, undistorted: bool):
+    """(K, distortion coefficients, lens model); K is None if no pinhole intrinsics can be found."""
+    K = _as_K(intrinsics)
+    if K is None and not undistorted:
+        k_orig = _as_K(_lookup(calibration, ["intrinsic_original"]))
+        d = _lookup(calibration, ["distortion"])
+        lens = _lookup(calibration, ["lens"])
+        if k_orig is not None and d is not None and lens in ("Fisheye", "Telecam"):
+            return k_orig, d, ("fisheye" if lens == "Fisheye" else "brown")
+    if K is None:
+        K = _search_intrinsics(calibration)
+    return K, None, None
+
+
+def _search_intrinsics(calibration):
+    """Look for intrinsics under the common attribute names of the calibration and its camera holders."""
+    for holder in (calibration, _lookup(calibration, ["camera", "cam"]), _lookup(calibration, ["intrinsics"])):
+        if holder is None:
+            continue
+        K = _as_K(_lookup(holder, ["intrinsics", "intrinsic", "camera_matrix", "cam_matrix", "CamMatrix", "K"]))
+        if K is None and holder is not calibration:
+            K = _as_K(holder)  # the holder itself carries fx, fy, cx, cy
+        if K is not None:
+            return K
+    return None
+
+
+def _calibration_image_hw(calibration) -> tuple[int, int] | None:
+    """(H, W) the intrinsics were calibrated for, if the calibration says so."""
+    res = _lookup(calibration, ["resolution"])
+    if res is not None and len(res) == 2:
+        return int(res[0]), int(res[1])  # SensorCalibration.resolution is (H, W)
+    w = _lookup(calibration, ["width", "image_width"])
+    h = _lookup(calibration, ["height", "image_height"])
+    if w is not None and h is not None:
+        return int(h), int(w)
+    return None
+
+
+def calib_from_sensor_calibration(
     calibration,
     image_hw: tuple[int, int],
     axes: Literal["opencv", "flu", "auto"] = "auto",
@@ -258,57 +317,23 @@ def calib_from_sensor_calibration(  # noqa: C901
     Returns the calibration for `image_hw` (the image the backbone sees; K is rescaled by calib_hw -> image_hw),
     or None (with a warning) if no intrinsics can be found, in which case the camera is simply used without geometry.
     """
-    pose = _lookup(calibration, ["pose"])
-    T = _lookup(pose, ["vehicle_from_sensor"]) if pose is not None else None
-    if T is None:
-        warnings.warn(
-            "calibration has no pose.vehicle_from_sensor; camera geometry disabled for this camera", stacklevel=2
-        )
+    view = _view_transform(calibration, axes, reference)
+    if view is None:
         return None
-    if axes == "auto":
-        axes = _lookup(pose, ["axes"]) or "opencv"
-    if reference is not None:
-        ref_pose = _lookup(_lookup(reference, ["pose"]), ["vehicle_from_sensor"])
-        if ref_pose is None:
-            warnings.warn("reference calibration has no pose; camera geometry disabled for this camera", stacklevel=2)
-            return None
-        T = torch.linalg.inv(_orthonormal_pose(ref_pose)) @ _orthonormal_pose(T)
-    dist, dist_model = None, None
-    K = _as_K(intrinsics)
-    if K is None and not undistorted:
-        k_orig = _as_K(_lookup(calibration, ["intrinsic_original"]))
-        d = _lookup(calibration, ["distortion"])
-        lens = _lookup(calibration, ["lens"])
-        if k_orig is not None and d is not None and lens in ("Fisheye", "Telecam"):
-            K, dist, dist_model = k_orig, d, ("fisheye" if lens == "Fisheye" else "brown")
-    if K is None:
-        for holder in (calibration, _lookup(calibration, ["camera", "cam"]), _lookup(calibration, ["intrinsics"])):
-            if holder is None:
-                continue
-            K = _as_K(_lookup(holder, ["intrinsics", "intrinsic", "camera_matrix", "cam_matrix", "CamMatrix", "K"]))
-            if K is None and holder is not calibration:
-                K = _as_K(holder)  # the holder itself carries fx, fy, cx, cy
-            if K is not None:
-                break
+    T, axes = view
+    K, dist, dist_model = _find_intrinsics(calibration, intrinsics, undistorted)
     if K is None:
         warnings.warn(
             "no pinhole intrinsics found on the calibration; pass `intrinsics=`. Geometry disabled.", stacklevel=2
         )
         return None
     if calib_hw is None:
-        res = _lookup(calibration, ["resolution"])
-        if res is not None and len(res) == 2:
-            calib_hw = (int(res[0]), int(res[1]))  # SensorCalibration.resolution is (H, W)
+        calib_hw = _calibration_image_hw(calibration)
     if calib_hw is None:
-        w = _lookup(calibration, ["width", "image_width"])
-        h = _lookup(calibration, ["height", "image_height"])
-        if w is not None and h is not None:
-            calib_hw = (int(h), int(w))
-        else:
-            warnings.warn(
-                "calibration image size unknown: assuming the intrinsics refer to the model input size", stacklevel=2
-            )
-            calib_hw = tuple(image_hw)
+        warnings.warn(
+            "calibration image size unknown: assuming the intrinsics refer to the model input size", stacklevel=2
+        )
+        calib_hw = tuple(image_hw)
     calib = CameraCalib.from_sensor(T, K, calib_hw, axes, dist=dist, dist_model=dist_model)
     if tuple(calib_hw) != tuple(image_hw):
         calib = calib.transformed(scale=(image_hw[1] / calib_hw[1], image_hw[0] / calib_hw[0]), new_hw=tuple(image_hw))

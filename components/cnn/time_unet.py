@@ -84,45 +84,16 @@ class TimeContextUNet(ContextUNet):
         """``cond``: (B, cond_dim, h, w) dense features, any grid size. ``null``: (B,) bool, samples that are
         unconditional (their ``cond`` is ignored and the null embedding is added to the time embedding; the caller
         also blanks the image condition in ``inputs``)."""
-        emb = self.time_mlp(timestep_embedding(t, self.time_dim))
-        if null is not None:
-            if self.null_emb is None:
-                raise ValueError("null samples need add_null_condition")
-            emb = emb + null.to(emb.dtype)[:, None] * self.null_emb
+        emb = self._embed_time(t, null)
         h, w = inputs.shape[-2:]
         pad_h, pad_w = -h % self.multiple, -w % self.multiple
         x = F.pad(inputs, (0, pad_w, 0, pad_h), mode="replicate")
         if self.patch > 1:
             x = F.pixel_unshuffle(x, self.patch)
         raw = x
-        x = self.stem(x)
-        skips = []
-        for i, block in enumerate(self.encoder):
-            x = self.encoder_time[i](self._run(block, x), emb)
-            if i < len(self.down):
-                skips.append(x)
-                x = self.down[i](x)
-
-        x = self.middle_time(self._run(self.middle, x), emb)
-        if self.cond_proj is not None:
-            if cond is None:
-                raise ValueError("this network was built with add_condition_input: pass cond")
-            cond = F.interpolate(cond.to(x.dtype), size=x.shape[-2:], mode="bilinear", align_corners=False)
-            if null is not None:
-                cond = cond * (~null).to(cond.dtype).view(-1, 1, 1, 1)
-            x = x + self.cond_proj(cond)
-        scene = None
-        if self.context is not None:
-            x, scene = self._run(self.context, x)
-        x = self._run(self.after_context, x)
-        repa = self.repa_head(x) if self.repa_head is not None and self.training else None
-
-        for i, (up, block) in enumerate(zip(self.up, self.decoder)):
-            x = up(x) if isinstance(up, UpsampleConv) else up(F.interpolate(x, scale_factor=2, mode="nearest"))
-            x = self._run(block, torch.cat((x, skips.pop()), dim=1))
-            x = self.decoder_time[i](x, emb)
-            if i < len(self.fuse):
-                x = self._run(self.fuse[i], x, scene)
+        x, skips = self._encode(self.stem(x), emb)
+        x, scene, repa = self._bottleneck(x, emb, cond, null)
+        x = self._decode(x, skips, scene, emb)
 
         if self.refine_in is not None:
             x = x + self.refine_in(torch.cat((x, raw), dim=1))
@@ -139,6 +110,52 @@ class TimeContextUNet(ContextUNet):
         if self.aux_head is not None:
             aux["bins"] = self.aux_head(features)
         return x, aux
+
+    def _embed_time(self, t: torch.Tensor, null: torch.Tensor | None) -> torch.Tensor:
+        emb = self.time_mlp(timestep_embedding(t, self.time_dim))
+        if null is None:
+            return emb
+        if self.null_emb is None:
+            raise ValueError("null samples need add_null_condition")
+        return emb + null.to(emb.dtype)[:, None] * self.null_emb
+
+    def _encode(self, x: torch.Tensor, emb: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        skips = []
+        for i, block in enumerate(self.encoder):
+            x = self.encoder_time[i](self._run(block, x), emb)
+            if i < len(self.down):
+                skips.append(x)
+                x = self.down[i](x)
+        return x, skips
+
+    def _bottleneck(self, x: torch.Tensor, emb: torch.Tensor, cond: torch.Tensor | None, null: torch.Tensor | None):
+        """Middle stage with conditioning and context. Returns ``(x, scene, repa)``; the last two may be ``None``."""
+        x = self.middle_time(self._run(self.middle, x), emb)
+        if self.cond_proj is not None:
+            x = x + self._project_condition(cond, null, x)
+        scene = None
+        if self.context is not None:
+            x, scene = self._run(self.context, x)
+        x = self._run(self.after_context, x)
+        repa = self.repa_head(x) if self.repa_head is not None and self.training else None
+        return x, scene, repa
+
+    def _project_condition(self, cond: torch.Tensor | None, null: torch.Tensor | None, x: torch.Tensor) -> torch.Tensor:
+        if cond is None:
+            raise ValueError("this network was built with add_condition_input: pass cond")
+        cond = F.interpolate(cond.to(x.dtype), size=x.shape[-2:], mode="bilinear", align_corners=False)
+        if null is not None:
+            cond = cond * (~null).to(cond.dtype).view(-1, 1, 1, 1)
+        return self.cond_proj(cond)
+
+    def _decode(self, x: torch.Tensor, skips: list[torch.Tensor], scene, emb: torch.Tensor) -> torch.Tensor:
+        for i, (up, block) in enumerate(zip(self.up, self.decoder)):
+            x = up(x) if isinstance(up, UpsampleConv) else up(F.interpolate(x, scale_factor=2, mode="nearest"))
+            x = self._run(block, torch.cat((x, skips.pop()), dim=1))
+            x = self.decoder_time[i](x, emb)
+            if i < len(self.fuse):
+                x = self._run(self.fuse[i], x, scene)
+        return x
 
 
 def add_condition_input(net: TimeContextUNet, cond_dim: int) -> TimeContextUNet:

@@ -1,4 +1,4 @@
-"""Adapter for ``components.vit.detr.DeTr`` (softmax logits with no-object class last).
+"""Adapter for ``components.detection.detr.DeTr`` (softmax logits with no-object class last).
 
 DeTr's own forward returns only (out, distill_loss) and hides the decoder features, so the adapter
 re-runs the backbone and ``DeTr.decode`` to expose ``query_embeds`` (needed for cross-view query
@@ -19,14 +19,14 @@ import torch
 from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
-from components.semi_detr.semi_detr_defs import DETRAdapter, DETROutput, Target
-from components.vit.detr import (
+from components.detection.detr import (
     DeTr,
     DetrArchConfig,
     DetrVariant,
     HungarianMatcher,
     SetCriterion,
 )
+from components.semi_detr.semi_detr_defs import DETRAdapter, DETROutput, Target
 
 
 class DeTrAdapter(DETRAdapter):

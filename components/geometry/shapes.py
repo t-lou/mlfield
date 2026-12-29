@@ -49,7 +49,7 @@ def convex_hull(points: np.ndarray) -> Mesh:
     for i in range(n):
         for j in range(i + 1, n):
             normals = np.cross(points[j] - points[i], points[j + 1 :] - points[i])
-            for offset, normal in enumerate(normals):
+            for normal in normals:
                 length = np.linalg.norm(normal)
                 if length < 1e-12:
                     continue
@@ -181,6 +181,34 @@ def prism(points, depth: float) -> Mesh:
     return Mesh(v, faces)
 
 
+def _clip_openings(openings, hw: float, hh: float) -> list[tuple]:
+    """(x0, x1, z0, z1) of every opening, clipped to the slab; degenerate ones are dropped."""
+    holes = []
+    for x, z, w, h in openings:
+        x0, x1 = np.clip([x - w / 2, x + w / 2], -hw, hw)
+        z0, z1 = np.clip([z - h / 2, z + h / 2], -hh, hh)
+        if x1 - x0 > 1e-6 and z1 - z0 > 1e-6:
+            holes.append((x0, x1, z0, z1))
+    return holes
+
+
+def _cell_quads(solid: np.ndarray, i: int, k: int, x0, x1, z0, z1, t: float) -> list[tuple]:
+    """Faces of the solid grid cell (i, k): front, back and the sides that border an empty cell."""
+    quads = [
+        ((x0, -t, z0), (x1, -t, z0), (x1, -t, z1), (x0, -t, z1)),  # front
+        ((x1, t, z0), (x0, t, z0), (x0, t, z1), (x1, t, z1)),  # back
+    ]
+    if i == 0 or not solid[i - 1, k]:
+        quads.append(((x0, t, z0), (x0, -t, z0), (x0, -t, z1), (x0, t, z1)))
+    if i == solid.shape[0] - 1 or not solid[i + 1, k]:
+        quads.append(((x1, -t, z0), (x1, t, z0), (x1, t, z1), (x1, -t, z1)))
+    if k == 0 or not solid[i, k - 1]:
+        quads.append(((x0, t, z0), (x1, t, z0), (x1, -t, z0), (x0, -t, z0)))
+    if k == solid.shape[1] - 1 or not solid[i, k + 1]:
+        quads.append(((x0, -t, z1), (x1, -t, z1), (x1, t, z1), (x0, t, z1)))
+    return quads
+
+
 def panel(width: float, height: float, thickness: float, openings=()) -> Mesh:
     """Upright slab in the XZ plane with rectangular holes.
 
@@ -188,12 +216,7 @@ def panel(width: float, height: float, thickness: float, openings=()) -> Mesh:
     grid cells and only the faces between a solid and an empty cell are emitted, so the result stays watertight.
     """
     hw, hh = width / 2, height / 2
-    holes = []
-    for x, z, w, h in openings:
-        x0, x1 = np.clip([x - w / 2, x + w / 2], -hw, hw)
-        z0, z1 = np.clip([z - h / 2, z + h / 2], -hh, hh)
-        if x1 - x0 > 1e-6 and z1 - z0 > 1e-6:
-            holes.append((x0, x1, z0, z1))
+    holes = _clip_openings(openings, hw, hh)
     xs = np.unique(np.round([-hw, hw, *(v for h in holes for v in h[:2])], 7))
     zs = np.unique(np.round([-hh, hh, *(v for h in holes for v in h[2:])], 7))
     cx, cz = (xs[:-1] + xs[1:]) / 2, (zs[:-1] + zs[1:]) / 2
@@ -215,21 +238,9 @@ def panel(width: float, height: float, thickness: float, openings=()) -> Mesh:
         faces.extend([(i[0], i[1], i[2]), (i[0], i[2], i[3])])
 
     t = thickness / 2
-    for i in range(len(cx)):
-        for k in range(len(cz)):
-            if not solid[i, k]:
-                continue
-            x0, x1, z0, z1 = xs[i], xs[i + 1], zs[k], zs[k + 1]
-            quad((x0, -t, z0), (x1, -t, z0), (x1, -t, z1), (x0, -t, z1))  # front
-            quad((x1, t, z0), (x0, t, z0), (x0, t, z1), (x1, t, z1))  # back
-            if i == 0 or not solid[i - 1, k]:
-                quad((x0, t, z0), (x0, -t, z0), (x0, -t, z1), (x0, t, z1))
-            if i == len(cx) - 1 or not solid[i + 1, k]:
-                quad((x1, -t, z0), (x1, t, z0), (x1, t, z1), (x1, -t, z1))
-            if k == 0 or not solid[i, k - 1]:
-                quad((x0, t, z0), (x1, t, z0), (x1, -t, z0), (x0, -t, z0))
-            if k == len(cz) - 1 or not solid[i, k + 1]:
-                quad((x0, -t, z1), (x1, -t, z1), (x1, t, z1), (x0, t, z1))
+    for i, k in np.argwhere(solid):
+        for corners in _cell_quads(solid, i, k, xs[i], xs[i + 1], zs[k], zs[k + 1], t):
+            quad(*corners)
     return Mesh(verts, faces)
 
 

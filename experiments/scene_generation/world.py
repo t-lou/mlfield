@@ -63,36 +63,33 @@ def _ribbon(points: np.ndarray, width: float, z: float) -> Mesh:
     return Mesh(v, faces)
 
 
-def environment_nodes(plan: S.ScenePlan, layout: Layout, seed: int) -> list[Node]:
+def _indoor_nodes(env, layout: Layout) -> list[Node]:
+    """Floor and the walls that were asked for."""
     w, d = layout.extent
-    env = plan.environment
-    nodes = []
-    if env.setting == "indoor":
-        floor = shapes.box((w, d, 0.1)).transformed(translation=(0, 0, -0.05))
-        nodes.append(Node("floor", "environment", "floor", [BuiltPart("floor", env.ground, floor)]))
-        height = float(np.clip(env.size[2], 2.0, 8.0))
-        walls = []
-        for wall, length in ((side, w if side == "back" else d) for side in env.wall_sides):
-            holes = []
-            for along, z, width, tall in layout.wall_openings.get(wall, []):
-                u = -along if wall == "right" else along  # the panel is turned to the wall it belongs to
-                holes.append((u, z + tall / 2 - height / 2, width, tall))
-            mesh = shapes.panel(length, height, WALL_THICKNESS, holes)
-            turn, position = {
-                "back": (0, (0, d / 2, height / 2)),
-                "left": (90, (-w / 2, 0, height / 2)),
-                "right": (-90, (w / 2, 0, height / 2)),
-            }[wall]
-            walls.append(
-                BuiltPart(f"wall_{wall}", env.walls, mesh.transformed(rotation_matrix((0, 0, turn)), position))
-            )
-        if walls:
-            nodes.append(Node("walls", "environment", "walls", walls))
-        return nodes
-    if env.setting == "studio":  # nothing that was not asked for
-        return nodes
+    floor = shapes.box((w, d, 0.1)).transformed(translation=(0, 0, -0.05))
+    nodes = [Node("floor", "environment", "floor", [BuiltPart("floor", env.ground, floor)])]
+    height = float(np.clip(env.size[2], 2.0, 8.0))
+    walls = []
+    for wall, length in ((side, w if side == "back" else d) for side in env.wall_sides):
+        holes = []
+        for along, z, width, tall in layout.wall_openings.get(wall, []):
+            u = -along if wall == "right" else along  # the panel is turned to the wall it belongs to
+            holes.append((u, z + tall / 2 - height / 2, width, tall))
+        mesh = shapes.panel(length, height, WALL_THICKNESS, holes)
+        turn, position = {
+            "back": (0, (0, d / 2, height / 2)),
+            "left": (90, (-w / 2, 0, height / 2)),
+            "right": (-90, (w / 2, 0, height / 2)),
+        }[wall]
+        walls.append(BuiltPart(f"wall_{wall}", env.walls, mesh.transformed(rotation_matrix((0, 0, turn)), position)))
+    if walls:
+        nodes.append(Node("walls", "environment", "walls", walls))
+    return nodes
 
-    strips = {o.id: o for o in plan.objects if o.kind == "ground_strip"}
+
+def _ground_mesh(layout: Layout, strips: dict, seed: int) -> Mesh:
+    """Uneven ground with a bed for every strip that has a depth."""
+    w, d = layout.extent
     cell = float(np.clip(max(w, d) / 160, 0.1, 0.5))
     for s in layout.strips:
         if strips[s.object_id].depth:
@@ -113,7 +110,20 @@ def environment_nodes(plan: S.ScenePlan, layout: Layout, seed: int) -> list[Node
     i, j = np.meshgrid(np.arange(ny - 1), np.arange(nx - 1), indexing="ij")
     a = (i * nx + j).ravel()
     faces = np.concatenate([np.stack([a, a + 1, a + nx + 1], 1), np.stack([a, a + nx + 1, a + nx], 1)])
-    nodes.append(Node("ground", "environment", "ground", [BuiltPart("ground", env.ground, Mesh(v, faces))]))
+    return Mesh(v, faces)
+
+
+def environment_nodes(plan: S.ScenePlan, layout: Layout, seed: int) -> list[Node]:
+    env = plan.environment
+    if env.setting == "indoor":
+        return _indoor_nodes(env, layout)
+    nodes = []
+    if env.setting == "studio":  # nothing that was not asked for
+        return nodes
+
+    strips = {o.id: o for o in plan.objects if o.kind == "ground_strip"}
+    ground = BuiltPart("ground", env.ground, _ground_mesh(layout, strips, seed))
+    nodes.append(Node("ground", "environment", "ground", [ground]))
     for strip in layout.strips:
         depth = strips[strip.object_id].depth
         level = -0.4 * depth if depth else 0.02
@@ -167,7 +177,10 @@ def frame_camera(plan: S.ScenePlan, layout: Layout, nodes: list[Node], aspect: f
 
 def make_light(art: S.ArtDirection, indoor: bool) -> Light:
     lit = art.lighting
-    unit = lambda c: tuple(min(1.0, max(0.0, x / 255 if max(c) > 1 else x)) for x in c)
+
+    def unit(c):
+        return tuple(min(1.0, max(0.0, x / 255 if max(c) > 1 else x)) for x in c)
+
     azimuth, elevation = lit.sun_azimuth, lit.sun_elevation
     if indoor:  # the sun comes through the open front
         azimuth, elevation = float(np.clip(azimuth, 140, 220)), float(np.clip(elevation, 35, 65))

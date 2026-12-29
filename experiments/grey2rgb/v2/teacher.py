@@ -2,7 +2,7 @@
 
 import torch
 import torch.nn.functional as F
-from components.vit.teacher_models import TeacherModel, create_teacher_model
+from components.distillation.teacher_models import TeacherModel, create_teacher_model
 from torch.utils.checkpoint import checkpoint
 
 from .config import SemanticConfig

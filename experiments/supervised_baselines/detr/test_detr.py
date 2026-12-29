@@ -5,14 +5,13 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.nn.functional as F
-from components.semi_detr.detr_adapter import DeTrAdapter
-from components.vit.detr import (
+from components.detection.detr import (
     DeTr as SharedDeTr,
 )
-from components.vit.detr import DetrDecoder as SharedDetrDecoder
-from components.vit.detr import DetrEncoder as SharedDetrEncoder
-from components.vit.detr import DetrHead as SharedDetrHead
-from components.vit.detr import (
+from components.detection.detr import DetrDecoder as SharedDetrDecoder
+from components.detection.detr import DetrEncoder as SharedDetrEncoder
+from components.detection.detr import DetrHead as SharedDetrHead
+from components.detection.detr import (
     HungarianMatcher,
     SetCriterion,
     _abs_xywh_to_norm_cxcywh,
@@ -23,8 +22,9 @@ from components.vit.detr import (
     generalized_box_iou,
     generalized_box_iou_loss,
 )
-from components.vit.dino_defs import DINOConfig
-from components.vit.dino_model import DINOModel
+from components.self_supervised.dino_defs import DINOConfig
+from components.self_supervised.dino_model import DINOModel
+from components.semi_detr.detr_adapter import DeTrAdapter
 from experiments.supervised_baselines.detr.detr import train
 from experiments.supervised_baselines.detr.detr_dino import FrozenDinoDetr
 from experiments.supervised_baselines.detr.detr_dino import main as frozen_dino_main
@@ -46,7 +46,7 @@ def test_paired_giou_preserves_loss_and_gradients_without_pairwise_matrix():
     target[0] = 0
     expected = 1 - generalized_box_iou(box_cxcywh_to_xyxy(pred), box_cxcywh_to_xyxy(target)).diag().mean()
     expected_gradient = torch.autograd.grad(expected, pred)[0]
-    with patch("components.vit.detr.generalized_box_iou", side_effect=AssertionError("pairwise allocation")):
+    with patch("components.detection.detr.generalized_box_iou", side_effect=AssertionError("pairwise allocation")):
         actual = generalized_box_iou_loss(pred, target)
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(torch.autograd.grad(actual, pred)[0], expected_gradient)
@@ -63,7 +63,7 @@ def test_matching_disables_autograd_but_detection_loss_backpropagates():
         assert not torch.is_grad_enabled()
         return original_cdist(*args, **kwargs)
 
-    with patch("components.vit.detr.torch.cdist", side_effect=cdist):
+    with patch("components.detection.detr.torch.cdist", side_effect=cdist):
         indices = matcher(logits, boxes, targets)
     assert indices[0][0].tolist() == [0, 1]
     assert indices[0][1].tolist() == [1, 0]
@@ -424,7 +424,7 @@ def test_teacher_distillation_aligns_features_and_preserves_detection_outputs(ch
     ("name", "norm"), [("dino", "denormalize"), ("dino-v1", "none"), ("dino-v2", "none"), ("mae", "none")]
 )
 def test_teacher_factory_uses_dataset_normalization_and_explicit_options(name, norm):
-    with patch("components.vit.detr.create_teacher_model", return_value=_SpatialTeacher()) as factory:
+    with patch("components.detection.detr.create_teacher_model", return_value=_SpatialTeacher()) as factory:
         teacher = _load_teacher_model(name, "weights.pth", "small", "cpu", input_size=32, random_init=True)
     assert teacher is not None
     assert factory.call_args.kwargs == {
@@ -436,7 +436,7 @@ def test_teacher_factory_uses_dataset_normalization_and_explicit_options(name, n
         "random_init": True,
     }
     with (
-        patch("components.vit.detr.create_teacher_model", return_value=None),
+        patch("components.detection.detr.create_teacher_model", return_value=None),
         pytest.raises(RuntimeError, match="Could not create"),
     ):
         _load_teacher_model(name, None, "auto", "cpu")
@@ -483,7 +483,7 @@ def test_teacher_training_saves_only_detector_weights_and_resumes(tmp_path):
     with (
         patch("experiments.supervised_baselines.detr.detr.get_device", return_value=torch.device("cpu")),
         patch("experiments.supervised_baselines.detr.detr._create_detection_loaders", return_value=(loader, loader)),
-        patch("components.vit.detr.create_teacher_model", side_effect=lambda **kwargs: _SpatialTeacher()),
+        patch("components.detection.detr.create_teacher_model", side_effect=lambda **kwargs: _SpatialTeacher()),
     ):
         train(
             epochs=2,
@@ -658,7 +658,7 @@ def test_frozen_dino_inference_reconstructs_required_backbone(tmp_path):
         },
         path,
     )
-    with patch("components.vit.detr._load_teacher_model", return_value=backbone) as load_backbone:
+    with patch("components.detection.detr._load_teacher_model", return_value=backbone) as load_backbone:
         loaded, size, _ = load_model(path, backbone_checkpoint="relocated.pth")
     assert load_backbone.call_args.args[1] == "relocated.pth" and size == 32
     images = torch.randn(1, 3, 32, 32)
@@ -827,8 +827,8 @@ def test_deformable_training_saves_config_resumes_and_reloads(tmp_path, box_refi
 def test_trainer_flags_and_yaml_configure_the_runs(tmp_path):
     import argparse
 
+    from components.detection.detr_train_config import DetrTrainConfig, DetrV2TrainConfig
     from components.utils.config import parse_config_args
-    from components.vit.detr_train_config import DetrTrainConfig, DetrV2TrainConfig
 
     path = tmp_path / "detr.yaml"
     argv = [

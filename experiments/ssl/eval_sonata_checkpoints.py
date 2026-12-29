@@ -268,30 +268,10 @@ def coarse_voxel_size(model: Sonata) -> float:
     return float(base * math.prod(strides[:stage]))
 
 
-@torch.no_grad()
-def evaluate_cloud(  # noqa: C901
-    model: Sonata,
-    sample: dict,
-    device: torch.device,
-    teacher_temp: float,
-    seed: int,
-    knn: int,
-    probe_points: int = 3000,
-) -> tuple[dict, dict]:
-    """Metrics of one cloud and the arrays that are pooled over clouds (prototype ids, features, probe targets)."""
-    c = model.cfg
-    batch = to_device(sample, device)
-    gviews, lviews = batch["global_views"], batch.get("local_views") or []
-    k = c.num_prototypes
-    m: dict = {}
-    pool: dict = {}
-    rng = np.random.default_rng(seed)
-
-    # 1) held-out training objective (eval mode -> no drop-path; masks / subsampling seeded).
-    # NOTE: the teacher targets move during training, so these losses are not strictly comparable across steps.
+def _held_out_losses(model: Sonata, batch: dict, teacher_temp: float, seed: int) -> dict:
     torch.manual_seed(seed)
     out = model(batch, teacher_temp=teacher_temp)
-    m.update(
+    return dict(
         eval_loss_total=float(out["loss"]),
         eval_loss_mask=float(out["mask"]),
         eval_loss_roll_mask=float(out["roll_mask"]),
@@ -300,27 +280,12 @@ def evaluate_cloud(  # noqa: C901
         sinkhorn_proto_usage=float(out["proto_usage"]),
     )
 
-    # 2) teacher prototypes + features at the loss level (up_cast_level) of global view 0
-    t0 = model._encode(model.teacher, [gviews[0]], masked=False)
-    t0_mask = model.teacher.mask_head(t0.feat)
-    t0_unmask = model.teacher.unmask_head(t0.feat)
-    health, _ = compute_metrics(_np(t0.origin), _np(t0_mask), _np(t0_unmask), _np(t0.feat), knn, seed, teacher_temp)
-    m.update(health)
-    t0_pid = t0_mask.argmax(1)
-    pool["pid_mask"], pool["pid_unmask"] = _np(t0_pid).astype(np.int32), _np(t0_unmask.argmax(1)).astype(np.int32)
 
-    # 2b) rows for the geometry probe (targets from the neighbourhood of every coarse point)
-    targets = geometry_targets(_np(t0.origin))
-    if targets is not None:
-        rows = rng.choice(len(targets), size=min(probe_points, len(targets)), replace=False)
-        pool["probe_feat"], pool["probe_target"] = _np(t0.feat)[rows], targets[rows]
-
-    # 3) masked student vs. teacher (rows align: same view -> same grid_coord -> same pooling)
-    torch.manual_seed(seed + 1)
-    s0 = model._encode(model.student, [gviews[0]], masked=True)
-    s_logits = model.student.mask_head(s0.feat)
-    s_pid = s_logits.argmax(1)
-    masked = s0.mask
+def _masked_metrics(model: Sonata, s_logits, s_pid, masked, t0_mask, t0_pid, teacher_temp: float) -> dict:
+    """Agreement of the masked student with the teacher."""
+    c = model.cfg
+    k = c.num_prototypes
+    m: dict = {}
     m["coarse_mask_fraction"] = float(masked.float().mean())
     if masked.any():
         sp, tp = _np(s_pid[masked]).astype(int), _np(t0_pid[masked]).astype(int)
@@ -345,48 +310,118 @@ def evaluate_cloud(  # noqa: C901
         m["st_top5_masked"] = float((top5 == t0_pid[masked][:, None]).any(-1).float().mean())
     if (~masked).any():
         m["st_agree_unmasked"] = float((s_pid[~masked] == t0_pid[~masked]).float().mean())
+    return m
 
-    # 4) cross-view teacher consistency between the two *training* global views (nearest matched point)
-    if len(gviews) > 1:
-        a, b = gviews[0], gviews[1]
-        m["cross_view_inputs_identical"] = bool(
-            a["grid_coord"].shape == b["grid_coord"].shape
-            and torch.equal(a["grid_coord"], b["grid_coord"])
-            and torch.equal(a["feat"], b["feat"])
-        )
-        t1 = model._encode(model.teacher, [gviews[1]], masked=False)
-        ia, ib = match_points(t0.origin, t0.scene, t1.origin, t1.scene, 1, c.match_radius)
-        if ia.numel():
-            pa = _np(t0_pid[ia]).astype(int)
-            pb = _np(model.teacher.mask_head(t1.feat).argmax(1)[ib]).astype(int)
-            m["cross_view_match_fraction"] = float(ia.numel() / max(t0.feat.shape[0], 1))
-            m["cross_view_proto_agree"] = float((pa == pb).mean())
-            m["cross_view_chance"] = agreement_chance(pa, pb, k)
-            m["cross_view_lift"] = m["cross_view_proto_agree"] - m["cross_view_chance"]
 
-    # 4b) correspondence retrieval against augmented views of the same scene. "light" = voxel dropout only (what a
-    # density-robust encoder should survive), full = additionally rotation + scale + re-voxelisation (invariance that
-    # the current training never asks for, so it is informational).
+def _cross_view_metrics(model: Sonata, gviews: list, t0, t0_pid) -> dict:
+    c = model.cfg
+    k = c.num_prototypes
+    m: dict = {}
+    a, b = gviews[0], gviews[1]
+    m["cross_view_inputs_identical"] = bool(
+        a["grid_coord"].shape == b["grid_coord"].shape
+        and torch.equal(a["grid_coord"], b["grid_coord"])
+        and torch.equal(a["feat"], b["feat"])
+    )
+    t1 = model._encode(model.teacher, [gviews[1]], masked=False)
+    ia, ib = match_points(t0.origin, t0.scene, t1.origin, t1.scene, 1, c.match_radius)
+    if ia.numel():
+        pa = _np(t0_pid[ia]).astype(int)
+        pb = _np(model.teacher.mask_head(t1.feat).argmax(1)[ib]).astype(int)
+        m["cross_view_match_fraction"] = float(ia.numel() / max(t0.feat.shape[0], 1))
+        m["cross_view_proto_agree"] = float((pa == pb).mean())
+        m["cross_view_chance"] = agreement_chance(pa, pb, k)
+        m["cross_view_lift"] = m["cross_view_proto_agree"] - m["cross_view_chance"]
+    return m
+
+
+def _correspondence_metrics(model: Sonata, view: dict, t0, seed: int) -> dict:
+    c = model.cfg
+    m: dict = {}
     voxel = tuple(c.input_grid.voxel_size) if c.input_grid is not None else (1.0, 1.0, 1.0)
     radius = 1.5 * coarse_voxel_size(model)
     for full, prefix in ((False, "corr_light_"), (True, "corr_")):
         gen = torch.Generator().manual_seed(seed + 7)
-        aug = augment_view(gviews[0], voxel, model.teacher.backbone.serial_depth, gen, full)
+        aug = augment_view(view, voxel, model.teacher.backbone.serial_depth, gen, full)
         if aug is None:
             continue
         ta = model._encode(model.teacher, [aug], masked=False)
         res = correspondence_retrieval(_np(ta.feat), _np(ta.origin), _np(t0.feat), _np(t0.origin), radius)
         m.update({prefix + key.removeprefix("corr_"): value for key, value in res.items()})
+    return m
+
+
+def _local_global_metrics(model: Sonata, local_view: dict, t0, t0_unmask) -> dict:
+    """Local view (student, unmask head) vs. teacher global view 0."""
+    c = model.cfg
+    k = c.num_prototypes
+    m: dict = {}
+    sl = model._encode(model.student, [local_view], masked=False)
+    ia, ib = match_points(sl.origin, sl.scene, t0.origin, t0.scene, 1, c.match_radius)
+    if ia.numel():
+        pl = _np(model.student.unmask_head(sl.feat).argmax(1)[ia]).astype(int)
+        pg = _np(t0_unmask.argmax(1)[ib]).astype(int)
+        m["local_global_agree"] = float((pl == pg).mean())
+        m["local_global_lift"] = m["local_global_agree"] - agreement_chance(pl, pg, k)
+    return m
+
+
+@torch.no_grad()
+def evaluate_cloud(
+    model: Sonata,
+    sample: dict,
+    device: torch.device,
+    teacher_temp: float,
+    seed: int,
+    knn: int,
+    probe_points: int = 3000,
+) -> tuple[dict, dict]:
+    """Metrics of one cloud and the arrays that are pooled over clouds (prototype ids, features, probe targets)."""
+    batch = to_device(sample, device)
+    gviews, lviews = batch["global_views"], batch.get("local_views") or []
+    m: dict = {}
+    pool: dict = {}
+    rng = np.random.default_rng(seed)
+
+    # 1) held-out training objective (eval mode -> no drop-path; masks / subsampling seeded).
+    # NOTE: the teacher targets move during training, so these losses are not strictly comparable across steps.
+    m.update(_held_out_losses(model, batch, teacher_temp, seed))
+
+    # 2) teacher prototypes + features at the loss level (up_cast_level) of global view 0
+    t0 = model._encode(model.teacher, [gviews[0]], masked=False)
+    t0_mask = model.teacher.mask_head(t0.feat)
+    t0_unmask = model.teacher.unmask_head(t0.feat)
+    health, _ = compute_metrics(_np(t0.origin), _np(t0_mask), _np(t0_unmask), _np(t0.feat), knn, seed, teacher_temp)
+    m.update(health)
+    t0_pid = t0_mask.argmax(1)
+    pool["pid_mask"], pool["pid_unmask"] = _np(t0_pid).astype(np.int32), _np(t0_unmask.argmax(1)).astype(np.int32)
+
+    # 2b) rows for the geometry probe (targets from the neighbourhood of every coarse point)
+    targets = geometry_targets(_np(t0.origin))
+    if targets is not None:
+        rows = rng.choice(len(targets), size=min(probe_points, len(targets)), replace=False)
+        pool["probe_feat"], pool["probe_target"] = _np(t0.feat)[rows], targets[rows]
+
+    # 3) masked student vs. teacher (rows align: same view -> same grid_coord -> same pooling)
+    torch.manual_seed(seed + 1)
+    s0 = model._encode(model.student, [gviews[0]], masked=True)
+    s_logits = model.student.mask_head(s0.feat)
+    s_pid = s_logits.argmax(1)
+    masked = s0.mask
+    m.update(_masked_metrics(model, s_logits, s_pid, masked, t0_mask, t0_pid, teacher_temp))
+
+    # 4) cross-view teacher consistency between the two *training* global views (nearest matched point)
+    if len(gviews) > 1:
+        m.update(_cross_view_metrics(model, gviews, t0, t0_pid))
+
+    # 4b) correspondence retrieval against augmented views of the same scene. "light" = voxel dropout only (what a
+    # density-robust encoder should survive), full = additionally rotation + scale + re-voxelisation (invariance that
+    # the current training never asks for, so it is informational).
+    m.update(_correspondence_metrics(model, gviews[0], t0, seed))
 
     # 5) local view (student, unmask head) vs. teacher global view 0 (unmask head)
     if lviews:
-        sl = model._encode(model.student, [lviews[0]], masked=False)
-        ia, ib = match_points(sl.origin, sl.scene, t0.origin, t0.scene, 1, c.match_radius)
-        if ia.numel():
-            pl = _np(model.student.unmask_head(sl.feat).argmax(1)[ia]).astype(int)
-            pg = _np(t0_unmask.argmax(1)[ib]).astype(int)
-            m["local_global_agree"] = float((pl == pg).mean())
-            m["local_global_lift"] = m["local_global_agree"] - agreement_chance(pl, pg, k)
+        m.update(_local_global_metrics(model, lviews[0], t0, t0_unmask))
     return m, pool
 
 
@@ -728,7 +763,7 @@ def print_summary(results: list[dict], baseline: dict | None = None) -> None:
 # --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
-def main() -> int:  # noqa: C901
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("checkpoint_dir", type=Path, help="Folder with Sonata training checkpoints (step_*.pt/.pth)")
     parser.add_argument("pcd_dir", type=Path, help="Folder with evaluation PCD/PLY clouds (searched recursively)")
@@ -766,7 +801,47 @@ def main() -> int:  # noqa: C901
         help="Reuse results of unchanged checkpoints from an existing report at --output (same settings)",
     )
     parser.add_argument("--device", help="Torch device (default: project device selection)")
-    args = parser.parse_args()
+    return parser
+
+
+def _evaluate_checkpoints(
+    checkpoints: list, reuse: dict, args, device, in_channels: int, samples: list, teacher_temp: float, reference
+) -> list[dict]:
+    results = []
+    for step, path in checkpoints:
+        if str(path) in reuse:
+            results.append(reuse[str(path)])
+            continue
+        print(f"  step {step:>8}: {path.name} ...", flush=True)
+        try:
+            results.append(evaluate_checkpoint(path, step, args, device, in_channels, samples, teacher_temp, reference))
+        except Exception as exc:  # one unreadable/incompatible checkpoint must not abort the sweep
+            message = f"{type(exc).__name__}: {str(exc).strip().splitlines()[0][:160] if str(exc).strip() else ''}"
+            print(f"    failed: {message}", file=sys.stderr)
+            results.append({"step": step, "checkpoint": str(path), "error": message})
+    return results
+
+
+def _write_and_print(report: dict, args, output: Path, results: list, baseline) -> None:
+    write_report(report, output)
+    if args.html:
+        write_html(report, args.html)
+        print(f"Saved HTML report to {args.html}")
+    if args.csv:
+        write_csv(report, args.csv)
+        print(f"Saved CSV to {args.csv}")
+    print_summary(results, baseline)
+    rec = report["ranking"]["recommended"]
+    if rec:
+        print(f"Recommended checkpoint: step {rec['step']} (score {rec.get('score')})")
+    print(f"Convergence: {report['convergence'].get('_overall', {}).get('suggestion', 'n/a (need >= 3 checkpoints)')}")
+    for alert in report["alerts"]:
+        print(f"ALERT step {alert['step']}: {alert['metric']} {alert['previous']} -> {alert['current']}")
+    print(f"Saved report to {output}")
+
+
+def main() -> int:
+    args = _parser().parse_args()
 
     try:
         experiment = load_yaml(args.path_config, SonataExperimentConfig)
@@ -808,20 +883,7 @@ def main() -> int:  # noqa: C901
             baseline = build_baseline(checkpoints[-1][1], args, device, samples, teacher_temp)
         reference = baseline["mean"] if baseline else None
 
-        results = []
-        for step, path in checkpoints:
-            if str(path) in reuse:
-                results.append(reuse[str(path)])
-                continue
-            print(f"  step {step:>8}: {path.name} ...", flush=True)
-            try:
-                results.append(
-                    evaluate_checkpoint(path, step, args, device, in_channels, samples, teacher_temp, reference)
-                )
-            except Exception as exc:  # noqa: BLE001 - one unreadable/incompatible checkpoint must not abort the sweep
-                message = f"{type(exc).__name__}: {str(exc).strip().splitlines()[0][:160] if str(exc).strip() else ''}"
-                print(f"    failed: {message}", file=sys.stderr)
-                results.append({"step": step, "checkpoint": str(path), "error": message})
+        results = _evaluate_checkpoints(checkpoints, reuse, args, device, in_channels, samples, teacher_temp, reference)
 
         alerts = build_alerts(results)
         report = {
@@ -839,23 +901,7 @@ def main() -> int:  # noqa: C901
             "trends": build_trends(results, baseline),
         }
         enrich(report)  # adds ranking (recommended checkpoint) and convergence
-        write_report(report, output)
-        if args.html:
-            write_html(report, args.html)
-            print(f"Saved HTML report to {args.html}")
-        if args.csv:
-            write_csv(report, args.csv)
-            print(f"Saved CSV to {args.csv}")
-        print_summary(results, baseline)
-        rec = report["ranking"]["recommended"]
-        if rec:
-            print(f"Recommended checkpoint: step {rec['step']} (score {rec.get('score')})")
-        print(
-            f"Convergence: {report['convergence'].get('_overall', {}).get('suggestion', 'n/a (need >= 3 checkpoints)')}"
-        )
-        for alert in alerts:
-            print(f"ALERT step {alert['step']}: {alert['metric']} {alert['previous']} -> {alert['current']}")
-        print(f"Saved report to {output}")
+        _write_and_print(report, args, output, results, baseline)
         return 0
     except (FileNotFoundError, ImportError, RuntimeError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)

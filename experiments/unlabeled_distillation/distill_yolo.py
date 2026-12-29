@@ -14,10 +14,10 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from components.cnn.yolo import ConvBlock
+from components.detection.yolo import ConvBlock
+from components.distillation.teacher_models import create_teacher_model
 from components.utils.logger import logger
 from components.utils.run import setup_run
-from components.vit.teacher_models import create_teacher_model
 
 from .common import (
     build_loader,

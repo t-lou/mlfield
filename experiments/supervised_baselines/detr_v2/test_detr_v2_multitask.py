@@ -4,7 +4,7 @@ import json
 
 import pytest
 import torch
-from components.vit.detr_v2 import DetrV2, DetrV2Config
+from components.detection.detr_v2 import DetrV2, DetrV2Config
 from experiments.supervised_baselines.detr_v2.data import DetrTransform, make_loaders, stride_masks
 from experiments.supervised_baselines.detr_v2.detr_v2 import evaluate, train
 from experiments.supervised_baselines.detr_v2.losses import _among, detr_v2_loss, uncertain_points

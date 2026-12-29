@@ -11,7 +11,7 @@ from components.utils.logger import logger
 from components.utils.sample_vis import heatmap, save_sample_grid
 from components.utils.train_utils import autocast, to_float
 
-from experiments.grey2rgb.v1.engine import build_val_loader  # noqa: F401  (re-exported: same loader as v1)
+from experiments.grey2rgb.v1.engine import build_val_loader as build_val_loader  # re-export: same loader as v1
 from experiments.grey2rgb.v2.metrics import compute_metrics_v2
 from experiments.grey2rgb.v2.teacher import SemanticTeacher
 

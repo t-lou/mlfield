@@ -16,7 +16,7 @@ import argparse
 import time
 
 import torch
-from components.vit.detr import (
+from components.detection.detr import (
     DeTr,
     DetrArchConfig,
     DetrVariant,

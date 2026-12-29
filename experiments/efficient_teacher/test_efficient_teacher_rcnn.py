@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import pytest
 import torch
+from components.detection.fast_rcnn import FastRCNNConfig, build_fast_rcnn
 from components.efficient_teacher.efficient_teacher_defs import EfficientTeacherConfig
 from components.efficient_teacher.two_stage import (
     EfficientTeacherRCNN,
@@ -20,7 +21,6 @@ from torchvision.models.detection.roi_heads import RoIHeads
 from torchvision.models.detection.rpn import RegionProposalNetwork
 
 from experiments.efficient_teacher import train as et_train
-from experiments.supervised_baselines.fast_rcnn.fast_rcnn_model import FastRCNNConfig, build_fast_rcnn
 from experiments.supervised_baselines.fast_rcnn.test_fast_rcnn import _make_coco
 
 SIZE = 96

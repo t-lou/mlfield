@@ -322,7 +322,10 @@ class SonataNet(nn.Module):
             raise ValueError(f"up_cast_level must be in [0, {n - 1}]")
         self.backbone = SonataBackbone(bb)
         in_dim = sum(bb.enc_channels[n - 1 - cfg.up_cast_level :])  # skip feats are concatenated
-        make = lambda: PrototypeHead(in_dim, cfg.head_hidden, cfg.head_bottleneck, cfg.num_prototypes)  # noqa: E731
+
+        def make():
+            return PrototypeHead(in_dim, cfg.head_hidden, cfg.head_bottleneck, cfg.num_prototypes)
+
         self.mask_head, self.unmask_head = make(), make()
 
 
@@ -533,7 +536,7 @@ class Sonata(nn.Module):
         return torch.stack(losses).mean() if losses else ref.sum() * 0.0
 
     # -- forward ------------------------------------------------------------ #
-    def forward(self, batch: dict, teacher_temp: float) -> dict[str, torch.Tensor]:  # noqa: C901
+    def forward(self, batch: dict, teacher_temp: float) -> dict[str, torch.Tensor]:
         c = self.cfg
         gviews, lviews = batch["global_views"], batch.get("local_views") or []
         Vg = len(gviews)
@@ -560,18 +563,7 @@ class Sonata(nn.Module):
         l_mask = soft_ce(s_mask_logits, q_mask[sel], c.student_temp)
 
         # 2) roll-mask loss: masked points of view v vs teacher view v+1
-        roll = []
-        for v in range(Vg):
-            w = (v + 1) % Vg
-            ids = (sel_view == v).nonzero().squeeze(1)
-            idt = (t.view == w).nonzero().squeeze(1)
-            if ids.numel() == 0:
-                continue
-            loss = self._matched_loss(
-                s_mask_logits[ids], q_mask, sel_origin[ids], sel_scene[ids], t.origin[idt], t.scene[idt], idt
-            )
-            if loss is not None:
-                roll.append(loss)
+        roll = self._roll_mask_losses(Vg, t, q_mask, s_mask_logits, sel_view, sel_scene, sel_origin)
         l_roll = self._mean(roll, s_mask_logits)
 
         # 3) unmask loss: local views vs every teacher global view
@@ -582,19 +574,7 @@ class Sonata(nn.Module):
             keep = self._subsample(torch.arange(sl.feat.shape[0], device=sl.feat.device))
             s_un_logits = self.student.unmask_head(sl.feat[keep])
             l_view, l_scene, l_origin = sl.view[keep], sl.scene[keep], sl.origin[keep]
-            un = []
-            t_rows = [(t.view == w).nonzero().squeeze(1) for w in range(Vg)]  # teacher rows of every global view
-            for l_ in range(len(lviews)):
-                ids = (l_view == l_).nonzero().squeeze(1)
-                if ids.numel() == 0:
-                    continue
-                for w in range(Vg):
-                    idt = t_rows[w]
-                    loss = self._matched_loss(
-                        s_un_logits[ids], q_unmask, l_origin[ids], l_scene[ids], t.origin[idt], t.scene[idt], idt
-                    )
-                    if loss is not None:
-                        un.append(loss)
+            un = self._unmask_losses(len(lviews), Vg, t, q_unmask, s_un_logits, l_view, l_scene, l_origin)
             if un:
                 l_unmask = l_unmask + torch.stack(un).mean()
 
@@ -613,6 +593,37 @@ class Sonata(nn.Module):
             target_entropy=tgt_entropy,
             proto_usage=usage_ppl,
         )
+
+    def _roll_mask_losses(self, Vg: int, t, q_mask, logits, view, scene, origin) -> list:
+        """Masked points of view v vs teacher view v+1, one loss per view that has matches."""
+        roll = []
+        for v in range(Vg):
+            w = (v + 1) % Vg
+            ids = (view == v).nonzero().squeeze(1)
+            idt = (t.view == w).nonzero().squeeze(1)
+            if ids.numel() == 0:
+                continue
+            loss = self._matched_loss(logits[ids], q_mask, origin[ids], scene[ids], t.origin[idt], t.scene[idt], idt)
+            if loss is not None:
+                roll.append(loss)
+        return roll
+
+    def _unmask_losses(self, num_local: int, Vg: int, t, q_unmask, logits, view, scene, origin) -> list:
+        """Every local view vs every teacher global view."""
+        un = []
+        t_rows = [(t.view == w).nonzero().squeeze(1) for w in range(Vg)]  # teacher rows of every global view
+        for l_ in range(num_local):
+            ids = (view == l_).nonzero().squeeze(1)
+            if ids.numel() == 0:
+                continue
+            for w in range(Vg):
+                idt = t_rows[w]
+                loss = self._matched_loss(
+                    logits[ids], q_unmask, origin[ids], scene[ids], t.origin[idt], t.scene[idt], idt
+                )
+                if loss is not None:
+                    un.append(loss)
+        return un
 
     @torch.no_grad()
     def extract_features(self, view: dict, up_levels: int | None = None, use_teacher: bool = True) -> Encoded:
@@ -1083,31 +1094,12 @@ class SonataPCDDataset(Dataset):
         array, fields = self.dataset[idx]
         field_to_idx = self._field_indexes(array, fields, idx)
 
-        row_count = array.shape[0]
-        coordinates = torch.zeros((row_count, 3), dtype=torch.float32)
-        for axis, coord_field in enumerate(self.coord_names):
-            source_idx = field_to_idx.get(coord_field)
-            if source_idx is None:
-                raise ValueError(f"Point cloud at {self.paths[idx]} is missing coordinate field {coord_field!r}")
-            coordinates[:, axis] = torch.as_tensor(array[:, source_idx], dtype=torch.float32)
-        valid = torch.isfinite(coordinates).all(dim=1)
-        coordinates = coordinates[valid]
-        if coordinates.shape[0] == 0:
-            raise ValueError(f"Point cloud at {self.paths[idx]} contains no finite XYZ coordinates")
+        coordinates, valid = self._read_coordinates(array, field_to_idx, idx)
 
         if self.xyz_only:
             features = None
         elif self.feature_fields:
-            features = torch.zeros((row_count, len(self.feature_fields)), dtype=torch.float32)
-            for column, field in enumerate(self.feature_fields):
-                source_idx = field_to_idx.get(field.lower())
-                if source_idx is not None:
-                    features[:, column] = torch.as_tensor(array[:, source_idx], dtype=torch.float32)
-            features = torch.nan_to_num(features[valid], nan=0.0, posinf=0.0, neginf=0.0)
-            features = (features - features.mean(dim=0, keepdim=True)) / features.std(
-                dim=0, keepdim=True, unbiased=False
-            ).clamp_min(1e-6)
-            features = features.clamp(-10, 10)
+            features = self._read_features(array, field_to_idx, valid)
         else:
             features = coordinates
 
@@ -1143,6 +1135,36 @@ class SonataPCDDataset(Dataset):
             "global_views": [make_view(all_indices), make_view(all_indices)],
             "local_views": [make_view(local_indices)],
         }
+
+    def _read_coordinates(self, array, field_to_idx: dict, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """(finite XYZ, mask of the rows that are kept)"""
+        row_count = array.shape[0]
+        coordinates = torch.zeros((row_count, 3), dtype=torch.float32)
+        for axis, coord_field in enumerate(self.coord_names):
+            source_idx = field_to_idx.get(coord_field)
+            if source_idx is None:
+                raise ValueError(f"Point cloud at {self.paths[idx]} is missing coordinate field {coord_field!r}")
+            coordinates[:, axis] = torch.as_tensor(array[:, source_idx], dtype=torch.float32)
+        valid = torch.isfinite(coordinates).all(dim=1)
+        coordinates = coordinates[valid]
+        if coordinates.shape[0] == 0:
+            raise ValueError(f"Point cloud at {self.paths[idx]} contains no finite XYZ coordinates")
+        return coordinates, valid
+
+    def _read_features(self, array, field_to_idx: dict, valid: torch.Tensor) -> torch.Tensor:
+        """The configured feature fields, standardized per cloud."""
+        row_count = array.shape[0]
+        features = torch.zeros((row_count, len(self.feature_fields)), dtype=torch.float32)
+        for column, name in enumerate(self.feature_fields):
+            source_idx = field_to_idx.get(name.lower())
+            if source_idx is not None:
+                features[:, column] = torch.as_tensor(array[:, source_idx], dtype=torch.float32)
+        features = torch.nan_to_num(features[valid], nan=0.0, posinf=0.0, neginf=0.0)
+        features = (features - features.mean(dim=0, keepdim=True)) / features.std(
+            dim=0, keepdim=True, unbiased=False
+        ).clamp_min(1e-6)
+        features = features.clamp(-10, 10)
+        return features
 
 
 def _single_item_collate(items: list[dict]) -> dict:

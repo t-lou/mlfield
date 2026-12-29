@@ -278,7 +278,7 @@ class TransformerModel(nn.Module):
       image (needs ``geometry.bev_extent`` and the map layout of the LiDAR BEV).
     """
 
-    def __init__(  # noqa: C901
+    def __init__(
         self,
         params: MmpercParams,
         vit_config: ViTConfig | None = None,
@@ -314,65 +314,12 @@ class TransformerModel(nn.Module):
 
         if fusion_type not in ("perceiver", "futr"):
             raise ValueError("fusion_type must be 'perceiver' or 'futr'")
-        self._fusion_type = fusion_type
-        self.geometry_config = geometry if geometry is not None else CameraGeometryConfig()
-        geo = self.geometry_config
-        if fusion_type == "futr" and geometry is not None and geo.enabled:
-            warnings.warn(
-                "FuTrFusionBlock cannot use camera calibration; geometry is ignored (use fusion_type='perceiver')",
-                stacklevel=2,
-            )
-        self._use_fusion = params.use_lidar and params.use_camera
-        # geometry needs a camera and the perceiver fusion; the BEV sampler additionally needs the LiDAR branch
-        self._geometry_on = bool(params.use_camera and geo.enabled and fusion_type == "perceiver")
-        self._camera_modality = f"camera_{self._sensor_name}"
-        self._calibrations: dict[str, object] = {}
-        self._reference_calibration = None
-        self._calib_hw = dict(calibration_image_hw or {})
-        self._calib_cache: dict[tuple, CameraCalib | None] = {}
-        if self._geometry_on:
-            try:
-                self._calibrations[self._sensor_name] = load_sensor_calibration(
-                    Path(params.path_calibration), sensor_name=self._sensor_name, sensor_type="camera"
-                )
-                if geo.reference_sensor is not None:
-                    self._reference_calibration = load_sensor_calibration(
-                        Path(params.path_calibration), sensor_name=geo.reference_sensor, sensor_type="camera"
-                    )
-            except (OSError, KeyError, ValueError) as err:
-                warnings.warn(
-                    f"camera calibration could not be loaded ({err}); running without static geometry", stacklevel=2
-                )
-                self._calibrations.clear()
+        self._init_geometry(params, fusion_type, geometry, calibration_image_hw)
         if self._use_fusion:
             if fusion_type == "futr":
                 self.fusion = FuTrFusionBlock(params=params)
             else:
-                modalities = [ModalitySpec("bev", channels, "grid")]
-                cam_kwargs = {}
-                if self._geometry_on:
-                    cam_kwargs = dict(
-                        geo_dim=7,
-                        geo_num_bands=geo.geo_num_bands,
-                        geo_max_freq=geo.geo_max_freq,
-                        geo_dropout=geo.geo_dropout,
-                    )
-                modalities.append(ModalitySpec(self._camera_modality, channels, "seq", **cam_kwargs))
-                if self._geometry_on and geo.use_bev_sampler:
-                    if geo.bev_extent is None:
-                        raise ValueError("geometry.use_bev_sampler needs geometry.bev_extent=((x0, y0), (x1, y1))")
-                    if not params.use_lidar:
-                        raise ValueError("geometry.use_bev_sampler needs the LiDAR branch for the BEV grid size")
-                    bev_hw = (self.lidar_encoder.out_h, self.lidar_encoder.out_w)
-                    self.cam_bev_sampler = CameraBEVSampler(
-                        bev_hw,
-                        geo.bev_extent,
-                        z_levels=tuple(z + geo.bev_ground_z for z in geo.z_levels),
-                        camera_names=[self._sensor_name],
-                        cell_xy=bev_cell_xy(bev_hw, geo.bev_extent, geo.bev_layout),
-                    )
-                    modalities.append(ModalitySpec("cam_bev", channels, "grid", pool_stride=2))
-                self.fusion = PerceiverFusionBlock(params=params, modalities=modalities, **(fusion_kwargs or {}))
+                self._init_perceiver_fusion(params, channels, fusion_kwargs)
 
         if params.pred_bbox:
             self.bbox_head = BBox3dHead(channels)
@@ -385,6 +332,78 @@ class TransformerModel(nn.Module):
                 skip_channels=self.cam_encoder.out_channels,
             )
         self._params = params
+
+    def _init_geometry(
+        self,
+        params: MmpercParams,
+        fusion_type: str,
+        geometry: CameraGeometryConfig | None,
+        calibration_image_hw: dict[str, tuple[int, int]] | None,
+    ) -> None:
+        """Set up the camera geometry state and load the static calibrations."""
+        self._fusion_type = fusion_type
+        self.geometry_config = geometry if geometry is not None else CameraGeometryConfig()
+        geo = self.geometry_config
+        if fusion_type == "futr" and geometry is not None and geo.enabled:
+            warnings.warn(
+                "FuTrFusionBlock cannot use camera calibration; geometry is ignored (use fusion_type='perceiver')",
+                stacklevel=3,
+            )
+        self._use_fusion = params.use_lidar and params.use_camera
+        # geometry needs a camera and the perceiver fusion; the BEV sampler additionally needs the LiDAR branch
+        self._geometry_on = bool(params.use_camera and geo.enabled and fusion_type == "perceiver")
+        self._camera_modality = f"camera_{self._sensor_name}"
+        self._calibrations: dict[str, object] = {}
+        self._reference_calibration = None
+        self._calib_hw = dict(calibration_image_hw or {})
+        self._calib_cache: dict[tuple, CameraCalib | None] = {}
+        if self._geometry_on:
+            self._load_calibrations(Path(params.path_calibration))
+
+    def _load_calibrations(self, path: Path) -> None:
+        geo = self.geometry_config
+        try:
+            self._calibrations[self._sensor_name] = load_sensor_calibration(
+                path, sensor_name=self._sensor_name, sensor_type="camera"
+            )
+            if geo.reference_sensor is not None:
+                self._reference_calibration = load_sensor_calibration(
+                    path, sensor_name=geo.reference_sensor, sensor_type="camera"
+                )
+        except (OSError, KeyError, ValueError) as err:
+            warnings.warn(
+                f"camera calibration could not be loaded ({err}); running without static geometry", stacklevel=4
+            )
+            self._calibrations.clear()
+
+    def _init_perceiver_fusion(self, params: MmpercParams, channels: int, fusion_kwargs: dict | None) -> None:
+        """The perceiver fusion block and, if enabled, the camera BEV sampler feeding it."""
+        geo = self.geometry_config
+        modalities = [ModalitySpec("bev", channels, "grid")]
+        cam_kwargs = {}
+        if self._geometry_on:
+            cam_kwargs = dict(
+                geo_dim=7,
+                geo_num_bands=geo.geo_num_bands,
+                geo_max_freq=geo.geo_max_freq,
+                geo_dropout=geo.geo_dropout,
+            )
+        modalities.append(ModalitySpec(self._camera_modality, channels, "seq", **cam_kwargs))
+        if self._geometry_on and geo.use_bev_sampler:
+            if geo.bev_extent is None:
+                raise ValueError("geometry.use_bev_sampler needs geometry.bev_extent=((x0, y0), (x1, y1))")
+            if not params.use_lidar:
+                raise ValueError("geometry.use_bev_sampler needs the LiDAR branch for the BEV grid size")
+            bev_hw = (self.lidar_encoder.out_h, self.lidar_encoder.out_w)
+            self.cam_bev_sampler = CameraBEVSampler(
+                bev_hw,
+                geo.bev_extent,
+                z_levels=tuple(z + geo.bev_ground_z for z in geo.z_levels),
+                camera_names=[self._sensor_name],
+                cell_xy=bev_cell_xy(bev_hw, geo.bev_extent, geo.bev_layout),
+            )
+            modalities.append(ModalitySpec("cam_bev", channels, "grid", pool_stride=2))
+        self.fusion = PerceiverFusionBlock(params=params, modalities=modalities, **(fusion_kwargs or {}))
 
     def _resolve_calib(
         self,

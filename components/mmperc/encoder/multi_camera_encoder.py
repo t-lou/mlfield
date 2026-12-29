@@ -37,7 +37,7 @@ class MultiCameraEncoder(nn.Module):
             pose_vec = cam_encoders[cam_id].cam_pose_vector
             self.register_buffer(f"_default_pose_{idx}", pose_vec.detach().clone())
 
-    def forward(  # noqa: C901
+    def forward(
         self, images: dict[str, Tensor], cam_meta: dict[str, dict[str, Any]] | None = None
     ) -> tuple[dict[str, Tensor], dict[str, Tensor], dict[str, dict[str, Tensor]]]:
         """
@@ -74,40 +74,42 @@ class MultiCameraEncoder(nn.Module):
             if self.use_meta:
                 cam_id_tensor = torch.tensor([idx], device=img.device, dtype=torch.long)
                 cam_id_emb = self.cam_id_embed(cam_id_tensor).view(1, 1, -1)
-
-                pose_vec = getattr(self, f"_default_pose_{idx}").to(img.device)
-                if cam_meta is not None and cam_id in cam_meta:
-                    meta = cam_meta[cam_id]
-                    if isinstance(meta, list):
-                        batch_pose = []
-                        for item in meta:
-                            pose = item.get("pose") if isinstance(item, dict) else None
-                            if pose is None:
-                                batch_pose.append(pose_vec.detach().clone())
-                            else:
-                                batch_pose.append(torch.as_tensor(pose, device=img.device, dtype=pose_vec.dtype))
-                        if batch_pose:
-                            pose_vec = torch.stack(batch_pose)
-                    elif isinstance(meta, dict):
-                        pose = meta.get("pose")
-                        if pose is not None:
-                            pose_vec = torch.as_tensor(pose, device=img.device, dtype=pose_vec.dtype)
-
-                if pose_vec.ndim == 1:
-                    if pose_vec.numel() == 6:
-                        pose_emb = self.pose_mlp_legacy(pose_vec).view(1, 1, -1)
-                    else:
-                        pose_emb = self.pose_mlp(pose_vec).view(1, 1, -1)
-                else:
-                    if pose_vec.shape[-1] == 6:
-                        pose_emb = self.pose_mlp_legacy(pose_vec).unsqueeze(1)
-                    else:
-                        pose_emb = self.pose_mlp(pose_vec).unsqueeze(1)
-
-                tokens = tokens + cam_id_emb + pose_emb
+                pose_vec = self._pose_vector(idx, cam_id, img.device, cam_meta)
+                tokens = tokens + cam_id_emb + self._pose_embedding(pose_vec)
 
             tokens_per_cam[cam_id] = tokens
             feats[cam_id] = feat
             skip_feats[cam_id] = skips
 
         return tokens_per_cam, feats, skip_feats
+
+    def _pose_vector(
+        self, idx: int, cam_id: str, device: torch.device, cam_meta: dict[str, dict[str, Any]] | None
+    ) -> Tensor:
+        """Pose from ``cam_meta`` (one for all samples or one per sample), else the camera's default pose."""
+        default = getattr(self, f"_default_pose_{idx}").to(device)
+        if cam_meta is None or cam_id not in cam_meta:
+            return default
+        meta = cam_meta[cam_id]
+        if isinstance(meta, list):
+            batch_pose = []
+            for item in meta:
+                pose = item.get("pose") if isinstance(item, dict) else None
+                if pose is None:
+                    batch_pose.append(default.detach().clone())
+                else:
+                    batch_pose.append(torch.as_tensor(pose, device=device, dtype=default.dtype))
+            return torch.stack(batch_pose) if batch_pose else default
+        if isinstance(meta, dict):
+            pose = meta.get("pose")
+            if pose is not None:
+                return torch.as_tensor(pose, device=device, dtype=default.dtype)
+        return default
+
+    def _pose_embedding(self, pose_vec: Tensor) -> Tensor:
+        """(B or 1, 1, C) embedding; 6-vectors use the legacy projection, everything else the 4x4 one."""
+        if pose_vec.ndim == 1:
+            mlp = self.pose_mlp_legacy if pose_vec.numel() == 6 else self.pose_mlp
+            return mlp(pose_vec).view(1, 1, -1)
+        mlp = self.pose_mlp_legacy if pose_vec.shape[-1] == 6 else self.pose_mlp
+        return mlp(pose_vec).unsqueeze(1)

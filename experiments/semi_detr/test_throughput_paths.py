@@ -15,14 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import pytest
 import torch
 import torch.nn.functional as F
-from components.semi_detr.data_types import LabeledBatch, ViewBatch
-from components.semi_detr.detr_adapter import DeTrAdapter
-from components.semi_detr.losses import OneToManyLoss, sigmoid_focal_loss
-from components.semi_detr.matching import one_to_many_assign
-from components.semi_detr.semi_detr_data import RepeatSampler
-from components.semi_detr.semi_detr_defs import DETROutput
-from components.semi_detr.semi_detr_transform import SemiTransform, color_jitter, random_erase
-from components.vit.detr import (
+from components.detection.detr import (
     DeTr,
     HungarianMatcher,
     SetCriterion,
@@ -30,6 +23,13 @@ from components.vit.detr import (
     generalized_box_iou,
     generalized_box_iou_loss,
 )
+from components.semi_detr.data_types import LabeledBatch, ViewBatch
+from components.semi_detr.detr_adapter import DeTrAdapter
+from components.semi_detr.losses import OneToManyLoss, sigmoid_focal_loss
+from components.semi_detr.matching import one_to_many_assign
+from components.semi_detr.semi_detr_data import RepeatSampler
+from components.semi_detr.semi_detr_defs import DETROutput
+from components.semi_detr.semi_detr_transform import SemiTransform, color_jitter, random_erase
 
 B, Q, C = 4, 7, 5
 COUNTS = [3, 0, 9, 1]  # includes an empty image and more targets than queries

@@ -3,12 +3,12 @@
 from pathlib import Path
 
 import torch
+from components.detection.detr import DeTr, DetrArchConfig, DetrVariant, infer_arch_options
 from components.semi_detr.checkpoint import load_detector
+from components.semi_detr.evaluation import COCOEvaluator
 from components.semi_detr.semi_detr_defs import DETROutput, SemiDETRConfig
 from components.utils.checkpoint_io import load_checkpoint
 from components.utils.logger import logger
-from components.vit.detr import DeTr, DetrArchConfig, DetrVariant, infer_arch_options
-from experiments.semi_detr.evaluation import COCOEvaluator
 
 
 class EvaluationDetector(torch.nn.Module):
@@ -63,7 +63,7 @@ def load_model(checkpoint_path, device="cpu", image_size=None, backbone_checkpoi
         metadata = checkpoint.get("detector_config", {})
         frozen = checkpoint.get("frozen_dino_settings")
         if frozen:
-            from components.vit.detr import _load_teacher_model
+            from components.detection.detr import _load_teacher_model
             from experiments.supervised_baselines.detr.detr_dino import FrozenDinoDetr
 
             backbone = _load_teacher_model(

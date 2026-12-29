@@ -2,7 +2,7 @@ import json
 
 import numpy as np
 import torch
-from components.cnn.yolo import ConvBlock as SharedConvBlock
+from components.detection.yolo import ConvBlock as SharedConvBlock
 from experiments.unlabeled_distillation import distill_yolo
 from experiments.unlabeled_distillation.distill_yolo import (
     ConvBlock,

@@ -421,7 +421,8 @@ def cloud_batch(view: dict, minimum: int) -> torch.Tensor | None:
     return torch.stack([c[torch.randperm(len(c), device=c.device)[:size]] for c in clouds])
 
 
-def train(config: PointJEPAExperimentConfig, device: torch.device) -> None:
+def _check_inputs(config: PointJEPAExperimentConfig) -> tuple[int, SonataExperimentConfig]:
+    """(minimum points per cloud, data configuration)"""
     c, t = config.model, config.train
     minimum = max(c.num_patches, c.patch_size)
     if t.points_per_cloud < minimum:
@@ -430,6 +431,45 @@ def train(config: PointJEPAExperimentConfig, device: torch.device) -> None:
     if not sonata_path.is_file():
         raise FileNotFoundError(f"Sonata data configuration not found: {sonata_path}")
     sonata = load_yaml(sonata_path, SonataExperimentConfig)
+    return minimum, sonata
+
+
+def _train_step(model, optimizer, xyz: torch.Tensor, step: int, t, amp: bool) -> tuple:
+    """One optimizer and EMA step; returns (loss, gradient norm, learning rate, EMA momentum)."""
+    optimizer.zero_grad(set_to_none=True)
+    with torch.autocast(xyz.device.type, dtype=torch.bfloat16, enabled=amp):
+        loss = model(xyz, collect_stats=(step + 1) % t.log_every == 0)
+    if not torch.isfinite(loss):
+        raise RuntimeError(f"non-finite loss at step {step}")
+    loss.backward()
+    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), t.grad_clip)
+    lr, momentum = _schedule(step, t)
+    for group in optimizer.param_groups:
+        group["lr"] = lr
+    if torch.isfinite(grad_norm):
+        optimizer.step()
+        model.ema_update(momentum)
+    else:
+        warnings.warn(f"step {step}: non-finite grad norm, update skipped", stacklevel=2)
+    return loss, grad_norm, lr, momentum
+
+
+def _log_step(model, step: int, t, values: tuple, started: float, data_time: float) -> None:
+    loss, grad_norm, lr, momentum = values
+    stats = model.last_stats
+    print(
+        f"step {step} | loss {loss.item():.5f} | tgt_std {stats['target_std'].item():.3f} "
+        f"pred_std {stats['pred_std'].item():.3f} rank {effective_rank(stats['target']):.1f} "
+        f"| gn {float(grad_norm):.2f} | lr {lr:.3g} | ema {momentum:.5f} "
+        f"| {(time.perf_counter() - started) / t.log_every:.3f} s/step "
+        f"(data wait {data_time / t.log_every:.3f} s/step)",
+        flush=True,
+    )
+
+
+def train(config: PointJEPAExperimentConfig, device: torch.device) -> None:
+    c, t = config.model, config.train
+    minimum, sonata = _check_inputs(config)
     _, loader = build_train_loader(
         sonata.data.data_dir,
         points_per_cloud=t.points_per_cloud,
@@ -461,32 +501,10 @@ def train(config: PointJEPAExperimentConfig, device: torch.device) -> None:
                 continue
             skipped = 0
             xyz = xyz.to(device, non_blocking=True)
-            optimizer.zero_grad(set_to_none=True)
-            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
-                loss = model(xyz, collect_stats=(step + 1) % t.log_every == 0)
-            if not torch.isfinite(loss):
-                raise RuntimeError(f"non-finite loss at step {step}")
-            loss.backward()
-            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), t.grad_clip)
-            lr, momentum = _schedule(step, t)
-            for group in optimizer.param_groups:
-                group["lr"] = lr
-            if torch.isfinite(grad_norm):
-                optimizer.step()
-                model.ema_update(momentum)
-            else:
-                warnings.warn(f"step {step}: non-finite grad norm, update skipped", stacklevel=2)
+            loss, grad_norm, lr, momentum = _train_step(model, optimizer, xyz, step, t, amp)
             step += 1
             if step % t.log_every == 0:
-                stats = model.last_stats
-                print(
-                    f"step {step} | loss {loss.item():.5f} | tgt_std {stats['target_std'].item():.3f} "
-                    f"pred_std {stats['pred_std'].item():.3f} rank {effective_rank(stats['target']):.1f} "
-                    f"| gn {float(grad_norm):.2f} | lr {lr:.3g} | ema {momentum:.5f} "
-                    f"| {(time.perf_counter() - started) / t.log_every:.3f} s/step "
-                    f"(data wait {data_time / t.log_every:.3f} s/step)",
-                    flush=True,
-                )
+                _log_step(model, step, t, (loss, grad_norm, lr, momentum), started, data_time)
                 started = time.perf_counter()
                 data_time = 0.0
             if step % t.save_every == 0 or step == t.max_steps:

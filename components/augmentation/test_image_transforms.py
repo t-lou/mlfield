@@ -9,7 +9,7 @@ from torchvision import transforms
 
 from components.augmentation.dino import DINOTransform, dino_collate_fn
 from components.augmentation.image_transforms import center_crop_transform, random_crop_transform
-from components.vit.dino_defs import DINOConfig
+from components.self_supervised.dino_defs import DINOConfig
 
 
 @pytest.mark.parametrize("normalize", [False, True])
@@ -44,7 +44,7 @@ def test_random_crop_matches_previous_pipeline(scale, interpolation):
 
 @pytest.mark.parametrize("dino_augmentations", [False, True])
 def test_dino_multicrop_pickling_and_legacy_import(dino_augmentations):
-    from components.vit.dino_transform import DINOTransform as LegacyDINOTransform
+    from components.self_supervised.dino_transform import DINOTransform as LegacyDINOTransform
 
     assert LegacyDINOTransform is DINOTransform
     config = DINOConfig(

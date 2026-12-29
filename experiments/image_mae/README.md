@@ -1,6 +1,6 @@
 # Image MAE
 
-Masked Autoencoder pre-training (He et al., 2021) on the shared ViT encoder (`components/vit/mae.py`, `mae_defs.py`).
+Masked Autoencoder pre-training (He et al., 2021) on the shared ViT encoder (`components/self_supervised/mae.py`, `mae_defs.py`).
 Run as modules from the repository root.
 
 | Entry point | Purpose |

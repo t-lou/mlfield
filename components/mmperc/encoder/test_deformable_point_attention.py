@@ -146,7 +146,10 @@ def test_offsets_gradient_matches_finite_difference():
     # the module casts offsets to fp32, so compare against a fp32 central difference with a loose bound
     a.float()
     x = x.float()
-    loss = lambda: a(x, point).square().sum()  # noqa: E731
+
+    def loss():
+        return a(x, point).square().sum()
+
     loss().backward()
     bias = a.sampling_offsets.bias
     analytic = bias.grad.clone()

@@ -1,11 +1,11 @@
 # DETR
 
-DETR and frozen-DINO DETR (`components.vit.detr`) with COCO evaluation, inference and a speed benchmark.
+DETR and frozen-DINO DETR (`components.detection.detr`) with COCO evaluation, inference and a speed benchmark.
 Part of [`supervised_baselines`](../README.md); run the scripts from the repository root as files, like
 [`semi_detr`](../../semi_detr): `python experiments/supervised_baselines/detr/detr.py ...`.
 
 `detr` and `detr_dino` take their options from `DetrTrainConfig` / `DetrDinoTrainConfig`
-(`components/vit/detr_train_config.py`): every field is a flag, `--path-config` names a YAML file (default
+(`components/detection/detr_train_config.py`): every field is a flag, `--path-config` names a YAML file (default
 `experiments/supervised_baselines/detr/default_detr.yaml` / `default_detr_dino.yaml`, created with the defaults if
 missing) and flags override the file. The run directory (`--output-dir`) gets a log and a `config.yaml` snapshot.
 Booleans are `--augment` / `--no-augment`; the former negative flags became `--no-eval-teacher` (`eval_teacher`),

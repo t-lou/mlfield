@@ -3,11 +3,11 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+from components.self_supervised.dino_defs import DINOConfig
+from components.self_supervised.dino_inf import load_from_checkpoint
+from components.self_supervised.dino_vis import get_features
 from components.utils.config import load_yaml
 from components.utils.device import get_device
-from components.vit.dino_defs import DINOConfig
-from components.vit.dino_inf import load_from_checkpoint
-from components.vit.dino_vis import get_features
 
 
 def render_feature_grids(

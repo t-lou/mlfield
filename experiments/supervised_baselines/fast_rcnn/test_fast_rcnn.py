@@ -4,15 +4,16 @@ from dataclasses import asdict
 import numpy as np
 import pytest
 import torch
-from experiments.supervised_baselines.fast_rcnn import fast_rcnn
-from experiments.supervised_baselines.fast_rcnn.fast_rcnn_model import (
+from components.detection.fast_rcnn import (
     FastRCNNConfig,
     build_fast_rcnn,
     load_fast_rcnn,
     predict,
     to_torchvision_targets,
 )
-from experiments.supervised_baselines.training_utils import epoch_checkpoint_path, latest_epoch_checkpoint
+from components.detection.fast_rcnn_training import images_to_float
+from components.utils.epoch_checkpoints import epoch_checkpoint_path, latest_epoch_checkpoint
+from experiments.supervised_baselines.fast_rcnn import fast_rcnn
 from PIL import Image
 
 SIZE = 64
@@ -209,11 +210,11 @@ def test_boxes_stay_aligned_with_the_object_through_resize_and_augmentation(tmp_
 
 def test_gpu_color_jitter_keeps_range_and_shape_and_changes_pixels():
     images = torch.rand(4, 3, 16, 16)
-    (first, *_) = fast_rcnn._to_float((images * 255).to(torch.uint8), torch.device("cpu"), color_jitter=True)
+    (first, *_) = images_to_float((images * 255).to(torch.uint8), torch.device("cpu"), color_jitter=True)
     assert first.shape == (3, 16, 16) and first.min() >= 0 and first.max() <= 1
-    plain = fast_rcnn._to_float((images * 255).to(torch.uint8), torch.device("cpu"))
+    plain = images_to_float((images * 255).to(torch.uint8), torch.device("cpu"))
     assert not torch.equal(
-        torch.stack(plain), torch.stack(fast_rcnn._to_float((images * 255).to(torch.uint8), torch.device("cpu"), True))
+        torch.stack(plain), torch.stack(images_to_float((images * 255).to(torch.uint8), torch.device("cpu"), True))
     )
 
 
@@ -240,9 +241,9 @@ def test_training_with_augmentation_and_resume_uses_a_new_shuffle(tmp_path):
 
 
 def _classifier_checkpoint(path, arch="resnet18", with_ema=True):
+    from components.classification.classifier_model import ClassifierConfig
+    from components.classification.classifier_model import build_classifier as build_classifier_model
     from components.utils.checkpoint_io import save_checkpoint
-    from experiments.supervised_baselines.classifier.classifier_model import ClassifierConfig
-    from experiments.supervised_baselines.classifier.classifier_model import build_classifier as build_classifier_model
 
     cfg = ClassifierConfig(arch=arch, num_classes=5, image_size=224)
     model, ema = build_classifier_model(cfg), build_classifier_model(cfg)
@@ -295,7 +296,7 @@ def test_training_from_a_classifier_backbone_keeps_the_frozen_statistics_and_loa
 
 
 def test_boxes_stay_float32_under_autocast():
-    from experiments.supervised_baselines.fast_rcnn.fast_rcnn_model import FastRCNNConfig, build_fast_rcnn
+    from components.detection.fast_rcnn import FastRCNNConfig, build_fast_rcnn
 
     model = build_fast_rcnn(FastRCNNConfig(num_classes=3, backbone="resnet18", image_size=128)).eval()
     with torch.inference_mode(), torch.autocast("cpu", dtype=torch.bfloat16):
@@ -304,7 +305,7 @@ def test_boxes_stay_float32_under_autocast():
 
 
 def test_fixed_size_transform_matches_torchvision_resize():
-    from experiments.supervised_baselines.fast_rcnn.fast_rcnn_model import FastRCNNConfig, build_fast_rcnn
+    from components.detection.fast_rcnn import FastRCNNConfig, build_fast_rcnn
     from torchvision.models.detection.transform import GeneralizedRCNNTransform
 
     model = build_fast_rcnn(FastRCNNConfig(num_classes=3, backbone="resnet18", image_size=128))

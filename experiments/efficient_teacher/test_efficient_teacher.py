@@ -10,7 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import pytest
 import torch
-from components.cnn.yolo import YOLOv8, YOLOVariant, _decode_scale
+from components.detection.yolo import YOLOv8, YOLOVariant, _decode_scale
+from components.detection.yolo_loss import assign_cells, compute_yolo_loss
 from components.efficient_teacher.augmentation import drop_erased_boxes, flip_pseudo_boxes, strong_view
 from components.efficient_teacher.efficient_teacher import EfficientTeacher
 from components.efficient_teacher.efficient_teacher_defs import EfficientTeacherConfig
@@ -21,7 +22,6 @@ from torchvision.ops import complete_box_iou_loss
 
 from experiments.efficient_teacher.efficient_teacher_trainer import EfficientTeacherTrainer
 from experiments.efficient_teacher.train import load_initial_weights
-from experiments.supervised_baselines.yolo.yolo import _assign_cells, compute_yolo_loss
 
 CLASSES = 3
 
@@ -42,7 +42,7 @@ def box(batch: int, score: float, obj: float | None = None, cls: int = 1) -> lis
 
 def loss_of(predictions, rows, obj_box_threshold: float = 0.99) -> dict[str, torch.Tensor]:
     pseudo = torch.tensor(rows).reshape(-1, 8)
-    return unsupervised_loss(predictions, pseudo, CLASSES, _assign_cells, 0.6, obj_box_threshold)
+    return unsupervised_loss(predictions, pseudo, CLASSES, assign_cells, 0.6, obj_box_threshold)
 
 
 def test_pseudo_labels_decode_one_confident_cell():
@@ -167,7 +167,7 @@ class Unlabeled(Dataset):
 
 def build(cfg: EfficientTeacherConfig) -> EfficientTeacher:
     student = YOLOv8.from_variant(YOLOVariant.S, num_classes=CLASSES)
-    return EfficientTeacher(student, cfg, compute_yolo_loss, _assign_cells)
+    return EfficientTeacher(student, cfg, compute_yolo_loss, assign_cells)
 
 
 def test_ema_follows_the_ramp(tmp_path):

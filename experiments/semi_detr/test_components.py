@@ -17,9 +17,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import pytest
 import torch
 from components.dataset.coco_like_detection_dataset import COCOLikeDetectionDataset
+from components.detection.detr import DeTr
+from components.semi_detr.builders import build_datasets, build_detr, build_labeled_base, build_unlabeled_base
 from components.semi_detr.checkpoint import validate_training_config
 from components.semi_detr.consistency import cqc_loss
 from components.semi_detr.detr_adapter import DeTrAdapter
+from components.semi_detr.evaluation import COCOEvaluator
 from components.semi_detr.losses import OneToManyLoss
 from components.semi_detr.matching import one_to_many_assign
 from components.semi_detr.pseudo_labels import gmm_low_cost_mask
@@ -33,19 +36,10 @@ from components.semi_detr.semi_detr_data import (
 )
 from components.semi_detr.semi_detr_defs import DETROutput, SemiDETRConfig, Stage
 from components.semi_detr.semi_detr_transform import SemiTransform
+from components.semi_detr.trainer import SemiDETRTrainer
 from components.utils.config import dump_yaml
-from components.vit.detr import DeTr
-from experiments.semi_detr.evaluation import COCOEvaluator
-from experiments.semi_detr.semi_detr_trainer import SemiDETRTrainer
 from experiments.semi_detr.smoke_test import C, DummyDETR, FakeBase
-from experiments.semi_detr.train import (
-    build_datasets,
-    build_detr,
-    build_labeled_base,
-    build_unlabeled_base,
-    main,
-    parse_args,
-)
+from experiments.semi_detr.train import main, parse_args
 from PIL import Image
 
 

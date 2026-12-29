@@ -54,7 +54,7 @@ head -> tanh -> ab / 110
 | Redesigned loss | + semantic perceptual loss, + scene distillation (below) |
 | Training strategy | warm start from v1, stage-wise unfreezing, discounted LR for warm-started weights |
 | Self-supervised pretraining | optional masked-luminance modeling (`pretrain.py`), L only |
-| Perceptual objective | DINO (or MAE / I-JEPA) feature cosine distance, reusing `components/vit/teacher_models.py`; LPIPS from the kickoff notes is not used (extra dependency, DINO is already in the repo) |
+| Perceptual objective | DINO (or MAE / I-JEPA) feature cosine distance, reusing `components/distillation/teacher_models.py`; LPIPS from the kickoff notes is not used (extra dependency, DINO is already in the repo) |
 | Not done (per brief) | no pure ViT, no diffusion, no change to the L/ab contract or the data pipeline |
 
 ### Losses
@@ -187,7 +187,7 @@ What changed for performance (all with identical results, covered by tests):
 - Context blocks use full attention at 1/16: for the 256 px training crops that is 256 tokens, but tokens grow
   with the square of the inference size (`colorize --size`). Large inference sizes need windowing or tiling.
 - `teacher.py` reaches the gradient path of the teacher through `extract_features.__wrapped__` (tested with a
-  real in-house DINO teacher). A public `grad` flag in `components/vit/teacher_models.py` would be cleaner.
+  real in-house DINO teacher). A public `grad` flag in `components/distillation/teacher_models.py` would be cleaner.
 - The teacher sees 224 px images (patch grid ~14x14); the student's context grid is 16x16 and is resized to match.
 - `sem_dist` uses the same kind of teacher as the training loss, so evaluating with a *different* teacher family
   than the one used for training avoids grading the model on its own objective.

@@ -19,9 +19,9 @@ import json
 
 import torch
 from components.dataset.coco_like_detection_dataset import IMAGENET_MEAN, IMAGENET_STD
+from components.detection.detr import box_cxcywh_to_xyxy
 from components.utils.device import get_device
 from components.utils.logger import configure_logger, logger
-from components.vit.detr import box_cxcywh_to_xyxy
 from experiments.supervised_baselines.detr.evaluation import load_model
 from PIL import Image, ImageDraw
 from torchvision.transforms.v2 import functional as TF

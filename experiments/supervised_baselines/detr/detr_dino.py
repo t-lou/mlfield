@@ -16,11 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # project root -> 
 import argparse
 
 import torch
-from components.utils.config import parse_config_args
-from components.utils.device import get_device
-from components.utils.logger import logger
-from components.utils.run import setup_run
-from components.vit.detr import (
+from components.detection.detr import (
     DetrArchConfig,
     DetrDecoder,
     DetrEncoder,
@@ -34,8 +30,14 @@ from components.vit.detr import (
     _resolve_training_recipe,
     _restore_training_state,
 )
-from components.vit.detr_train_config import DetrDinoTrainConfig
-from components.vit.teacher_models import TeacherModel
+from components.detection.detr_train_config import DetrDinoTrainConfig
+from components.distillation.teacher_models import TeacherModel
+from components.utils.config import parse_config_args
+from components.utils.device import get_device
+from components.utils.logger import logger
+from components.utils.run import setup_run
+from components.utils.train_utils import backward_step
+from experiments.supervised_baselines.detr.detr import _log_diagnostics, _save_atomically
 from experiments.supervised_baselines.detr.evaluation import EvaluationDetector, build_evaluator
 from torch import nn
 
@@ -92,16 +94,57 @@ class FrozenDinoDetr(nn.Module):
         return outputs, features.new_zeros(())
 
 
-def train(args: DetrDinoTrainConfig) -> None:  # noqa: C901
+def _validate(args: DetrDinoTrainConfig) -> None:
     if min(args.epochs, args.batch_size, args.image_size, args.num_classes) < 1 or args.start_epoch < 0:
         raise ValueError("epochs, batch-size, image-size and num-classes must be positive; start-epoch non-negative")
     if args.backbone_input_size is not None and args.backbone_input_size < 1:
         raise ValueError("backbone-input-size must be positive")
     if args.learning_rate is not None and not 0 < args.learning_rate < float("inf"):
         raise ValueError("learning-rate must be finite and positive")
-    recipe = _resolve_training_recipe(args.recipe, args.output_dir, args.start_epoch)
     if args.eval_map_every < 0:
         raise ValueError("eval-map-every must be non-negative")
+
+
+def _settings(args: DetrDinoTrainConfig, backbone) -> dict:
+    """What a resumed run must agree on."""
+    return {
+        "backbone": args.backbone,
+        "backbone_checkpoint": str(Path(args.backbone_checkpoint).resolve()) if args.backbone_checkpoint else None,
+        "backbone_variant": args.backbone_variant,
+        "backbone_input_size": backbone.input_size,
+        "backbone_input_norm": args.backbone_input_norm or ("denormalize" if args.backbone == "dino" else "none"),
+        "variant": args.variant,
+        "num_classes": args.num_classes,
+        "image_size": args.image_size,
+    }
+
+
+def _check_resume(path: Path, settings: dict) -> None:
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    if state.get("frozen_dino_settings") != settings:
+        raise ValueError("Resume requires the same frozen DINO source, preprocessing and detector settings")
+
+
+def _train_epoch(
+    model, loader, criterion, optimizer, scaler, device, *, image_size: int, amp_enabled: bool, amp_dtype, clip: bool
+) -> torch.Tensor:
+    """One epoch; returns the summed loss."""
+    total = torch.zeros((), device=device)
+    for images, targets, _ in loader:
+        images = images.to(device, non_blocking=True)
+        targets = [_criterion_targets(target, image_size, device) for target in targets]
+        optimizer.zero_grad(set_to_none=True)
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
+            outputs, _ = model(images)
+        loss = criterion({key: value.float() for key, value in outputs.items()}, targets)["loss"]
+        backward_step(loss, optimizer, scaler, model.parameters(), 0.1 if clip else 0.0)
+        total += loss.detach()
+    return total
+
+
+def train(args: DetrDinoTrainConfig) -> None:
+    _validate(args)
+    recipe = _resolve_training_recipe(args.recipe, args.output_dir, args.start_epoch)
     torch.manual_seed(args.seed)
     device = get_device()
     amp_enabled = args.amp and device.type == "cuda"
@@ -154,21 +197,9 @@ def train(args: DetrDinoTrainConfig) -> None:  # noqa: C901
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.start_epoch + args.epochs)
     save_dir = Path(args.output_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
-    settings = {
-        "backbone": args.backbone,
-        "backbone_checkpoint": str(Path(args.backbone_checkpoint).resolve()) if args.backbone_checkpoint else None,
-        "backbone_variant": args.backbone_variant,
-        "backbone_input_size": backbone.input_size,
-        "backbone_input_norm": args.backbone_input_norm or ("denormalize" if args.backbone == "dino" else "none"),
-        "variant": args.variant,
-        "num_classes": args.num_classes,
-        "image_size": args.image_size,
-    }
+    settings = _settings(args, backbone)
     if args.start_epoch > 0:
-        state = torch.load(save_dir / f"epoch_{args.start_epoch:03d}.pth", map_location="cpu", weights_only=True)
-        if state.get("frozen_dino_settings") != settings:
-            raise ValueError("Resume requires the same frozen DINO source, preprocessing and detector settings")
-        del state
+        _check_resume(save_dir / f"epoch_{args.start_epoch:03d}.pth", settings)
     _restore_training_state(model, optimizer, scaler, save_dir, args.start_epoch, device, scheduler)
     if args.start_epoch + args.epochs > scheduler.T_max:
         raise ValueError("Requested end epoch exceeds the saved cosine schedule; use the remaining epoch count")
@@ -183,21 +214,18 @@ def train(args: DetrDinoTrainConfig) -> None:  # noqa: C901
         model.train()
         if set_epoch is not None:
             set_epoch(epoch)
-        total = torch.zeros((), device=device)
-        for images, targets, _ in train_loader:
-            images = images.to(device, non_blocking=True)
-            targets = [_criterion_targets(target, args.image_size, device) for target in targets]
-            optimizer.zero_grad(set_to_none=True)
-            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
-                outputs, _ = model(images)
-            loss = criterion({key: value.float() for key, value in outputs.items()}, targets)["loss"]
-            scaler.scale(loss).backward()
-            if recipe == "improved":
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 0.1)
-            scaler.step(optimizer)
-            scaler.update()
-            total += loss.detach()
+        total = _train_epoch(
+            model,
+            train_loader,
+            criterion,
+            optimizer,
+            scaler,
+            device,
+            image_size=args.image_size,
+            amp_enabled=amp_enabled,
+            amp_dtype=amp_dtype,
+            clip=recipe == "improved",
+        )
         if len(train_loader) == 0:
             raise RuntimeError("Training loader produced no batches")
         scheduler.step()
@@ -229,19 +257,9 @@ def train(args: DetrDinoTrainConfig) -> None:  # noqa: C901
             foreground_rate,
             ap_text,
         )
-        logger.info(
-            "Validation components | CE=%.4f L1=%.4f GIoU=%.4f | "
-            "foreground_CE=%.4f background_CE=%.4f matched_accuracy=%.4f",
-            diagnostics["ce"],
-            diagnostics["bbox"],
-            diagnostics["giou"],
-            diagnostics["foreground_ce"],
-            diagnostics["background_ce"],
-            diagnostics["matched_accuracy"],
-        )
+        _log_diagnostics(diagnostics)
         path = save_dir / f"epoch_{epoch + 1:03d}.pth"
-        temporary = path.with_name(path.name + ".tmp")
-        torch.save(
+        _save_atomically(
             {
                 "epoch": epoch + 1,
                 "model_state_dict": model.state_dict(),
@@ -262,9 +280,8 @@ def train(args: DetrDinoTrainConfig) -> None:  # noqa: C901
                     "category_ids": train_loader.dataset.category_ids,
                 },
             },
-            temporary,
+            path,
         )
-        temporary.replace(path)
 
 
 def parse_args() -> DetrDinoTrainConfig:

@@ -1,6 +1,6 @@
 """Multi-task loss: the detection loss of the single-task YOLO plus instance-mask and keypoint terms.
 
-Positive cells are the ones of the detection loss (``_assign_cells``), so all tasks supervise the same cells.
+Positive cells are the ones of the detection loss (``assign_cells``), so all tasks supervise the same cells.
 Targets are the flat batch dict of ``collate_multitask``: ``boxes`` (N, 6) [batch, cx, cy, w, h, class], and
 for the enabled tasks ``iscrowd`` (N,), ``masks`` (N, h, w), ``keypoints`` (N, 17, 3), all normalized.
 """
@@ -8,8 +8,8 @@ for the enabled tasks ``iscrowd`` (N,), ``masks`` (N, h, w), ``keypoints`` (N, 1
 import torch
 import torch.nn.functional as F
 from components.augmentation.cnn_augmentations import xywh_to_xyxy
-from components.cnn.yolo_multitask import NUM_KEYPOINTS, decode_keypoint_scale
-from experiments.supervised_baselines.yolo.yolo import _assign_cells, compute_yolo_loss
+from components.detection.yolo_loss import assign_cells, compute_yolo_loss
+from components.detection.yolo_multitask import NUM_KEYPOINTS, decode_keypoint_scale
 
 # COCO OKS constants (pycocotools), one per keypoint
 OKS_SIGMAS = (
@@ -24,7 +24,7 @@ def _positives(det_maps, targets):
     result = []
     for scale, prediction in enumerate(det_maps):
         height, width = prediction.shape[-2:]
-        winner = _assign_cells(boxes[:, 1:6], boxes[:, 0].long(), scale, prediction.shape[0], height, width)
+        winner = assign_cells(boxes[:, 1:6], boxes[:, 0].long(), scale, prediction.shape[0], height, width)
         image, row, column = torch.nonzero(winner >= 0, as_tuple=True)
         result.append((scale, image, row, column, winner[image, row, column]))
     return result

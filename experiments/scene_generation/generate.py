@@ -101,25 +101,41 @@ def config_from(args) -> SceneConfig:
     return cfg
 
 
+def _export_blend(args) -> int:
+    """The 'blender' command: write the .blend of a finished run."""
+    try:
+        export_bundle(
+            args.run / "bundle",
+            args.run / "scene.blend",
+            render=None if args.no_render else args.run / "preview_blender.png",
+            glb=args.run / "scene.glb" if args.glb else None,
+            engine=args.engine,
+        )
+    except RuntimeError as e:
+        print(e, file=sys.stderr)
+        return 1
+    print(f"written: {args.run / 'scene.blend'}")
+    return 0
+
+
+def _print_report(report: dict, out: Path) -> None:
+    measured = report["measured"]
+    print(
+        f"[{report['status']}] {sum(measured['instances_placed'].values())} objects, {measured['triangles']} triangles, "
+        f"{len(measured['hard_relations']['violated'])}/{measured['hard_relations']['total']} hard relations violated, "
+        f"{report['model_calls']} model calls -> {out}"
+    )
+    for note in report["notes"]:
+        print(f"  note: {note}")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.command == "hardware":
         print(hardware_report(detect_hardware(), args.n_ctx, DESIGN_CATALOG))
         return 0
     if args.command == "blender":
-        try:
-            export_bundle(
-                args.run / "bundle",
-                args.run / "scene.blend",
-                render=None if args.no_render else args.run / "preview_blender.png",
-                glb=args.run / "scene.glb" if args.glb else None,
-                engine=args.engine,
-            )
-        except RuntimeError as e:
-            print(e, file=sys.stderr)
-            return 1
-        print(f"written: {args.run / 'scene.blend'}")
-        return 0
+        return _export_blend(args)
 
     cfg = config_from(args)
     blend = args.output if args.output and args.output.suffix == ".blend" else None
@@ -148,14 +164,7 @@ def main(argv: list[str] | None = None) -> int:
             logger.error("No .blend was written (see %s); the other outputs are in %s", out / "logs", out)
             return 1
         shutil.copy(out / "scene.blend", blend)
-    measured = report["measured"]
-    print(
-        f"[{report['status']}] {sum(measured['instances_placed'].values())} objects, {measured['triangles']} triangles, "
-        f"{len(measured['hard_relations']['violated'])}/{measured['hard_relations']['total']} hard relations violated, "
-        f"{report['model_calls']} model calls -> {out}"
-    )
-    for note in report["notes"]:
-        print(f"  note: {note}")
+    _print_report(report, out)
     return 0 if report["status"] == "passed" else 3
 
 

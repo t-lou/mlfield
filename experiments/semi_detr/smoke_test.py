@@ -19,8 +19,8 @@ from components.semi_detr.semi_detr import SemiDETR
 from components.semi_detr.semi_detr_data import LabeledDataset, UnlabeledDataset
 from components.semi_detr.semi_detr_defs import DETRAdapter, DETROutput, SemiDETRConfig
 from components.semi_detr.semi_detr_transform import SemiTransform
+from components.semi_detr.trainer import SemiDETRTrainer
 from components.utils.logger import configure_logger, logger
-from experiments.semi_detr.semi_detr_trainer import SemiDETRTrainer
 from torch import nn
 from torch.utils.data import Dataset
 

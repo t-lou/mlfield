@@ -73,6 +73,29 @@ def build_amp(device: torch.device, use_amp: bool, amp_dtype: str):
     return torch.autocast(device_type="cuda", dtype=torch.float16), torch.amp.GradScaler("cuda", enabled=True)
 
 
+def backward_step(
+    loss: torch.Tensor,
+    optimizer: torch.optim.Optimizer,
+    scaler,
+    params=None,
+    grad_clip: float = 0.0,
+) -> None:
+    """Backward pass and optimizer step, with or without a GradScaler; ``grad_clip > 0`` clips ``params``' norm."""
+    if scaler is None:
+        loss.backward()
+    else:
+        scaler.scale(loss).backward()
+    if grad_clip > 0:
+        if scaler is not None:
+            scaler.unscale_(optimizer)  # clip the true gradients
+        torch.nn.utils.clip_grad_norm_(params, grad_clip)
+    if scaler is None:
+        optimizer.step()
+    else:
+        scaler.step(optimizer)
+        scaler.update()
+
+
 def build_adamw(
     model: nn.Module, lr: float, weight_decay: float, betas: tuple[float, float] = (0.9, 0.999)
 ) -> torch.optim.Optimizer:

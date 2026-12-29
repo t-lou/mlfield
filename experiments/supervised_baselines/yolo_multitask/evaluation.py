@@ -6,8 +6,8 @@ import io
 import numpy as np
 import torch
 import torch.nn.functional as F
-from components.cnn.yolo import decode_predictions
-from components.cnn.yolo_multitask import NUM_KEYPOINTS, decode_keypoint_scale
+from components.detection.yolo import decode_predictions
+from components.detection.yolo_multitask import NUM_KEYPOINTS, decode_keypoint_scale
 
 
 def _encode_masks(logits, boxes, height: int, width: int, chunk: int = 20) -> list[dict]:
@@ -27,6 +27,19 @@ def _encode_masks(logits, boxes, height: int, width: int, chunk: int = 20) -> li
         array = np.asfortranarray(binary.permute(1, 2, 0).to(torch.uint8).cpu().numpy())
         rles.extend(mask_utils.encode(array))
     return rles
+
+
+def _keypoint_entries(entries, labels, points, width: int, height: int, person_class: int) -> list[dict]:
+    """Result entries of the person detections, with keypoints in pixels and visibility probabilities."""
+    points = points.cpu()
+    points[..., 0] *= width
+    points[..., 1] *= height
+    points[..., 2] = points[..., 2].sigmoid()
+    return [
+        {**entry, "keypoints": point}
+        for entry, label, point in zip(entries, labels.tolist(), points.reshape(-1, NUM_KEYPOINTS * 3).tolist())
+        if label == person_class
+    ]
 
 
 def coco_results(outputs, image_ids, image_sizes, category_ids, num_classes, person_class=0, nms_on_cpu=False):
@@ -63,13 +76,9 @@ def coco_results(outputs, image_ids, image_sizes, category_ids, num_classes, per
             for entry, rle in zip(entries, _encode_masks(logits, boxes.to(device), height, width)):
                 results["segm"].append({**entry, "segmentation": rle})
         if keypoints is not None:
-            points = keypoints[batch_index, cells].cpu()
-            points[..., 0] *= width
-            points[..., 1] *= height
-            points[..., 2] = points[..., 2].sigmoid()
-            for entry, label, point in zip(entries, labels.tolist(), points.reshape(-1, NUM_KEYPOINTS * 3).tolist()):
-                if label == person_class:
-                    results["keypoints"].append({**entry, "keypoints": point})
+            results["keypoints"] += _keypoint_entries(
+                entries, labels, keypoints[batch_index, cells], width, height, person_class
+            )
     return results
 
 

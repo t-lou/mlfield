@@ -175,7 +175,10 @@ def _labelled_images(n=10, size=8):
 
 def test_batches_pair_images_with_labels_and_reshuffle_reproducibly():
     images, labels = _labelled_images()
-    make = lambda seed: CachedImageBatches(images, labels, 4, 8, train=True, seed=seed, scale=(1, 1))  # noqa: E731
+
+    def make(seed):
+        return CachedImageBatches(images, labels, 4, 8, train=True, seed=seed, scale=(1, 1))
+
     loader = make(5)
     assert len(loader) == 2  # drop_last for training
     epochs = [[y.tolist() for _, y in loader] for _ in range(2)]

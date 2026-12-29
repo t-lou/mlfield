@@ -1,6 +1,6 @@
 # YOLO
 
-YOLOv8 (`components.cnn.yolo`) with optional distillation from ViT teachers (MAE, DINO, I-JEPA).
+YOLOv8 (`components.detection.yolo`) with optional distillation from ViT teachers (MAE, DINO, I-JEPA).
 Part of [`supervised_baselines`](../README.md); `yolo` runs as a file (`--path-config`, flags, `--output-dir`), the tools as modules from the repository root.
 
 | Entry point | Purpose |

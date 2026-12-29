@@ -10,6 +10,8 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 import torch
+from components.detection.coco_batches import collate_coco_detection
+from components.detection.yolo_training import ImagePreprocessor, build_yolo_optimizer
 from components.efficient_teacher.efficient_teacher_defs import EfficientTeacherConfig, Stage
 from components.efficient_teacher.teacher_student import TeacherStudent
 from components.semi_detr.semi_detr_data import InfiniteIterator, build_loader
@@ -17,8 +19,6 @@ from components.utils.checkpoint_io import load_checkpoint, save_checkpoint
 from components.utils.logger import logger
 from torch import nn
 from torch.utils.data import Dataset, default_collate
-
-from experiments.supervised_baselines.yolo.yolo import _build_optimizer, _collate_coco_detection, _ImagePreprocessor
 
 
 class EfficientTeacherTrainer:
@@ -38,9 +38,9 @@ class EfficientTeacherTrainer:
         unlabeled_ds: Dataset | None,  # uint8 image
         evaluator: Callable[[nn.Module], dict[str, float]] | None = None,
         device: str | torch.device | None = None,
-        collate_fn: Callable = _collate_coco_detection,
+        collate_fn: Callable = collate_coco_detection,
         prepare: Callable | None = None,
-        build_optimizer: Callable = _build_optimizer,
+        build_optimizer: Callable = build_yolo_optimizer,
         channels_last: bool = True,
     ):
         cfg = cfg.resolved()
@@ -57,7 +57,7 @@ class EfficientTeacherTrainer:
         if (
             prepare is None
         ):  # color jitter and noise on the device, as in the YOLO script (hue jitter is slow on the CPU)
-            preprocess = _ImagePreprocessor(self.device, channels_last=on_cuda and channels_last)
+            preprocess = ImagePreprocessor(self.device, channels_last=on_cuda and channels_last)
 
             def prepare(images, targets):
                 return preprocess(images, augment=True), targets.to(self.device, non_blocking=True)

@@ -266,6 +266,49 @@ def _interfaces(agent: Agent, skip: str) -> str:
     return "\n\n".join(parts)
 
 
+def _generate_file(agent: Agent, path: str, purpose: str):
+    """The complete content of a planned file, or a false value if the model produced none."""
+    existing = []
+    if path in agent.workspace.files():  # --allow-existing: change the user's file, do not invent it anew
+        existing = [Section(f"Current content of {path} (keep what the task does not change)",
+                            agent.workspace.read(path), 1)]  # fmt: skip
+    for attempt in range(agent.config.budgets.max_identical_failures):
+        code = agent.ask_block(
+            f"content of {path}",
+            [
+                *agent.base_sections(),
+                Section("Already written", _interfaces(agent, path), 2),
+                *existing,
+            ],
+            f"Write the complete file `{path}` ({purpose}). Complete working code, no placeholders, no "
+            "demo code at import time. Put it in one code block.",
+            temperature=0.2 + 0.3 * attempt,
+        )
+        if code:
+            break
+    return code
+
+
+def _write_planned(agent: Agent, path: str, code: str, subtask) -> None:
+    envelope = agent.act(
+        "write_file",
+        {"path": path, "content": code, "overwrite": True},
+        by_model=False,
+    )
+    agent.state["written"].append(path)
+    if subtask:
+        ok = envelope["ok"] and verification.syntax(agent.workspace)["ok"]
+        if ok:
+            agent.tasks.update(
+                subtask.id,
+                tasks.COMPLETED,
+                evidence=[result("syntax", True, "parses")],
+            )
+        else:
+            agent.tasks.update(subtask.id, tasks.FAILED, "the file does not parse")
+    agent.save()
+
+
 def _implement(agent: Agent) -> None:
     state = agent.state
     for item in state["planned_files"]:
@@ -279,48 +322,39 @@ def _implement(agent: Agent) -> None:
         if subtask and subtask.status != tasks.RUNNING:
             agent.tasks.update(subtask.id, tasks.RUNNING)
         state["note"] = f"Writing {path}: {item['purpose']}"
-        existing = []
-        if path in agent.workspace.files():  # --allow-existing: change the user's file, do not invent it anew
-            existing = [Section(f"Current content of {path} (keep what the task does not change)",
-                                agent.workspace.read(path), 1)]  # fmt: skip
-        for attempt in range(agent.config.budgets.max_identical_failures):
-            code = agent.ask_block(
-                f"content of {path}",
-                [
-                    *agent.base_sections(),
-                    Section("Already written", _interfaces(agent, path), 2),
-                    *existing,
-                ],
-                f"Write the complete file `{path}` ({item['purpose']}). Complete working code, no placeholders, no "
-                "demo code at import time. Put it in one code block.",
-                temperature=0.2 + 0.3 * attempt,
-            )
-            if code:
-                break
+        code = _generate_file(agent, path, item["purpose"])
         if not code:
             agent.state["uncertainties"].append(f"{path} could not be generated")
             if subtask:
                 agent.tasks.update(subtask.id, tasks.FAILED, "no complete content")
             state["written"].append(path)  # the files check will fail and the fix loop can try again
             continue
-        envelope = agent.act(
-            "write_file",
-            {"path": path, "content": code, "overwrite": True},
-            by_model=False,
-        )
-        state["written"].append(path)
-        if subtask:
-            ok = envelope["ok"] and verification.syntax(agent.workspace)["ok"]
-            if ok:
-                agent.tasks.update(
-                    subtask.id,
-                    tasks.COMPLETED,
-                    evidence=[result("syntax", True, "parses")],
-                )
-            else:
-                agent.tasks.update(subtask.id, tasks.FAILED, "the file does not parse")
-        agent.save()
+        _write_planned(agent, path, code, subtask)
     state["note"] = ""
+
+
+def _import_checks(agent: Agent, modules: list[str]) -> None:
+    for path in modules:  # "can the project execute": every module imports
+        name = path[:-3].replace("/", ".").removeprefix("src.")
+        if all(part.isidentifier() for part in name.split(".")):
+            _add_check(agent, f"import_{name}", "command", False,
+                       argv=["python", "-c", f"import importlib; importlib.import_module({name!r})"])  # fmt: skip
+
+
+def _example_checks(agent: Agent, examples, modules: list[str]) -> None:
+    """Tests from the input/output examples of the requirement."""
+    workspace = agent.workspace
+    defined = {}
+    for path in modules:
+        for part in python_outline(workspace.read(path)).split(", "):
+            defined.setdefault(part.split(":")[0], path[:-3].replace("/", "."))
+    fallback = modules[-1][:-3].replace("/", ".")
+    name = "tests/test_examples.py"
+    if name not in workspace.files():
+        workspace.write(name, verification.example_tests(
+            examples, {f: defined.get(f, fallback) for f, _, _ in examples}), by_model=False)  # fmt: skip
+    workspace.protected.add(name)
+    _add_check(agent, "examples", "tests", True, paths=[name])
 
 
 def _checks_for_creation(agent: Agent, requirement: str, language: str) -> None:
@@ -335,11 +369,7 @@ def _checks_for_creation(agent: Agent, requirement: str, language: str) -> None:
         if not agent.config.checks:
             state["uncertainties"].append(f"no automatic behaviour check for {language}; pass --check to add one")
         return
-    for path in modules:  # "can the project execute": every module imports
-        name = path[:-3].replace("/", ".").removeprefix("src.")
-        if all(part.isidentifier() for part in name.split(".")):
-            _add_check(agent, f"import_{name}", "command", False,
-                       argv=["python", "-c", f"import importlib; importlib.import_module({name!r})"])  # fmt: skip
+    _import_checks(agent, modules)
 
     existing = [f for f in verification.test_files(workspace) if f not in workspace.protected]
     if existing:
@@ -348,17 +378,7 @@ def _checks_for_creation(agent: Agent, requirement: str, language: str) -> None:
 
     examples = verification.requirement_examples(requirement)
     if examples:
-        defined = {}
-        for path in modules:
-            for part in python_outline(workspace.read(path)).split(", "):
-                defined.setdefault(part.split(":")[0], path[:-3].replace("/", "."))
-        fallback = modules[-1][:-3].replace("/", ".")
-        name = "tests/test_examples.py"
-        if name not in workspace.files():
-            workspace.write(name, verification.example_tests(
-                examples, {f: defined.get(f, fallback) for f, _, _ in examples}), by_model=False)  # fmt: skip
-        workspace.protected.add(name)
-        _add_check(agent, "examples", "tests", True, paths=[name])
+        _example_checks(agent, examples, modules)
     if not existing and not examples and not agent.config.checks:
         _generated_tests(agent, modules)
 
@@ -687,30 +707,23 @@ def debug(agent: Agent) -> None:
         work(agent, acceptable)
 
 
-def _reproduce(agent: Agent) -> None:
+def _run_reproduction(agent: Agent, argv: list[str], outputs: list[str]) -> None:
+    """Run the command that shows the problem and keep it as a check."""
     state, inputs = agent.state, agent.state["inputs"]
-    argv = inputs.get("command")
-    test_argv = inputs.get("test_command") or agent.config.commands.get("unit_tests")
-    tests = verification.test_files(agent.workspace)
-    agent.workspace.protected |= set(tests)
-    state["reproduced"] = False
-    outputs = []
-    if argv:
-        done = _execute(agent, argv, "reproduction")
-        if done is not None:
-            spec = {"argv": argv}
-            if inputs.get("expect_output"):
-                spec["stdout_contains"] = inputs["expect_output"]
-            _add_check(agent, "reproduction", "command", True, **spec)
-            outcome = verification.command("reproduction", spec, done)
-            state["reproduced"] = not outcome["ok"]
-            outputs.append(done["stderr"] + "\n" + done["stdout"])
-    _configured_checks(agent)
-    if test_argv:
-        _add_check(agent, "unit_tests", "command", True, argv=test_argv)
-    elif tests:
-        _add_check(agent, "tests", "tests", True, paths=tests)
-    baseline = agent.verify()
+    done = _execute(agent, argv, "reproduction")
+    if done is not None:
+        spec = {"argv": argv}
+        if inputs.get("expect_output"):
+            spec["stdout_contains"] = inputs["expect_output"]
+        _add_check(agent, "reproduction", "command", True, **spec)
+        outcome = verification.command("reproduction", spec, done)
+        state["reproduced"] = not outcome["ok"]
+        outputs.append(done["stderr"] + "\n" + done["stdout"])
+
+
+def _record_baseline(agent: Agent, baseline: list[dict], has_command: bool, outputs: list[str]) -> None:
+    """What already fails before any change."""
+    state = agent.state
     for outcome, check in zip(baseline, state["checks"], strict=True):
         if check["kind"] == "tests":
             names = [f.split(" - ")[0] for f in outcome.get("failures", [])]
@@ -722,14 +735,37 @@ def _reproduce(agent: Agent) -> None:
             if names:
                 state["facts"].append(f"tests failing before any change: {', '.join(names[:8])}")
         if not outcome["ok"]:
-            state["reproduced"] = state["reproduced"] or not argv
+            state["reproduced"] = state["reproduced"] or not has_command
             outputs.append(outcome["detail"])
+
+
+def _note_reproduction(state: dict) -> None:
     if not state["checks"]:
         state["uncertainties"].append("no reproduction command and no tests: a fix cannot be verified")
     elif not state["reproduced"]:
         state["uncertainties"].append("the problem was not reproduced by the available checks")
     else:
         state["facts"].append("the problem was reproduced before any change")
+
+
+def _reproduce(agent: Agent) -> None:
+    state, inputs = agent.state, agent.state["inputs"]
+    argv = inputs.get("command")
+    test_argv = inputs.get("test_command") or agent.config.commands.get("unit_tests")
+    tests = verification.test_files(agent.workspace)
+    agent.workspace.protected |= set(tests)
+    state["reproduced"] = False
+    outputs = []
+    if argv:
+        _run_reproduction(agent, argv, outputs)
+    _configured_checks(agent)
+    if test_argv:
+        _add_check(agent, "unit_tests", "command", True, argv=test_argv)
+    elif tests:
+        _add_check(agent, "tests", "tests", True, paths=tests)
+    baseline = agent.verify()
+    _record_baseline(agent, baseline, bool(argv), outputs)
+    _note_reproduction(state)
     output = "\n".join(outputs)
     if exception_line(output):
         state["facts"].append(f"error seen: {exception_line(output)}")

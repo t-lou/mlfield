@@ -2,23 +2,23 @@
 
 import torch
 import torch.nn.functional as F
-from components.cnn.yolo import _reshape_yolo_prediction
+from components.detection.detr import _criterion_targets
+from components.detection.yolo import _reshape_yolo_prediction
+from components.detection.yolo_loss import assign_cells, compute_yolo_loss
 from components.utils.sampler import EpochSampler
-from components.vit.detr import _criterion_targets
-from experiments.supervised_baselines.yolo.yolo import _assign_cells, compute_yolo_loss
 from experiments.supervised_baselines.yolo_multitask.losses import multitask_loss
 from torch.utils.data import DataLoader
 
 
 def test_neighbour_cell_does_not_take_a_centre_cell():
     boxes = torch.tensor([[0.525, 0.525, 0.4, 0.4, 0], [0.57, 0.525, 0.4, 0.4, 1]])
-    winner = _assign_cells(boxes, torch.zeros(2, dtype=torch.long), 2, 1, 20, 20)
+    winner = assign_cells(boxes, torch.zeros(2, dtype=torch.long), 2, 1, 20, 20)
     assert winner[0, 10, 10] == 0 and winner[0, 10, 11] == 1
     assert winner.max() == 1  # indices of targets, not priority keys
 
 
 def test_assignment_without_boxes():
-    winner = _assign_cells(torch.zeros(0, 5), torch.zeros(0, dtype=torch.long), 0, 2, 4, 4)
+    winner = assign_cells(torch.zeros(0, 5), torch.zeros(0, dtype=torch.long), 0, 2, 4, 4)
     assert (winner == -1).all()
 
 
@@ -45,7 +45,7 @@ def test_class_loss_matches_dense_bce():
     for scale, prediction in enumerate(predictions):
         raw = _reshape_yolo_prediction(prediction, classes)[:, 0]
         size = raw.shape[1]
-        winner = _assign_cells(boxes[:, 1:], boxes[:, 0].long(), scale, 2, size, size)
+        winner = assign_cells(boxes[:, 1:], boxes[:, 0].long(), scale, 2, size, size)
         positive = winner >= 0
         label = boxes[winner.clamp(min=0), 5].long()
         label = torch.where(label < classes, label, classes)

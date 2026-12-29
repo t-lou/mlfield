@@ -5,11 +5,11 @@ import matplotlib.pyplot as plt
 import torch
 from components.augmentation.image_transforms import center_crop_transform
 from components.dataset.image_only_dataset import ImageOnlyDataset
+from components.self_supervised.mae import MAE
+from components.self_supervised.mae_defs import MAEConfig
 from components.utils.config import load_yaml
 from components.utils.device import get_device
 from components.utils.logger import configure_logger
-from components.vit.mae import MAE
-from components.vit.mae_defs import MAEConfig
 from components.vit.vit_config import add_encoder_attention_args, apply_encoder_attention_args
 from torch.utils.data import DataLoader
 

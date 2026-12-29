@@ -15,6 +15,11 @@ from PIL import Image
 from torch.utils.data import Dataset
 
 
+def _open_tar(path: Path) -> tarfile.TarFile:
+    """Open a tar whose handle is kept by the caller (no context manager)."""
+    return tarfile.open(path, mode="r")
+
+
 class Split(Enum):
     TRAIN = "train"
     VAL = "val"
@@ -48,6 +53,58 @@ def bev_collate(batch, params: MmpercParams):
         "reg_gt": reg_gt,
         "mask_gt": mask_gt,
     }
+
+
+# Camera, label and 3D box file of a frame, plus its LiDAR points.
+_EXPECTED_EXTENSIONS = {"camera": ".png", "label": ".png", "label3D": ".json", "lidar": "npz"}
+
+
+def _count_extensions(members: list[str]) -> dict[str, int]:
+    counts = {".json": 0, ".png": 0, ".npz": 0}
+    for p in members:
+        for ext in counts:
+            if p.endswith(ext):
+                counts[ext] += 1
+                break
+    return counts
+
+
+def _cluster_paths(members: list[str]) -> dict[str, dict[str, dict[str, str]]]:
+    """Group the member paths by measurement time, frame and sensor type."""
+    clustered: dict[str, dict[str, dict[str, str]]] = {}
+    for p in members:
+        _, timestamp0, sensor_type, _, filename = p.split("/")
+        frame_id = filename.replace("_", ".").split(".")[-2]
+        if p.endswith(_EXPECTED_EXTENSIONS[sensor_type]):  # Avoid loading additional data
+            clustered.setdefault(timestamp0, {}).setdefault(frame_id, {})[sensor_type] = p
+    return clustered
+
+
+def _complete_frames(clustered: dict[str, dict[str, dict[str, str]]]) -> list[tuple[str, str]]:
+    """(timestamp, frame id) of all frames, checking that each has every sensor type."""
+    indexing = []
+    for timestamp0, frames in clustered.items():
+        for frame_id, entry in frames.items():
+            assert all(k in entry for k in _EXPECTED_EXTENSIONS), (
+                f"not all keys available in {timestamp0}/{frame_id}: {entry}"
+            )
+            indexing.append((timestamp0, frame_id))
+    return indexing
+
+
+def _split_indexing(indexing: list[tuple[str, str]], split: Split) -> list[tuple[str, str]]:
+    """Shuffle (in place, fixed seed) and take the 80 / 20 train / val share, or all of it."""
+    # Shuffle the indexing randomly to avoid bias from sequential data, with a fixed seed for reproducibility
+    rng = np.random.RandomState(seed=42)
+    rng.shuffle(indexing)
+
+    assert split in (Split.TRAIN, Split.VAL, Split.FULL), f"Unknown split: {split}"
+    train_size = int(0.8 * len(indexing))
+    if split == Split.TRAIN:
+        return indexing[:train_size]
+    if split == Split.VAL:
+        return indexing[train_size:]
+    return indexing[:]
 
 
 class A2D2Dataset(Dataset):
@@ -89,7 +146,7 @@ class A2D2Dataset(Dataset):
         self._sorted_keys = keys[order]
         self._sorted_classes = classes[order]
 
-    def _init_archive(self, split: Split) -> None:  # noqa: C901
+    def _init_archive(self, split: Split) -> None:
         with tarfile.open(self.path_tar, mode="r") as tar:
             tar_members = tar.getmembers()
             all_members = [member.name for member in tar_members]
@@ -104,58 +161,16 @@ class A2D2Dataset(Dataset):
 
         assert max(p.count("/") for p in all_members) == 4  # "path/start_time/sensor_type/sensor_name/filename"
 
-        # Single pass: collect extension stats and keep only cam_front_center members.
+        # Keep only cam_front_center members.
         needle = f"/{self._name}/"
-        ext_counts = {".json": 0, ".png": 0, ".npz": 0}
-        filtered_members: list[str] = []
-        for p in all_members:
-            for ext in ext_counts:
-                if p.endswith(ext):
-                    ext_counts[ext] += 1
-                    break
-            if p.count("/") == 4 and needle in p:
-                filtered_members.append(p)
-
-        for ext, count in ext_counts.items():
+        for ext, count in _count_extensions(all_members).items():
             print(f"Found {count} files with extension {ext} in {self.path_tar}")
+        filtered_members = [p for p in all_members if p.count("/") == 4 and needle in p]
 
         self._members = frozenset(filtered_members)  # O(1) membership checks in _build_paths
 
-        # Cluster to measurement time / frame in the same pass (avoid re-scanning).
-        expected_extensions = {"camera": ".png", "label": ".png", "label3D": ".json", "lidar": "npz"}
-        self.clustered_paths: dict[str, dict[str, dict[str, str]]] = {}
-        for p in filtered_members:
-            _, timestamp0, sensor_type, _, filename = p.split("/")
-            frame_id = filename.replace("_", ".").split(".")[-2]
-            expected_extension = expected_extensions[sensor_type]
-            if p.endswith(expected_extension):  # Avoid loading additional data
-                self.clustered_paths.setdefault(timestamp0, {}).setdefault(frame_id, {})[sensor_type] = p
-
-        # Check for completeness and build the index list.
-        # Skip train/val/test splitting as the target is not yet clear.
-        indexing = []
-        for timestamp0, frames in self.clustered_paths.items():
-            for frame_id, entry in frames.items():
-                assert all(k in entry for k in expected_extensions), (
-                    f"not all keys available in {timestamp0}/{frame_id}: {entry}"
-                )
-                indexing.append((timestamp0, frame_id))
-
-        # Shuffle the indexing randomly to avoid bias from sequential data, with a fixed seed for reproducibility
-        rng = np.random.RandomState(seed=42)
-        rng.shuffle(indexing)
-
-        # Split
-        assert split in (Split.TRAIN, Split.VAL, Split.FULL), f"Unknown split: {split}"
-        n = len(indexing)
-        train_ratio = 0.8
-        train_size = int(train_ratio * n)
-        if split == Split.TRAIN:
-            self.indexing = indexing[:train_size]
-        elif split == Split.VAL:
-            self.indexing = indexing[train_size:]
-        else:  # FULL
-            self.indexing = indexing[:]
+        self.clustered_paths = _cluster_paths(filtered_members)
+        self.indexing = _split_indexing(_complete_frames(self.clustered_paths), split)
 
     def _get_tar(self) -> tarfile.TarFile:
         pid = os.getpid()
@@ -163,7 +178,7 @@ class A2D2Dataset(Dataset):
             # One handle per process. A forked DataLoader worker inherits the parent's open file with the SAME file
             # offset, so concurrent seek+read from several workers would return mixed-up bytes: always reopen after
             # a fork (the inherited handle is only dropped, not closed, to leave the parent's untouched).
-            self._tar = tarfile.open(self.path_tar, mode="r")  # noqa: SIM115
+            self._tar = _open_tar(self.path_tar)
             self._tar_pid = pid
         return self._tar
 
