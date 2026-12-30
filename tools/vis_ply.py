@@ -54,7 +54,7 @@ def load_ply(path: Path) -> pv.PolyData:
 def find_rgb(mesh: pv.PolyData) -> np.ndarray | None:
     """Find RGB channels loaded as separate fields or a 3-channel array."""
     data = mesh.point_data
-    lookup = {name.lower(): name for name in data.keys()}
+    lookup = {name.lower(): name for name in data}
     for names in (("red", "green", "blue"), ("r", "g", "b")):
         if all(name in lookup for name in names):
             rgb = np.column_stack([np.asarray(data[lookup[n]]) for n in names])
@@ -97,6 +97,64 @@ def select_file() -> Path | None:
     return Path(filename) if filename else None
 
 
+def _color_arguments(mesh, args) -> tuple[dict, str]:
+    """(keyword arguments of add_mesh, label of the coloring)"""
+    rgb = find_rgb(mesh)
+    attr = args.attribute
+    if attr.lower() == "rgb" and rgb is not None:
+        mesh.point_data["viewer_rgb"] = rgb
+        color_kwargs = dict(scalars="viewer_rgb", rgb=True, show_scalar_bar=False)
+        color_label = "RGB"
+    else:
+        if attr.lower() == "rgb":
+            print("RGB channels unavailable; falling back to z", file=sys.stderr)
+            attr = "z"
+        if attr.lower() == "z":
+            mesh.point_data["viewer_z"] = mesh.points[:, 2]
+            attr = "viewer_z"
+        if attr not in mesh.point_data:
+            raise ValueError(f"point attribute {attr!r} not found; available: {list(mesh.point_data.keys())}")
+        values = np.asarray(mesh.point_data[attr])
+        if values.ndim != 1 or not np.isfinite(values).any():
+            raise ValueError(f"attribute {attr!r} must be a scalar array with finite values")
+        color_kwargs = dict(
+            scalars=attr,
+            cmap=args.cmap,
+            show_scalar_bar=True,
+            scalar_bar_args={"title": "z" if attr == "viewer_z" else attr},
+        )
+        if args.scalar_range is not None:
+            color_kwargs["clim"] = args.scalar_range
+        color_label = "z" if attr == "viewer_z" else attr
+    return color_kwargs, color_label
+
+
+def _plot(path, mesh, args, style: str, color_kwargs: dict, color_label: str) -> None:
+    plotter = pv.Plotter(off_screen=args.screenshot is not None)
+    try:
+        plotter.set_background(args.background)
+        plotter.add_mesh(
+            mesh,
+            style=style,
+            point_size=args.point_size,
+            render_points_as_spheres=False,
+            show_edges=args.show_edges,
+            **color_kwargs,
+        )
+        if not args.no_axes:
+            plotter.add_axes()
+        plotter.reset_camera()
+        print(f"{path}: {mesh.n_points:,} vertices, {mesh.n_faces_strict:,} faces; mode={style}; color={color_label}")
+        if args.screenshot:
+            args.screenshot.parent.mkdir(parents=True, exist_ok=True)
+            plotter.show(screenshot=str(args.screenshot))
+            print(f"saved screenshot: {args.screenshot}")
+        else:
+            plotter.show(title="PLY Viewer")
+    finally:
+        plotter.close()
+
+
 def main() -> int:
     args = parse_args()
     try:
@@ -105,62 +163,12 @@ def main() -> int:
             print("no PLY selected", file=sys.stderr)
             return 1
         mesh = load_ply(path)
-        rgb = find_rgb(mesh)
-        attr = args.attribute
-        if attr.lower() == "rgb" and rgb is not None:
-            mesh.point_data["viewer_rgb"] = rgb
-            color_kwargs = dict(scalars="viewer_rgb", rgb=True, show_scalar_bar=False)
-            color_label = "RGB"
-        else:
-            if attr.lower() == "rgb":
-                print("RGB channels unavailable; falling back to z", file=sys.stderr)
-                attr = "z"
-            if attr.lower() == "z":
-                mesh.point_data["viewer_z"] = mesh.points[:, 2]
-                attr = "viewer_z"
-            if attr not in mesh.point_data:
-                raise ValueError(f"point attribute {attr!r} not found; available: {list(mesh.point_data.keys())}")
-            values = np.asarray(mesh.point_data[attr])
-            if values.ndim != 1 or not np.isfinite(values).any():
-                raise ValueError(f"attribute {attr!r} must be a scalar array with finite values")
-            color_kwargs = dict(
-                scalars=attr,
-                cmap=args.cmap,
-                show_scalar_bar=True,
-                scalar_bar_args={"title": "z" if attr == "viewer_z" else attr},
-            )
-            if args.scalar_range is not None:
-                color_kwargs["clim"] = args.scalar_range
-            color_label = "z" if attr == "viewer_z" else attr
+        color_kwargs, color_label = _color_arguments(mesh, args)
         style = args.mode
         if mesh.n_cells == 0 and style != "points":
             print("no faces found; displaying points", file=sys.stderr)
             style = "points"
-        plotter = pv.Plotter(off_screen=args.screenshot is not None)
-        try:
-            plotter.set_background(args.background)
-            plotter.add_mesh(
-                mesh,
-                style=style,
-                point_size=args.point_size,
-                render_points_as_spheres=False,
-                show_edges=args.show_edges,
-                **color_kwargs,
-            )
-            if not args.no_axes:
-                plotter.add_axes()
-            plotter.reset_camera()
-            print(
-                f"{path}: {mesh.n_points:,} vertices, {mesh.n_faces_strict:,} faces; mode={style}; color={color_label}"
-            )
-            if args.screenshot:
-                args.screenshot.parent.mkdir(parents=True, exist_ok=True)
-                plotter.show(screenshot=str(args.screenshot))
-                print(f"saved screenshot: {args.screenshot}")
-            else:
-                plotter.show(title="PLY Viewer")
-        finally:
-            plotter.close()
+        _plot(path, mesh, args, style, color_kwargs, color_label)
         return 0
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)

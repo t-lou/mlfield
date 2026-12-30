@@ -63,7 +63,20 @@ COMPS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 # --------------------------------------------------------------------------
 # helpers: which names does a piece of code bind?
 # --------------------------------------------------------------------------
-def _collect(nodes):  # noqa: C901
+def _names_bound_by(n):
+    """Names a node binds itself (definitions and global/nonlocal are handled by the caller)."""
+    if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+        return [n.id]
+    if isinstance(n, ast.ExceptHandler) and n.name:
+        return [n.name]
+    if isinstance(n, (ast.Import, ast.ImportFrom)):
+        return [(a.asname or a.name).split(".")[0] for a in n.names if a.name != "*"]
+    if type(n).__name__ in ("MatchAs", "MatchStar") and getattr(n, "name", None):
+        return [n.name]
+    return []
+
+
+def _collect(nodes):
     """Names bound by `nodes` (not descending into nested function/class
     bodies) and names declared global/nonlocal."""
     names, globs = set(), set()
@@ -75,18 +88,10 @@ def _collect(nodes):  # noqa: C901
             continue
         if isinstance(n, ast.Lambda):
             continue
-        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
-            names.add(n.id)
-        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+        if isinstance(n, (ast.Global, ast.Nonlocal)):
             globs.update(n.names)
-        elif isinstance(n, ast.ExceptHandler) and n.name:
-            names.add(n.name)
-        elif isinstance(n, (ast.Import, ast.ImportFrom)):
-            for a in n.names:
-                if a.name != "*":
-                    names.add((a.asname or a.name).split(".")[0])
-        elif type(n).__name__ in ("MatchAs", "MatchStar") and getattr(n, "name", None):
-            names.add(n.name)
+        else:
+            names.update(_names_bound_by(n))
         stack.extend(ast.iter_child_nodes(n))
     return names, globs
 
@@ -444,7 +449,7 @@ class Extractor:
         return final
 
     # ---- name resolution
-    def need(self, M, name):  # noqa: C901
+    def need(self, M, name):
         """Make sure `name` (as seen from module M) is available in the
         bundle. Returns its final name in the bundle, or None."""
         key = (M.key, name)
@@ -458,27 +463,37 @@ class Extractor:
             for st in M.defs[name]:
                 self.emit(M, st)
         elif name in M.imports:
-            imp = M.imports[name]
-            if imp[0] == "from":
-                res = self.need_from(imp[1], imp[2])
-                res = self._snapshot(M, name, imp, res)
-            elif imp[0] == "ext_from":
-                res = self.ext(("from", imp[1], imp[2]), name)
-            elif imp[0] == "ext_import":
-                res = self.ext(("import", imp[1], imp[2]), name)
-            # "mod": module object, handled via attribute access
+            res = self._need_imported(M, name)
         else:
-            for s in M.stars:
-                T = self.get_module(s)
-                if T is not None:
-                    res = self.need(T, name)
-                    if res:
-                        break
-            if res is None and M.ext_stars and name not in BUILTINS and not name.startswith("__"):
-                for s in M.ext_stars:
-                    if s not in self.star_mods:
-                        self.star_mods.append(s)
+            res = self._need_from_stars(M, name)
         self.symbols[key] = res
+        return res
+
+    def _need_imported(self, M, name):
+        res = None
+        imp = M.imports[name]
+        if imp[0] == "from":
+            res = self.need_from(imp[1], imp[2])
+            res = self._snapshot(M, name, imp, res)
+        elif imp[0] == "ext_from":
+            res = self.ext(("from", imp[1], imp[2]), name)
+        elif imp[0] == "ext_import":
+            res = self.ext(("import", imp[1], imp[2]), name)
+        # "mod": module object, handled via attribute access
+        return res
+
+    def _need_from_stars(self, M, name):
+        res = None
+        for s in M.stars:
+            T = self.get_module(s)
+            if T is not None:
+                res = self.need(T, name)
+                if res:
+                    break
+        if res is None and M.ext_stars and name not in BUILTINS and not name.startswith("__"):
+            for s in M.ext_stars:
+                if s not in self.star_mods:
+                    self.star_mods.append(s)
         return res
 
     def _snapshot(self, M, name, imp, res):
@@ -512,21 +527,10 @@ class Extractor:
         self.warn(f"cannot resolve '{orig}' from local module '{modname}'")
         return None
 
-    def resolve_attr(self, M, parts):  # noqa: C901
+    def resolve_attr(self, M, parts):
         """parts = ['alias', 'Foo', 'bar'] -> (final name of Foo, 2) if
         'alias' is a local module, else None."""
-        found = None
-        for i in range(len(parts), 0, -1):
-            k = ".".join(parts[:i])
-            if k in M.modalias:
-                found = (M.modalias[k], i)
-                break
-        if not found:
-            imp = M.imports.get(parts[0])
-            if imp and imp[0] == "from":
-                sub = self.submodule_of(imp[1], imp[2])
-                if sub:
-                    found = (sub, 1)
+        found = self._find_module_alias(M, parts)
         if not found:
             return None
         T, i = found
@@ -546,6 +550,22 @@ class Extractor:
             self.warn(f"cannot resolve '{parts[i]}' in local module '{T}'")
             return None
         return final, i + 1
+
+    def _find_module_alias(self, M, parts):
+        """(module key, number of parts consumed) for the longest prefix that names a local module, else None."""
+        found = None
+        for i in range(len(parts), 0, -1):
+            k = ".".join(parts[:i])
+            if k in M.modalias:
+                found = (M.modalias[k], i)
+                break
+        if not found:
+            imp = M.imports.get(parts[0])
+            if imp and imp[0] == "from":
+                sub = self.submodule_of(imp[1], imp[2])
+                if sub:
+                    found = (sub, 1)
+        return found
 
     # ---- emission (dependencies are emitted before their users)
     def emit(self, M, st):

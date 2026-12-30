@@ -1,9 +1,10 @@
+import importlib
+import re
+
 import gi
 
 gi.require_version("Gtk", "3.0")
-import re  # noqa: E402
-
-from gi.repository import Gtk  # noqa: E402
+Gtk = importlib.import_module("gi.repository.Gtk")  # only after require_version
 
 
 def trim_code(raw: str) -> str:
