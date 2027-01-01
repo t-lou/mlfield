@@ -17,7 +17,12 @@ SCHEMA = obj(
 STOPWORDS = set(
     ["a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "can", "do", "for", "from", "have", "i", "in", "into", "is", "it", "its", "like", "m", "me", "more", "my", "of", "on", "or", "our", "so", "some", "such", "that", "the", "their", "them", "then", "there", "these", "they", "this", "to", "use", "used", "using", "want", "was", "we", "what", "when", "which", "who", "will", "with", "would", "also", "about", "work", "working", "works", "interested", "interest", "learn", "learning", "research", "researcher", "engineer", "currently", "years", "year", "new", "recent", "papers", "paper", "especially", "mainly", "focus", "focused", "experience", "background", "goal", "goals"]
 )
-PROFILE_VERSION = "1"
+PROFILE_VERSION = "2"
+
+
+def plain(text: str) -> str:
+    """Search words as papers write them: small models like to answer with identifiers_like_this."""
+    return " ".join(str(text).replace("_", " ").replace('"', " ").split())
 
 
 def _words(text: str) -> list[str]:
@@ -50,11 +55,13 @@ def heuristic_profile(text: str, max_areas: int) -> Profile:
 def clean_profile(data: dict, max_areas: int) -> Profile | None:
     areas = []
     for raw in data["areas"]:
-        queries = [" ".join(q.replace('"', " ").split()[:5]) for q in raw["queries"] if q.strip()][:3]
-        name = " ".join(raw["name"].split())
+        name = plain(raw["name"])
+        queries = [" ".join(plain(q).split()[:5]) for q in raw["queries"] if plain(q)]
+        if queries:  # the name of the area is the most reliable search there is
+            queries = list({q.lower(): q for q in [" ".join(name.split()[:5]), *queries] if q}.values())[:3]
         if not name or not queries or any(a.name.lower() == name.lower() for a in areas):
             continue
-        keywords = [k.strip().lower() for k in raw["keywords"] if k.strip()][:10] or _words(name.lower())
+        keywords = [plain(k).lower() for k in raw["keywords"] if plain(k)][:10] or _words(name.lower())
         areas.append(Area(name, min(5, max(1, raw["weight"])), queries, keywords))
     areas = sorted(areas, key=lambda a: -a.weight)[:max_areas]
     if not areas:
@@ -80,7 +87,9 @@ class Profiler(Agent):
         prompt = (
             f"Analyze this self-description. Give at most {self.max_areas} distinct research areas the person wants to "
             "read about. For each: a short name, weight 1-5 (importance to the person), 2 search queries of 2-4 words "
-            "as used in paper titles, and 4-8 lowercase keywords. Also: background (one sentence), goals, and "
+            "as used in paper titles, and 4-8 lowercase keywords. Write names, queries and keywords as ordinary words "
+            "separated by spaces. Areas are research topics: limits such as hardware or little data are goals, "
+            "not areas or queries. Also: background (one sentence), goals, and "
             "known (topics or papers they say they already know). Only use what the text says.\n\n"
             f"SELF-DESCRIPTION:\n{text[: self.llm.prompt_chars()]}"
         )
@@ -118,7 +127,8 @@ class Profiler(Agent):
             obj(queries=arr(STR)),
             max_tokens=200,
         )
-        queries = [" ".join(q.split()[:4]) for q in (answer or {}).get("queries", []) if q.strip() and q not in tried]
+        offered = [" ".join(plain(q).split()[:4]) for q in (answer or {}).get("queries", [])]
+        queries = [q for q in offered if q and q not in tried]
         if not queries:  # shorten the words we have
             words = area.name.split() if attempt == 0 else area.keywords
             queries = [" ".join(words[:2])]

@@ -46,6 +46,23 @@ def quotas(weights: dict[str, int], total: int) -> dict[str, int]:
     return result
 
 
+def balanced(weights: dict[str, int]) -> dict[str, int]:
+    """Weights 5 and 2 become 8 and 5: important areas get more, none gets crowded out."""
+    return {k: w + 3 for k, w in weights.items()}
+
+
+def share_out(items: list[dict], weights: dict[str, int], total: int) -> list[dict]:
+    """Give the slots one by one to the area that is furthest behind its share. ``items`` are best first."""
+    queues = {area: [i for i in items if i["area"] == area] for area in weights}
+    taken = dict.fromkeys(weights, 0)
+    picked = []
+    while len(picked) < total and any(queues.values()):
+        area = min((a for a in queues if queues[a]), key=lambda a: ((taken[a] + 1) / weights[a], -weights[a]))
+        picked.append(queues[area].pop(0))
+        taken[area] += 1
+    return picked
+
+
 class Curator(Agent):
     name = "curator"
 
@@ -107,17 +124,11 @@ class Curator(Agent):
 
     def select(self) -> list[dict]:
         pool = self.pool()
-        weights = {a.name: a.weight for a in self.profile.areas}
+        weights = balanced({a.name: a.weight for a in self.profile.areas})
         chosen: list[dict] = []
         for section in SECTIONS:
-            total = getattr(self.settings, f"n_{section}")
             items = [i for i in pool if i["section"] == section]
-            share = quotas(weights, total)
-            picked = []
-            for area, n in share.items():
-                picked += [i for i in items if i["area"] == area][:n]
-            rest = [i for i in items if i not in picked]
-            picked += rest[: total - len(picked)]  # unused slots go to the best of the others
+            picked = share_out(items, weights, getattr(self.settings, f"n_{section}"))
             if section == "foundation":  # reading order: oldest first
                 picked.sort(key=lambda i: self.store.paper(i["id"]).published)
             else:

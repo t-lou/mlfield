@@ -128,10 +128,16 @@ class Arxiv:
     def search(self, query: str, kind: str, limit: int, since: date) -> list[Paper]:
         terms = [t for t in query.replace('"', " ").split() if len(t) > 1]
         clause = " AND ".join(f'all:"{t}"' for t in terms)
-        params = {"search_query": clause, "sortBy": "submittedDate", "sortOrder": "descending", "max_results": limit}
-        url = "https://export.arxiv.org/api/query?" + urllib.parse.urlencode(params)
-        papers = self.http.fetch(url, ttl=0.5 * DAY, parse=parse_arxiv)
-        return [p for p in papers if p.published >= since.isoformat()]
+        window = f"submittedDate:[{since:%Y%m%d}0000 TO {date.today() + timedelta(days=1):%Y%m%d}2359]"
+        found: dict[str, Paper] = {}
+        # by date alone a busy topic only shows its last few days, so also ask for the best matches of the window
+        for order in ("submittedDate", "relevance"):
+            params = {"search_query": f"{clause} AND {window}", "sortBy": order, "sortOrder": "descending"}
+            url = "https://export.arxiv.org/api/query?" + urllib.parse.urlencode(params | {"max_results": limit})
+            for paper in self.http.fetch(url, ttl=0.5 * DAY, parse=parse_arxiv):
+                if paper.published >= since.isoformat():
+                    found.setdefault(paper.arxiv_id, paper)
+        return list(found.values())
 
     def by_ids(self, ids: list[str]) -> list[Paper]:
         params = {"id_list": ",".join(ids), "max_results": len(ids)}
@@ -165,6 +171,9 @@ class SemanticScholar:
         self.http = http
         key = api_key or os.environ.get("S2_API_KEY")
         self.headers = {"x-api-key": key} if key else {}
+        self.has_key = bool(key)
+        if not key:  # the keyless pool is shared with everybody: ask more slowly
+            http.GAPS = {**http.GAPS, "api.semanticscholar.org": 3.5}
 
     def search(self, query: str, kind: str, limit: int, since: date) -> list[Paper]:
         required = " ".join(f"+{t}" for t in query.replace('"', " ").split() if len(t) > 1)  # every term must appear

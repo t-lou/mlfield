@@ -25,6 +25,17 @@ class Scout(Agent):
         self.errors: list[str] = []
         self.used: Counter = Counter()
 
+    @property
+    def s2_has_key(self) -> bool:
+        return getattr(self.sources.get("semantic_scholar"), "has_key", False)
+
+    def order(self, kind: str) -> tuple[str, ...]:
+        """Without a key Semantic Scholar refuses often; keep it for what only it can do: references."""
+        names = ORDER[kind]
+        if self.s2_has_key:
+            return names
+        return tuple(sorted(names, key=lambda n: n == "semantic_scholar"))
+
     def healthy(self, name: str) -> bool:
         return name in self.sources and self.failures[name] < 2
 
@@ -52,7 +63,7 @@ class Scout(Agent):
         found: list[str] = []
         answered = False
         for query in queries[:2]:
-            for name in ORDER[kind]:
+            for name in self.order(kind):
                 if not self.healthy(name):
                     continue
                 search = partial(self.sources[name].search, query, kind, self.settings.fetch_per_query, since)
@@ -67,7 +78,7 @@ class Scout(Agent):
         found = list(dict.fromkeys(found))
         if found:
             self.note(f"{len(found)} {kind} candidates for '{area}'")
-            if kind == "newest":
+            if kind == "newest" and self.s2_has_key:  # new papers have few citations: not worth a keyless request
                 self._add_citations(found)
             self._add_abstracts(found)
             self.send("analyst", "candidates", area=area, kind=kind, ids=found)
@@ -98,14 +109,17 @@ class Scout(Agent):
     def on_snowball(self, message: Message) -> None:
         """References shared by several good papers are the field's standard reading."""
         s2: SemanticScholar | None = self.sources.get("semantic_scholar")
-        if not s2 or not self.healthy(s2.name):
+        if not s2:
             self.note("Semantic Scholar is not available, cannot follow references")
             return
+        self.failures[s2.name] = 0  # a rate limit passes: earlier refusals do not rule this out
         for area, ids in message.body["seeds"].items():
+            if not self.healthy(s2.name):
+                break
             keys = [
-                f"ARXIV:{p.arxiv_id}" if p.arxiv_id else p.s2_id
+                f"ARXIV:{p.arxiv_id}" if p.arxiv_id else p.s2_id or f"DOI:{p.doi}"
                 for p in map(self.store.paper, ids)
-                if p and (p.arxiv_id or p.s2_id)
+                if p and (p.arxiv_id or p.s2_id or p.doi)
             ]
             records = self._call(s2.name, "references", partial(s2.batch, keys, "references.paperId"))
             if not records:

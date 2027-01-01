@@ -10,8 +10,8 @@ from datetime import date
 import pytest
 
 from experiments.reading_list.agents.critic import digits, numbers
-from experiments.reading_list.agents.curator import quotas
-from experiments.reading_list.agents.profiler import heuristic_profile
+from experiments.reading_list.agents.curator import balanced, quotas, share_out
+from experiments.reading_list.agents.profiler import clean_profile, heuristic_profile
 from experiments.reading_list.config import Settings
 from experiments.reading_list.llm import LLM, STR, obj
 from experiments.reading_list.main import run
@@ -136,8 +136,8 @@ class Model:
             rejected = "previous version was rejected" in prompt
             claim = "It gains 37.5 percent." if self.invent and not rejected else "It masks images."
             answer |= {"summary": claim, "contribution": "A method.", "type": "method"}
-        if "supported" in fields:
-            answer |= {"supported": True, "problem": ""}
+        if "unsupported" in fields:
+            answer |= {"unsupported": ""}
         if "overview" in fields:
             answer |= {"overview": "These papers mask images."}
         return json.dumps(answer)
@@ -206,7 +206,7 @@ def test_dead_source_is_dropped_and_reported(tmp_path):
     _, runtime, text = go()
     assert "arxiv:2612.00001" in listed_ids(text)
     assert "source requests failed" in text
-    assert not runtime.agents["scout"].healthy("semantic_scholar")
+    assert len([u for u in web.urls if "semanticscholar" in u]) <= 12, "a refusing source is not hammered"
 
 
 def test_everything_down_still_ends_with_a_report(tmp_path):
@@ -284,8 +284,8 @@ def test_widened_search_uses_fewer_terms(tmp_path):
 def test_unverified_summary_never_survives_the_review(tmp_path):
     class Doubter(Model):
         def generate(self, prompt, response_format=None, **_):
-            if "supported" in response_format["schema"]["properties"]:
-                return json.dumps({"supported": False, "problem": "made up"})
+            if "unsupported" in response_format["schema"]["properties"]:
+                return json.dumps({"unsupported": "It masks images."})
             return super().generate(prompt, response_format)
 
     go, _, _ = system(tmp_path, model=Doubter(), review_rounds=0)
@@ -322,3 +322,55 @@ def test_truncated_answer_gets_more_room_and_a_dead_model_is_left_alone():
     for _ in range(20):
         llm.ask("x", obj(overview=STR), max_tokens=100)
     assert asked[:2] == [100, 200] and len(asked) == 16 and not llm.available
+
+
+def test_identifier_style_answers_become_search_words():
+    area = {
+        "name": "semi_supervised_object_detection",
+        "weight": 4,
+        "queries": ["semi_supervised_object_detection", "pseudo_label_detection"],
+        "keywords": ["semi_supervised", "object_detection"],
+    }
+    profile = clean_profile({"areas": [area], "background": "", "goals": [], "known": []}, 4)
+    assert profile.areas[0].queries == ["semi supervised object detection", "pseudo label detection"]
+    assert profile.areas[0].keywords == ["semi supervised", "object detection"]
+
+
+def test_one_area_cannot_crowd_out_the_others():
+    items = [{"area": "points", "id": i} for i in range(20)] + [{"area": "ssl", "id": 20}, {"area": "det", "id": 21}]
+    picked = share_out(items, balanced({"points": 3, "ssl": 5, "det": 4}), 6)
+    assert {"ssl", "det"} <= {i["area"] for i in picked} and len(picked) == 6
+    even = share_out([{"area": a} for a in "ab" * 10], balanced({"a": 5, "b": 2}), 13)
+    assert sum(i["area"] == "a" for i in even) == 8
+
+
+def test_a_bare_no_from_the_reviewer_rejects_nothing(tmp_path):
+    class Vague(Model):
+        def generate(self, prompt, response_format=None, **_):
+            if "unsupported" in response_format["schema"]["properties"]:
+                return json.dumps({"unsupported": "unsupported claim"})
+            return super().generate(prompt, response_format)
+
+    go, _, _ = system(tmp_path, model=Vague())
+    _, runtime, text = go()
+    assert "It masks images." in text
+    assert not any(m.kind == "revise_card" for m in runtime.delivered)
+
+
+def test_keyless_semantic_scholar_is_asked_last_and_little(tmp_path, monkeypatch):
+    monkeypatch.delenv("S2_API_KEY", raising=False)
+
+    class Alex(Web):
+        def __call__(self, url, data, headers, timeout):
+            if "api.openalex.org" in url:
+                self.urls.append(url)
+                work = {"title": CLASSIC[0]["title"], "cited_by_count": 500, "publication_date": "2022-03-01"}
+                work |= {"abstract_inverted_index": {"masked": [0], "image": [1], "detection": [2]}}
+                work |= {"doi": "https://doi.org/10.48550/arxiv.2111.00001"}
+                return json.dumps({"results": [work]})
+            return super().__call__(url, data, headers, timeout)
+
+    web = Alex()
+    go, _, _ = system(tmp_path, web=web)
+    go()
+    assert not [u for u in web.urls if "semanticscholar" in u and "/search/" in u]

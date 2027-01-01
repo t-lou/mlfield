@@ -35,12 +35,16 @@ agents; the model is a tool for reading and writing text, and every use of it ha
 | Source | Used for | Key (optional, environment variable) |
 | --- | --- | --- |
 | arXiv | newest papers, missing abstracts | none |
-| Semantic Scholar | influential papers, citation counts, references | `S2_API_KEY` |
-| OpenAlex | fallback for both | `OPENALEX_API_KEY` |
+| Semantic Scholar | references; with a key also influential papers and citation counts | `S2_API_KEY` |
+| OpenAlex | influential papers without an S2 key, fallback for new ones | `OPENALEX_API_KEY` |
 
 Without keys Semantic Scholar and arXiv often answer "429 Too Many Requests"; OpenAlex's keyless budget is small.
-A source that fails twice in a row is skipped for the rest of the run, and the report lists the failures.
+A source that fails twice in a row is skipped (Semantic Scholar gets one more try for the references), and the
+report lists the failures. Without an S2 key it is asked last, slowly, and only for what others cannot answer.
 Only search terms are sent to these services, never your text.
+
+By default a list holds up to 12 new, 5 influential and 3 foundation papers, shared between the areas by
+weight, flattened so that a minor area is not crowded out.
 
 - **Foundations**: references shared by several of the best candidates.
 - **Influential**: relevance and citations per year.

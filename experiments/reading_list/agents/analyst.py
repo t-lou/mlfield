@@ -2,7 +2,7 @@
 
 import re
 
-from experiments.reading_list.agents.curator import quotas
+from experiments.reading_list.agents.curator import balanced, quotas
 from experiments.reading_list.bus import Agent, Message
 from experiments.reading_list.config import Settings
 from experiments.reading_list.llm import INT, LLM, STR, obj
@@ -10,6 +10,7 @@ from experiments.reading_list.models import Area, Paper, Profile
 from experiments.reading_list.store import Store
 
 CARD_VERSION = "1"
+CHECK_VERSION = 2  # bump when the review changes: summaries it had rejected are then written again
 FILLER = {"a", "an", "and", "for", "from", "in", "of", "on", "the", "to", "via", "with", "learning", "based"}
 KINDS = ["method", "survey", "benchmark", "dataset", "system", "analysis", "other"]
 CARD = {"summary": STR, "contribution": STR, "type": {"type": "string", "enum": KINDS}}
@@ -36,7 +37,8 @@ def overlap(paper: Paper, area: Area) -> float:
 
 def extractive_card(paper: Paper) -> dict:
     parts = sentences(paper.abstract)
-    claim = next((s for s in parts if re.match(r"(?i)(we|this (paper|work))\b", s)), parts[1] if parts[1:] else "")
+    rest = parts[1:]  # the first sentence is the summary already
+    claim = next((s for s in rest if re.match(r"(?i)(we|this (paper|work))\b", s)), rest[-1] if rest else "")
     kind = "survey" if re.search(r"(?i)\b(survey|review)\b", paper.title) else "other"
     return {
         "summary": parts[0] if parts else "No abstract available.",
@@ -61,7 +63,11 @@ class Analyst(Agent):
     def _cached(self, kind: str, key: str) -> dict | None:
         """A rule-made entry is replaced once a model is available."""
         hit = self.store.get(kind, key)
-        return hit if hit and (hit["by"] != "rules" or not self.llm.available) else None
+        if hit and self.llm.available:
+            outdated = hit["by"] == "abstract" and hit.get("check") != CHECK_VERSION
+            if hit["by"] == "rules" or outdated:
+                return None
+        return hit
 
     def keys(self, pid: str, area: Area) -> tuple[str, str]:
         return f"{pid}|{CARD_VERSION}", f"{pid}|{area.key()}|{self.profile.key()}"
@@ -124,7 +130,7 @@ class Analyst(Agent):
 
     def _enough(self, area: Area, kind: str) -> int:
         """This area's share of the section, plus a few spares to choose from."""
-        weights = {a.name: a.weight for a in self.profile.areas}
+        weights = balanced({a.name: a.weight for a in self.profile.areas})
         return quotas(weights, getattr(self.settings, f"n_{kind}"))[area.name] + self.settings.spare_per_batch
 
     def on_candidates(self, message: Message) -> None:
@@ -135,6 +141,8 @@ class Analyst(Agent):
         if not self.settings.include_listed:
             papers = [p for p in papers if not self.store.is_listed(p.id)]
         if kind != "foundation":  # cheap pre-selection; referenced papers were chosen by citations already
+            if kind == "newest":
+                papers.sort(key=lambda p: p.published, reverse=True)  # the newer one wins a tie below
             papers.sort(key=lambda p: (-overlap(p, area), -(p.citations or 0)))
         done, relevant, new = [], 0, []
         for paper in papers:  # what is known already costs nothing and counts first
@@ -146,7 +154,8 @@ class Analyst(Agent):
             elif paper.abstract:
                 new.append(paper)
         enough = self._enough(area, kind)
-        for paper in new[: self.settings.analyze_per_batch]:
+        limit = self.settings.analyze_per_batch + (self.settings.extra_newest if kind == "newest" else 0)
+        for paper in new[:limit]:
             if relevant >= enough:
                 break  # the list cannot take more from this batch, save the model calls
             self.assess(paper.id, area)
@@ -164,5 +173,7 @@ class Analyst(Agent):
         if message.body["attempt"] == 1 and self.llm.available:
             self.assess(pid, area, feedback=f" A previous version was rejected: {message.body['problem']}")
         else:
-            self.store.put("card", self.keys(pid, area)[0], extractive_card(paper) | {"by": "abstract"})
+            self.store.put(
+                "card", self.keys(pid, area)[0], extractive_card(paper) | {"by": "abstract", "check": CHECK_VERSION}
+            )
             self.note(f"replaced the summary of '{paper.title[:60]}' by sentences from its abstract")
