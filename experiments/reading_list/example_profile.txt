@@ -1,0 +1,5 @@
+I am a perception engineer. I build models with PyTorch and care about training them with few labels.
+
+Interests: self-supervised learning for vision transformers, semi-supervised object detection, point cloud representation learning
+
+I already know DINO, MAE and DETR well. I want to find methods I can try on a single GPU.
